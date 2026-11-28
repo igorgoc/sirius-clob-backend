@@ -925,6 +925,7 @@ async function main() {
     const attacker = Account.generateNewAccount(netType);
 
     // 1. Instant BFT Activation (minApproval=1, [clusterAcc] + 0-mosaic owner anchor) -> APPROVED
+    // Activate BOTH makerTrading (for makerOwner) AND takerTrading (for takerOwner) so validator node binds ownership!
     const modBft = ModifyMultisigAccountTransaction.create(
       Deadline.create(),
       1,
@@ -957,6 +958,33 @@ async function main() {
       metadata_json: JSON.stringify({}),
     });
     assert.strictEqual(actRes.approved, true, 'Instant BFT activation with owner anchor must be approved');
+
+    // Also activate takerTrading -> takerOwner so validator ownership registry binds takerTrading
+    const anchorTaker = TransferTransaction.create(
+      Deadline.create(),
+      takerTrading.address,
+      [],
+      PlainMessage.create(`SiriusCLOB:ACTIVATE_BFT:${takerOwner.publicKey}`),
+      netType
+    );
+    const aggActTaker = AggregateTransaction.createCompleteV1(
+      Deadline.create(),
+      [modBft.toAggregateV1(takerTrading.publicAccount), anchorTaker.toAggregateV1(takerOwner.publicAccount)],
+      netType,
+      [],
+      UInt64.fromUint(250000)
+    );
+    const signedActTaker = takerOwner.sign(aggActTaker, genHash);
+    const actTakerRes = await verifyAndCosignOnNode(nodeName, {
+      action: 'ACTIVATE_TRADING_ACCOUNT',
+      aggregate_payload_hex: signedActTaker.payload,
+      generation_hash: genHash,
+      caller_public_key: takerOwner.publicKey,
+      trading_account_public_key: takerTrading.publicKey,
+      validator_cluster_public_key: clusterAcc.publicKey,
+      metadata_json: JSON.stringify({}),
+    });
+    assert.strictEqual(actTakerRes.approved, true, 'Taker Instant BFT activation must be approved');
 
     // 1b. Instant BFT Activation WITHOUT owner anchor -> REJECTED
     const aggActNoAnchor = AggregateTransaction.createCompleteV1(
@@ -1226,6 +1254,209 @@ async function main() {
         wdForgedBlocked = /outer initiator/i.test(e.message);
       }
       assert.strictEqual(wdForgedBlocked, true, 'Forged outer initiator on WITHDRAWAL MUST be rejected');
+
+      // 4. ADVERSARIAL RED-TEAM: Compromised Gateway cross-account hijacking on WITHDRAWAL -> REJECTED!
+      // Attacker signs outer WITHDRAWAL with attacker's own key, trying to drain makerTrading!
+      const wdHijackTx = TransferTransaction.create(
+        Deadline.create(),
+        attacker.address,
+        [new Mosaic(new MosaicId(xpxHex), UInt64.fromUint(2_000_000))],
+        PlainMessage.create('hijack'),
+        netType
+      ).toAggregateV1(makerTrading.publicAccount);
+      const wdHijackAnchor = TransferTransaction.create(
+        Deadline.create(),
+        makerTrading.address,
+        [],
+        PlainMessage.create('hijack-auth'),
+        netType
+      ).toAggregateV1(attacker.publicAccount);
+      const aggWdHijack = AggregateTransaction.createCompleteV1(
+        Deadline.create(),
+        [wdHijackTx, wdHijackAnchor],
+        netType,
+        [],
+        UInt64.fromUint(250000)
+      );
+      const signedWdHijack = attacker.sign(aggWdHijack, genHash);
+      let wdHijackBlocked = false;
+      try {
+        await verifyAndCosignOnNode(nodeName, {
+          action: 'WITHDRAWAL',
+          aggregate_payload_hex: signedWdHijack.payload,
+          generation_hash: genHash,
+          caller_public_key: attacker.publicKey,
+          trading_account_public_key: makerTrading.publicKey,
+          metadata_json: JSON.stringify({
+            recipientAddress: attacker.address.plain(),
+            mosaics: [{ mosaicHex: xpxHex, maxWithdrawableAtomic: '5000000', requestedAmountAtomic: '2000000' }],
+          }),
+        });
+      } catch (e) {
+        wdHijackBlocked = /bound to a different owner/i.test(e.message);
+      }
+      assert.strictEqual(wdHijackBlocked, true, 'Cross-account WITHDRAWAL hijacking MUST be blocked by validator ownership registry');
+
+      // 5. ADVERSARIAL RED-TEAM: Compromised Gateway cross-account hijacking on SETTLEMENT -> REJECTED!
+      // Attacker maps makerTrading -> attacker in participantTradingMap and signs an order with attacker's key!
+      const atkNonce = now * 1000 + 77;
+      const atkMsg = `${netType}:SiriusCLOB-v1:ORDER:XPX/USDT:sell:Limit:0.000100:5:${atkNonce}:${mkExpiry}`;
+      const atkCtx = {
+        pair: 'XPX/USDT',
+        side: 'sell',
+        type: 'Limit',
+        price: '0.000100',
+        amount: '5',
+        nonce: atkNonce,
+        expiry: mkExpiry,
+        signature: attacker.signData(atkMsg),
+        publicKey: attacker.publicKey.toLowerCase(),
+      };
+      const tkCtx5 = makeTakerCtx('5', 78);
+      let settleHijackBlocked = false;
+      try {
+        await verifyAndCosignOnNode(nodeName, {
+          action: 'SETTLEMENT',
+          aggregate_payload_hex: buildMatchPayload(5_000_000, 500),
+          generation_hash: genHash,
+          caller_public_key: takerOwner.publicKey,
+          trading_account_public_key: takerTrading.publicKey,
+          metadata_json: JSON.stringify({
+            settlementId: `SET_OPT1_HIJACK_${now}`,
+            allowedSigners,
+            vaultPublicKey: vaultAcc.publicKey.toUpperCase(),
+            participantTradingMap: {
+              [makerTrading.publicKey.toUpperCase()]: attacker.publicKey.toUpperCase(),
+              [takerTrading.publicKey.toUpperCase()]: takerOwner.publicKey.toUpperCase(),
+            },
+            requireAllParticipantsVerified: true,
+            orderContext: {
+              ...tkCtx5,
+              participantContexts: {
+                [attacker.publicKey.toLowerCase()]: atkCtx,
+                [takerOwner.publicKey.toLowerCase()]: tkCtx5,
+              },
+            },
+          }),
+        });
+      } catch (e) {
+        settleHijackBlocked = /bound to a different owner/i.test(e.message);
+      }
+      assert.strictEqual(settleHijackBlocked, true, 'Cross-account SETTLEMENT hijacking MUST be blocked by validator ownership registry');
+
+      // 6. ADVERSARIAL RED-TEAM: Concurrent split-settlement race (7 XPX + 7 XPX > 10 XPX) -> exactly 1 approved, 1 rejected!
+      const raceNonce = now * 1000 + 88;
+      const raceMsg = `${netType}:SiriusCLOB-v1:ORDER:XPX/USDT:sell:Limit:0.000100:10:${raceNonce}:${mkExpiry}`;
+      const raceMakerCtx = {
+        pair: 'XPX/USDT',
+        side: 'sell',
+        type: 'Limit',
+        price: '0.000100',
+        amount: '10',
+        nonce: raceNonce,
+        expiry: mkExpiry,
+        signature: makerOwner.signData(raceMsg),
+        publicKey: makerOwner.publicKey.toLowerCase(),
+      };
+      const tkRace1 = makeTakerCtx('7', 89);
+      const tkRace2 = makeTakerCtx('7', 90);
+      const [r1, r2] = await Promise.allSettled([
+        verifyAndCosignOnNode(nodeName, {
+          action: 'SETTLEMENT',
+          aggregate_payload_hex: buildMatchPayload(7_000_000, 700),
+          generation_hash: genHash,
+          caller_public_key: takerOwner.publicKey,
+          trading_account_public_key: takerTrading.publicKey,
+          metadata_json: JSON.stringify({
+            settlementId: `SET_OPT1_RACE1_${now}`,
+            allowedSigners,
+            vaultPublicKey: vaultAcc.publicKey.toUpperCase(),
+            participantTradingMap,
+            requireAllParticipantsVerified: true,
+            orderContext: {
+              ...tkRace1,
+              participantContexts: {
+                [makerOwner.publicKey.toLowerCase()]: raceMakerCtx,
+                [takerOwner.publicKey.toLowerCase()]: tkRace1,
+              },
+            },
+          }),
+        }),
+        verifyAndCosignOnNode(nodeName, {
+          action: 'SETTLEMENT',
+          aggregate_payload_hex: buildMatchPayload(7_000_000, 700),
+          generation_hash: genHash,
+          caller_public_key: takerOwner.publicKey,
+          trading_account_public_key: takerTrading.publicKey,
+          metadata_json: JSON.stringify({
+            settlementId: `SET_OPT1_RACE2_${now}`,
+            allowedSigners,
+            vaultPublicKey: vaultAcc.publicKey.toUpperCase(),
+            participantTradingMap,
+            requireAllParticipantsVerified: true,
+            orderContext: {
+              ...tkRace2,
+              participantContexts: {
+                [makerOwner.publicKey.toLowerCase()]: raceMakerCtx,
+                [takerOwner.publicKey.toLowerCase()]: tkRace2,
+              },
+            },
+          }),
+        }),
+      ]);
+      const fulfilledCount = [r1, r2].filter((x) => x.status === 'fulfilled').length;
+      const rejectedCount = [r1, r2].filter((x) => x.status === 'rejected').length;
+      assert.strictEqual(fulfilledCount, 1, 'Exactly 1 concurrent split-settlement may pass');
+      assert.strictEqual(rejectedCount, 1, 'The 2nd concurrent over-drain settlement MUST be rejected by withNodeCosignLock');
+
+      // 7. Same-Maker multi-order sweep (additionalOrderContexts: 5 XPX + 5 XPX = 10 XPX) -> APPROVED!
+      const mo1Nonce = now * 1000 + 91;
+      const mo2Nonce = now * 1000 + 92;
+      const mo1Ctx = {
+        pair: 'XPX/USDT',
+        side: 'sell',
+        type: 'Limit',
+        price: '0.000100',
+        amount: '5',
+        nonce: mo1Nonce,
+        expiry: mkExpiry,
+        signature: makerOwner.signData(`${netType}:SiriusCLOB-v1:ORDER:XPX/USDT:sell:Limit:0.000100:5:${mo1Nonce}:${mkExpiry}`),
+        publicKey: makerOwner.publicKey.toLowerCase(),
+      };
+      const mo2Ctx = {
+        pair: 'XPX/USDT',
+        side: 'sell',
+        type: 'Limit',
+        price: '0.000100',
+        amount: '5',
+        nonce: mo2Nonce,
+        expiry: mkExpiry,
+        signature: makerOwner.signData(`${netType}:SiriusCLOB-v1:ORDER:XPX/USDT:sell:Limit:0.000100:5:${mo2Nonce}:${mkExpiry}`),
+        publicKey: makerOwner.publicKey.toLowerCase(),
+      };
+      const tkSweep = makeTakerCtx('10', 93);
+      const sweepRes = await verifyAndCosignOnNode(nodeName, {
+        action: 'SETTLEMENT',
+        aggregate_payload_hex: buildMatchPayload(10_000_000, 1000),
+        generation_hash: genHash,
+        caller_public_key: takerOwner.publicKey,
+        trading_account_public_key: takerTrading.publicKey,
+        metadata_json: JSON.stringify({
+          settlementId: `SET_OPT1_SWEEP_${now}`,
+          allowedSigners,
+          vaultPublicKey: vaultAcc.publicKey.toUpperCase(),
+          participantTradingMap,
+          requireAllParticipantsVerified: true,
+          orderContext: {
+            ...tkSweep,
+            participantContexts: {
+              [makerOwner.publicKey.toLowerCase()]: { ...mo1Ctx, additionalOrderContexts: [mo2Ctx] },
+              [takerOwner.publicKey.toLowerCase()]: tkSweep,
+            },
+          },
+        }),
+      });
+      assert.strictEqual(sweepRes.approved, true, 'Same-Maker multi-order sweep (5 + 5 = 10 XPX) must be approved');
     } finally {
       global.fetch = origFetch;
     }

@@ -921,7 +921,7 @@ async function computeTradingAccountBalances(record, lockedOverrides = null, for
           else if (mHex === bnbHex || tr.symbol === 'BNB') deltaBnb += amt;
         }
       }
-    } else if (s.ownerPublicKey === ownerPk) {
+    } else if (String(s.ownerPublicKey || '').toLowerCase() === ownerPk) {
       const d = s.delta || {};
       deltaXpx += BigInt(d.xpx || '0');
       deltaUsdt += BigInt(d.usdt || '0');

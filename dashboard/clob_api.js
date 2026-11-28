@@ -4134,7 +4134,7 @@ async function _placeOrderUnlocked(orderReq) {
               .map((l) => l.recipientPub.toLowerCase())
           );
           for (const mkPub of matchedMakerPubs) {
-            let bestMakerCtx = null;
+            const matchingOrders = [];
             for (const ao of activeOrders.values()) {
               if (
                 ao &&
@@ -4146,19 +4146,29 @@ async function _placeOrderUnlocked(orderReq) {
                 ao.signedOrderContext.signature &&
                 (ao.status === 'Open' || ao.status === 'PartiallyFilled')
               ) {
-                // Prefer best price (lowest ask for sell maker, highest bid for buy maker), then earliest FIFO
-                if (
-                  !bestMakerCtx ||
-                  (makerSideExpected === 'Sell' && Number(ao.priceTicks) < Number(bestMakerCtx._priceTicks)) ||
-                  (makerSideExpected === 'Buy' && Number(ao.priceTicks) > Number(bestMakerCtx._priceTicks))
-                ) {
-                  bestMakerCtx = { ...ao.signedOrderContext, _priceTicks: ao.priceTicks };
-                }
+                matchingOrders.push({
+                  ctx: {
+                    ...ao.signedOrderContext,
+                    publicKey: String(ao.signedOrderContext.publicKey || mkPub).toLowerCase(),
+                  },
+                  priceTicks: Number(ao.priceTicks || 0),
+                  orderId: Number(ao.orderId || ao.id || 0),
+                });
               }
             }
-            if (bestMakerCtx) {
-              delete bestMakerCtx._priceTicks;
-              participantContexts[mkPub] = bestMakerCtx;
+            if (matchingOrders.length > 0) {
+              // Sort by best price (lowest ask for sell maker, highest bid for buy maker), then FIFO orderId
+              matchingOrders.sort((a, b) => {
+                if (a.priceTicks !== b.priceTicks) {
+                  return makerSideExpected === 'Sell' ? a.priceTicks - b.priceTicks : b.priceTicks - a.priceTicks;
+                }
+                return a.orderId - b.orderId;
+              });
+              const primaryMakerCtx = { ...matchingOrders[0].ctx };
+              if (matchingOrders.length > 1) {
+                primaryMakerCtx.additionalOrderContexts = matchingOrders.slice(1).map((m) => m.ctx);
+              }
+              participantContexts[mkPub] = primaryMakerCtx;
             }
           }
 
