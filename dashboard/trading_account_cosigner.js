@@ -16,7 +16,7 @@ const grpc = require('@grpc/grpc-js');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CLUSTER_DIR = path.join(ROOT_DIR, 'cluster');
-const VALIDATOR_CLUSTER_FILE = path.join(CLUSTER_DIR, 'validator_cluster_multisig.json');
+const VALIDATOR_CLUSTER_FILE = process.env.SIRIUS_VALIDATOR_CLUSTER_FILE || path.join(CLUSTER_DIR, 'validator_cluster_multisig.json');
 
 const sdk = require('tsjs-xpx-chain-sdk');
 const {
@@ -266,6 +266,21 @@ function isValidTwoOfTwoTradingMultisig(msObj, clusterPubHex, expectedOwnerPubHe
     return false;
   }
   return true;
+}
+
+function isValidInstantBftTradingMultisig(msObj, clusterPubHex) {
+  if (!msObj || !Array.isArray(msObj.cosignatories)) return false;
+  if (Number(msObj.minApproval) !== 1 || Number(msObj.minRemoval) !== 1) return false;
+  const cosigs = msObj.cosignatories.map((c) => String(c).toUpperCase());
+  const clusterUpper = String(clusterPubHex || '').toUpperCase();
+  return cosigs.length === 1 && Boolean(clusterUpper) && cosigs[0] === clusterUpper;
+}
+
+function isValidTradingAccountMultisig(msObj, clusterPubHex, expectedOwnerPubHex = null) {
+  return (
+    isValidInstantBftTradingMultisig(msObj, clusterPubHex) ||
+    isValidTwoOfTwoTradingMultisig(msObj, clusterPubHex, expectedOwnerPubHex)
+  );
 }
 
 /**
@@ -720,7 +735,7 @@ async function discoverTradingAccountStatus(ownerPublicKeyOrAddress, existingLoc
     record = clobDb.getTradingAccountByTradingKey(ownerPublicKey || ownerAddress);
   }
 
-  // If record is 'pending', check if confirmed on-chain with exact 2-of-2 [owner, cluster] cosignatories
+  // If record is 'pending', check if confirmed on-chain with valid Instant BFT (1-of-1 Cluster) or 2-of-2 [owner, cluster] multisig
   if (record && record.status === 'pending') {
     try {
       const msInfo = await testnetClient.fetchJson(
@@ -729,7 +744,7 @@ async function discoverTradingAccountStatus(ownerPublicKeyOrAddress, existingLoc
       );
       if (
         msInfo &&
-        isValidTwoOfTwoTradingMultisig(msInfo.multisig, cfg.clusterPublicKey, record.owner_public_key)
+        isValidTradingAccountMultisig(msInfo.multisig, cfg.clusterPublicKey, record.owner_public_key)
       ) {
         clobDb.updateTradingAccountStatus(record.trading_public_key, 'active', record.activation_tx_hash);
         record = clobDb.getTradingAccountByTradingKey(record.trading_public_key);
@@ -839,7 +854,39 @@ async function discoverTradingAccountStatus(ownerPublicKeyOrAddress, existingLoc
  *   - withdrawable = onChain + min(0, pendingSettlementDelta) - pendingWithdrawalDelta - lockedInOrders
  */
 async function computeTradingAccountBalances(record, lockedOverrides = null, forceOnChainRefresh = false) {
-  const mosaics = await testnetClient.getAccountOnChainBalances(record.trading_address, forceOnChainRefresh);
+  const ownerPk = record.owner_public_key.toLowerCase();
+  const tradingPubUpper = String(record.trading_public_key || '').toUpperCase();
+  const tradingAddrUpper = String(record.trading_address || '').replace(/[- ]/g, '').toUpperCase();
+  const settlements = clobDb.getPendingSettlementsForCosigner(ownerPk);
+
+  // Prevent brief double-deduction right after L1 block confirmation before the periodic reconciler ticks:
+  // if any broadcast settlement is already confirmed on Sirius L1, mark it confirmed and refresh L1 balance.
+  let anyJustConfirmed = false;
+  for (const s of settlements) {
+    if (s.status === 'broadcast' && s.txHash) {
+      try {
+        const st = await testnetClient.fetchJson(
+          `${testnetClient.getActiveNodeUrl()}/transactionStatus/${s.txHash}`,
+          3000
+        );
+        if (st && st.group === 'confirmed') {
+          clobDb.updateTradingSettlementStatus(s.settlementId, 'confirmed', s.txHash, null);
+          clobDb.deleteSettlementRebuildMeta(s.settlementId);
+          s.status = 'confirmed';
+          anyJustConfirmed = true;
+        } else if (st && st.group === 'failed') {
+          clobDb.updateTradingSettlementStatus(s.settlementId, 'failed', s.txHash, st.status || 'L1 failed');
+          s.status = 'failed';
+          anyJustConfirmed = true;
+        }
+      } catch (_) {}
+    }
+  }
+  if (anyJustConfirmed) {
+    testnetClient.invalidateAccountBalanceCache(record.trading_address);
+  }
+
+  const mosaics = await testnetClient.getAccountOnChainBalances(record.trading_address, forceOnChainRefresh || anyJustConfirmed);
   const xpxHex = (config.XPX_MOSAIC_ID || '13BFC518E40549D7').toLowerCase();
   const usdtHex = (config.USDT_MOSAIC_ID || '4430AEFEF7E15D0C').toLowerCase();
   const bnbHex = (config.BNB_MOSAIC_ID || '3CC1D3CE7447B6F9').toLowerCase();
@@ -848,10 +895,6 @@ async function computeTradingAccountBalances(record, lockedOverrides = null, for
   const onChainUsdt = mosaics.get(usdtHex) || 0n;
   const onChainBnb = mosaics.get(bnbHex) || 0n;
 
-  const ownerPk = record.owner_public_key.toLowerCase();
-  const tradingPubUpper = String(record.trading_public_key || '').toUpperCase();
-  const tradingAddrUpper = String(record.trading_address || '').replace(/[- ]/g, '').toUpperCase();
-  const settlements = clobDb.getPendingSettlementsForCosigner(ownerPk);
   let deltaXpx = 0n;
   let deltaUsdt = 0n;
   let deltaBnb = 0n;
@@ -1031,31 +1074,56 @@ async function activateTradingAccount(reqBody) {
     if (decodedNetworkType !== config.NETWORK_TYPE) {
       throw new Error(`Network mismatch: expected ${config.NETWORK_TYPE}, got ${decodedNetworkType}`);
     }
-    if (!Array.isArray(decoded.innerTransactions) || decoded.innerTransactions.length !== 1) {
+    if (!Array.isArray(decoded.innerTransactions) || decoded.innerTransactions.length < 1 || decoded.innerTransactions.length > 2) {
+      throw new Error('Activation aggregate must contain 1 or 2 inner transactions');
+    }
+    const modTxs = decoded.innerTransactions.filter((it) => it.type === TransactionType.MODIFY_MULTISIG_ACCOUNT);
+    const otherTxs = decoded.innerTransactions.filter((it) => it.type !== TransactionType.MODIFY_MULTISIG_ACCOUNT);
+    if (modTxs.length !== 1) {
       throw new Error('Activation aggregate must contain strictly 1 ModifyMultisigAccountTransaction');
     }
-    const inner = decoded.innerTransactions[0];
-    if (inner.type !== TransactionType.MODIFY_MULTISIG_ACCOUNT) {
-      throw new Error('Inner transaction must be MODIFY_MULTISIG_ACCOUNT');
-    }
+    const inner = modTxs[0];
     if (!inner.signer || inner.signer.publicKey.toUpperCase() !== tradingAccountPublicKey.toUpperCase()) {
       throw new Error('ModifyMultisigAccountTransaction signer must be tradingAccountPublicKey');
-    }
-    if (inner.minApprovalDelta !== 2 || inner.minRemovalDelta !== 2) {
-      throw new Error(`Invalid thresholds: expected 2-of-2 (got ${inner.minApprovalDelta}/${inner.minRemovalDelta})`);
     }
 
     const modPks = (inner.modifications || []).map((m) => {
       if (m.type !== 0) throw new Error('Only Add modifications allowed during Trading Account activation');
       return m.cosignatoryPublicAccount.publicKey.toUpperCase();
     });
-    if (
-      modPks.length !== 2 ||
-      !modPks.includes(ownerPublicKey.toUpperCase()) ||
-      !modPks.includes(cfg.clusterPublicKey.toUpperCase())
-    ) {
-      throw new Error('Trading Account cosignatories must strictly match [ownerPublicKey, validatorClusterPublicKey]');
+
+    const isInstantBft = inner.minApprovalDelta === 1 && inner.minRemovalDelta === 1 && modPks.length === 1;
+    const isTwoOfTwo = inner.minApprovalDelta === 2 && inner.minRemovalDelta === 2 && modPks.length === 2;
+    if (!isInstantBft && !isTwoOfTwo) {
+      throw new Error(
+        `Invalid thresholds: expected Instant BFT (1/1, 1 cosig) or 2-of-2 (2/2, 2 cosigs), got ${inner.minApprovalDelta}/${inner.minRemovalDelta} (${modPks.length} cosigs)`
+      );
     }
+
+    if (isInstantBft) {
+      if (!modPks.includes(cfg.clusterPublicKey.toUpperCase())) {
+        throw new Error('Instant BFT Trading Account cosignatory must strictly match [validatorClusterPublicKey]');
+      }
+      for (const anchor of otherTxs) {
+        if (anchor.type !== TransactionType.TRANSFER) {
+          throw new Error(`Unexpected inner tx type ${anchor.type} in Instant BFT activation`);
+        }
+        if (!anchor.signer || anchor.signer.publicKey.toUpperCase() !== ownerPublicKey.toUpperCase()) {
+          throw new Error('Instant BFT activation anchor must be signed by ownerPublicKey');
+        }
+        if (Array.isArray(anchor.mosaics) && anchor.mosaics.length > 0) {
+          throw new Error('Instant BFT activation anchor transfer must carry 0 mosaics');
+        }
+      }
+    } else {
+      if (otherTxs.length > 0) {
+        throw new Error('2-of-2 activation must contain strictly 1 ModifyMultisigAccountTransaction');
+      }
+      if (!modPks.includes(ownerPublicKey.toUpperCase()) || !modPks.includes(cfg.clusterPublicKey.toUpperCase())) {
+        throw new Error('Trading Account cosignatories must strictly match [ownerPublicKey, validatorClusterPublicKey]');
+      }
+    }
+    const resolvedMinApproval = isInstantBft ? 1 : 2;
 
     // Verify tradingAccountCosig and optional ownerCosig
     const verifiedTradingCosig = verifyCosignatureObject(
@@ -1107,7 +1175,7 @@ async function activateTradingAccount(reqBody) {
       ownerAddress,
       validatorClusterPublicKey: cfg.clusterPublicKey.toLowerCase(),
       validatorClusterAddress: cfg.clusterAddress,
-      minApproval: 2,
+      minApproval: resolvedMinApproval,
       activationTxHash: completedSigned.hash,
       status: 'pending',
     });
@@ -1226,7 +1294,13 @@ async function _cosignWithdrawalUnlocked(reqBody, getLocksForOwnerFn = null) {
     if (inner.type !== TransactionType.TRANSFER) {
       throw new Error(`Security rejection: only TRANSFER allowed in withdrawal aggregate (got ${inner.type})`);
     }
-    if (!inner.signer || inner.signer.publicKey.toUpperCase() !== record.trading_public_key.toUpperCase()) {
+    const sPub = inner.signer ? inner.signer.publicKey.toUpperCase() : '';
+    const innerMosaics = Array.isArray(inner.mosaics) ? inner.mosaics : [];
+    // Allow optional 0-mosaic authorization anchor signed by Owner (required by Catapult for Instant BFT minApproval=1)
+    if (sPub === record.owner_public_key.toUpperCase() && innerMosaics.length === 0) {
+      continue;
+    }
+    if (sPub !== record.trading_public_key.toUpperCase()) {
       throw new Error('Security rejection: transfer signer must be the user Trading Account');
     }
     const recipObj = inner.recipient || inner.recipientAddress;
@@ -1235,7 +1309,7 @@ async function _cosignWithdrawalUnlocked(reqBody, getLocksForOwnerFn = null) {
     if (primaryRecipient && recipPlain !== primaryRecipient) {
       throw new Error(`Security rejection: transfer recipient ${recipPlain} != ${primaryRecipient}`);
     }
-    for (const m of (inner.mosaics || [])) {
+    for (const m of innerMosaics) {
       const mHex = m.id.toHex().toUpperCase();
       const amt = m.amount && typeof m.amount.toHex === 'function'
         ? BigInt('0x' + m.amount.toHex())
@@ -1511,7 +1585,16 @@ function buildSettlementAggregateTx({ orderId, transfers }) {
     const fromPub = isVaultLeg ? vault.publicKey : tr.fromTradingPub;
     allowedInnerSigners.add(fromPub.toUpperCase());
     if (!isVaultLeg && tr.ownerPublicKey) {
-      requiredUserSigners.add(tr.ownerPublicKey.toUpperCase());
+      // Option 1 (Instant BFT DEX mode, min_approval === 1): 2-of-3 Validator Cluster verifies
+      // the user's pre-signed Ed25519 order directly, so NO second L1 user cosignature is needed!
+      // Legacy 2-of-2 accounts (min_approval === 2) still require user L1 cosignature.
+      const trAcc = tr.fromTradingPub
+        ? clobDb.getTradingAccountByTradingKey(tr.fromTradingPub)
+        : clobDb.getTradingAccountByOwner(tr.ownerPublicKey);
+      const isInstantBftAccount = Boolean(trAcc && Number(trAcc.min_approval) === 1);
+      if (!isInstantBftAccount) {
+        requiredUserSigners.add(tr.ownerPublicKey.toUpperCase());
+      }
     }
     const mosaic = new Mosaic(
       new MosaicId(tr.mosaicHex.toUpperCase()),
@@ -1793,8 +1876,114 @@ function getRecentSettlementSummariesForCosigner(publicKey, limit = 25) {
 }
 
 /**
+ * Gather 2-of-3 BFT Validator Server cosignatures (each node independently verifying ALL
+ * participant Ed25519 signed orders + cumulative outflow bounds) and broadcast to Sirius L1!
+ */
+async function broadcastVerifiedSettlement(s, existingUserCosigs = []) {
+  const settlementId = s.settlementId;
+  const vaultPubUpper = testnetClient.getOrInitVaultAccount().publicKey.toUpperCase();
+  const initiatorPubHex = s.aggregatePayload.slice(136, 200).toUpperCase();
+  const allowedSignersSet = new Set();
+  const participantTradingMap = {};
+  let hasInstantBftLeg = false;
+
+  for (const t of (s.transfers || [])) {
+    if (t.fromType === 'VAULT') {
+      allowedSignersSet.add(vaultPubUpper);
+    } else if (t.fromTradingPub) {
+      const tpUpper = String(t.fromTradingPub).toUpperCase();
+      allowedSignersSet.add(tpUpper);
+      if (t.ownerPublicKey) {
+        participantTradingMap[tpUpper] = String(t.ownerPublicKey).toLowerCase();
+      }
+      const trAcc = clobDb.getTradingAccountByTradingKey(tpUpper);
+      if (trAcc && Number(trAcc.min_approval) === 1) {
+        hasInstantBftLeg = true;
+      }
+    }
+  }
+  if (initiatorPubHex === vaultPubUpper) {
+    allowedSignersSet.add(vaultPubUpper);
+  }
+  const allowedSigners = Array.from(allowedSignersSet);
+
+  const validatorCosigs = await requestBftNodeCosignatures({
+    action: 'SETTLEMENT',
+    aggregatePayloadHex: s.aggregatePayload,
+    callerPublicKey: s.ownerPublicKey,
+    tradingAccountPublicKey: s.tradingPublicKey,
+    metadata: {
+      settlementId,
+      allowedSigners,
+      vaultPublicKey: vaultPubUpper,
+      participantTradingMap,
+      requireAllParticipantsVerified: hasInstantBftLeg,
+      orderContext: s.orderContext || null,
+      feeCollectorAddress: config.FEE_COLLECTOR_ADDRESS || null,
+    },
+  });
+
+  const finalCosigs = combineAndDedupeCosignatures(s.aggregatePayload, initiatorPubHex, [
+    ...existingUserCosigs,
+    ...validatorCosigs,
+  ]);
+
+  const completedSigned = BuilderAgg.appendSignaturesV1(
+    { payload: s.aggregatePayload, hash: s.txHash },
+    finalCosigs
+  );
+
+  try {
+    await testnetClient.announceSignedTransaction(completedSigned);
+    await testnetClient.verifyTransactionAccepted(completedSigned.hash, 2500, 400);
+  } catch (l1Err) {
+    const errMsg = l1Err && l1Err.message ? l1Err.message : String(l1Err || '');
+    if (errMsg.includes('Past_Deadline')) {
+      const { rebuilt, settlement: refreshed } = rebuildExpiredSettlement(s, { force: true });
+      if (rebuilt && refreshed) {
+        return {
+          ok: true,
+          rebuilt: true,
+          status: 'pending_cosign',
+          txHash: refreshed.txHash,
+          settlement: {
+            ...refreshed,
+            rebuilt: true,
+            deadlineEpochMs: getAggregateDeadlineEpochMs(refreshed.aggregatePayload),
+          },
+          message: 'Sirius L1 rejected transaction with Past_Deadline; automatically rebuilt with a fresh deadline.',
+        };
+      }
+    }
+    if (errMsg.includes('Sirius node rejected transaction')) {
+      clobDb.updateTradingSettlementStatus(settlementId, 'failed', completedSigned.hash, existingUserCosigs);
+      const hasVaultLeg = Array.isArray(s.transfers) && s.transfers.some((t) => t.fromType === 'VAULT');
+      if (hasVaultLeg && errMsg.includes('Insufficient_Balance')) {
+        let vaultAddr = '';
+        try { vaultAddr = testnetClient.getOrInitVaultAccount().address.plain(); } catch (_) {}
+        throw new Error(
+          `Market Maker Vault (${vaultAddr || 'clearing vault'}) lacks on-chain XPX/USDT liquidity on Sirius L1 to settle this MM fill (${errMsg}). Set SIRIUS_VAULT_PRIVATE_KEY on the backend or fund the Vault.`
+        );
+      }
+    }
+    throw l1Err;
+  }
+
+  clobDb.updateTradingSettlementStatus(settlementId, 'broadcast', completedSigned.hash, existingUserCosigs);
+
+  return {
+    ok: true,
+    status: 'broadcast',
+    txHash: completedSigned.hash,
+    approvedByNodes: validatorCosigs.map((v) => v.nodeName),
+  };
+}
+
+/**
  * Create an Atomic Trade Settlement AggregateCompleteV1 between a User's Trading Account
  * and the Counterparty (another Trading Account or Clearing Pool/Vault).
+ * When all participants use Instant BFT mode (min_approval=1), immediately collects 2-of-3
+ * Validator cosignatures and broadcasts to Sirius L1 with zero second-signature waiting!
  */
 async function createTradeSettlement({
   orderId,
@@ -1828,6 +2017,29 @@ async function createTradeSettlement({
     orderContext,
     status: requiredUserSigners.size === 0 ? 'ready' : 'pending_cosign',
   });
+
+  // Option 1 (Instant BFT DEX Settlement): 0 extra user L1 signatures needed -> broadcast immediately!
+  if (requiredUserSigners.size === 0) {
+    try {
+      const broadcastRes = await broadcastVerifiedSettlement(saved, []);
+      if (broadcastRes && broadcastRes.ok && broadcastRes.status === 'broadcast') {
+        return {
+          ...saved,
+          status: 'broadcast',
+          txHash: broadcastRes.txHash,
+          approvedByNodes: broadcastRes.approvedByNodes,
+          instantSettled: true,
+        };
+      }
+    } catch (instantErr) {
+      console.error(`[TradingCosigner] Instant BFT settlement broadcast failed for ${settlementId}: ${instantErr.message}`);
+      return {
+        ...saved,
+        status: 'failed',
+        instantSettlementError: instantErr.message,
+      };
+    }
+  }
 
   return saved;
 }
@@ -1891,87 +2103,8 @@ async function _submitSettlementCosignatureUnlocked({ settlementId, cosignature 
     return { ok: true, status: 'pending_cosign', txHash: s.txHash, collected: existing.length, required: reqSet.size };
   }
 
-  // All users signed -> gather 2-of-3 BFT Validator Server cosignatures over gRPC!
-  const vaultPubUpper = testnetClient.getOrInitVaultAccount().publicKey.toUpperCase();
-  const initiatorPubHex = s.aggregatePayload.slice(136, 200).toUpperCase();
-  const allowedSignersSet = new Set(
-    (s.transfers || [])
-      .map((t) => (t.fromType === 'VAULT' ? vaultPubUpper : String(t.fromTradingPub || '').toUpperCase()))
-      .filter(Boolean)
-  );
-  // Include Vault as an allowed inner signer when Vault is the outer gas-sponsor initiator
-  if (initiatorPubHex === vaultPubUpper) {
-    allowedSignersSet.add(vaultPubUpper);
-  }
-  const allowedSigners = Array.from(allowedSignersSet);
-
-  const validatorCosigs = await requestBftNodeCosignatures({
-    action: 'SETTLEMENT',
-    aggregatePayloadHex: s.aggregatePayload,
-    callerPublicKey: s.ownerPublicKey,
-    tradingAccountPublicKey: s.tradingPublicKey,
-    metadata: {
-      settlementId,
-      allowedSigners,
-      orderContext: s.orderContext || null,
-      feeCollectorAddress: config.FEE_COLLECTOR_ADDRESS || null,
-    },
-  });
-
-  const finalCosigs = combineAndDedupeCosignatures(s.aggregatePayload, initiatorPubHex, [
-    ...existing,
-    ...validatorCosigs,
-  ]);
-
-  const completedSigned = BuilderAgg.appendSignaturesV1(
-    { payload: s.aggregatePayload, hash: s.txHash },
-    finalCosigs
-  );
-
-  try {
-    await testnetClient.announceSignedTransaction(completedSigned);
-    await testnetClient.verifyTransactionAccepted(completedSigned.hash, 2500, 400);
-  } catch (l1Err) {
-    const errMsg = l1Err && l1Err.message ? l1Err.message : String(l1Err || '');
-    if (errMsg.includes('Past_Deadline')) {
-      const { rebuilt, settlement: refreshed } = rebuildExpiredSettlement(s, { force: true });
-      if (rebuilt && refreshed) {
-        return {
-          ok: true,
-          rebuilt: true,
-          status: 'pending_cosign',
-          txHash: refreshed.txHash,
-          settlement: {
-            ...refreshed,
-            rebuilt: true,
-            deadlineEpochMs: getAggregateDeadlineEpochMs(refreshed.aggregatePayload),
-          },
-          message: 'Sirius L1 rejected transaction with Past_Deadline; automatically rebuilt with a fresh deadline.',
-        };
-      }
-    }
-    if (errMsg.includes('Sirius node rejected transaction')) {
-      clobDb.updateTradingSettlementStatus(settlementId, 'failed', completedSigned.hash, existing);
-      const hasVaultLeg = Array.isArray(s.transfers) && s.transfers.some((t) => t.fromType === 'VAULT');
-      if (hasVaultLeg && errMsg.includes('Insufficient_Balance')) {
-        let vaultAddr = '';
-        try { vaultAddr = testnetClient.getOrInitVaultAccount().address.plain(); } catch (_) {}
-        throw new Error(
-          `Market Maker Vault (${vaultAddr || 'clearing vault'}) lacks on-chain XPX/USDT liquidity on Sirius L1 to settle this MM fill (${errMsg}). Set SIRIUS_VAULT_PRIVATE_KEY on the backend or fund the Vault.`
-        );
-      }
-    }
-    throw l1Err;
-  }
-
-  clobDb.updateTradingSettlementStatus(settlementId, 'broadcast', completedSigned.hash, existing);
-
-  return {
-    ok: true,
-    status: 'broadcast',
-    txHash: completedSigned.hash,
-    approvedByNodes: validatorCosigs.map((v) => v.nodeName),
-  };
+  // All users signed -> gather 2-of-3 BFT Validator Server cosignatures over gRPC & broadcast!
+  return broadcastVerifiedSettlement(s, existing);
 }
 
 /**
@@ -1988,7 +2121,7 @@ async function reconcileInFlightL1Txs() {
           `${testnetClient.getActiveNodeUrl()}/account/${acc.trading_address}/multisig`,
           3000
         );
-        if (ms && isValidTwoOfTwoTradingMultisig(ms.multisig, cfg.clusterPublicKey, acc.owner_public_key)) {
+        if (ms && isValidTradingAccountMultisig(ms.multisig, cfg.clusterPublicKey, acc.owner_public_key)) {
           clobDb.updateTradingAccountStatus(acc.trading_public_key, 'active', acc.activation_tx_hash);
           console.log(`[TradingCosigner] ✅ Trading Account confirmed active on L1: ${acc.trading_address}`);
         }
@@ -2098,4 +2231,7 @@ module.exports = {
   verifyCosignatureObject,
   isValidValidatorClusterMultisig,
   isValidTwoOfTwoTradingMultisig,
+  isValidInstantBftTradingMultisig,
+  isValidTradingAccountMultisig,
+  broadcastVerifiedSettlement,
 };

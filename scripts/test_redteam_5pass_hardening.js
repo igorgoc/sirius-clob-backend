@@ -895,6 +895,342 @@ async function main() {
     }
   });
 
+  await test('Option 1 (Instant 1-Click BFT DEX): activation, multi-participant settlement, partial-fill cumulative replay protection & withdrawal owner-auth', async () => {
+    const {
+      Account,
+      AggregateTransaction,
+      ModifyMultisigAccountTransaction,
+      MultisigCosignatoryModification,
+      MultisigCosignatoryModificationType,
+      TransferTransaction,
+      Deadline,
+      Mosaic,
+      MosaicId,
+      UInt64,
+      PlainMessage,
+    } = require('tsjs-xpx-chain-sdk');
+    const { verifyAndCosignOnNode } = require('../executor/grpc_vm_server');
+
+    const netType = 168;
+    const genHash = '56D112C98F7A7E34D1AEDC4BD01BC06CA2276DD546A93E36690B785E82439CA9';
+    const xpxHex = '13BFC518E40549D7';
+    const usdtHex = '4430AEFEF7E15D0C';
+    const nodeName = 'node1';
+    const clusterAcc = Account.generateNewAccount(netType);
+    const vaultAcc = Account.generateNewAccount(netType);
+    const makerOwner = Account.generateNewAccount(netType);
+    const makerTrading = Account.generateNewAccount(netType);
+    const takerOwner = Account.generateNewAccount(netType);
+    const takerTrading = Account.generateNewAccount(netType);
+    const attacker = Account.generateNewAccount(netType);
+
+    // 1. Instant BFT Activation (minApproval=1, [clusterAcc] + 0-mosaic owner anchor) -> APPROVED
+    const modBft = ModifyMultisigAccountTransaction.create(
+      Deadline.create(),
+      1,
+      1,
+      [new MultisigCosignatoryModification(MultisigCosignatoryModificationType.Add, clusterAcc.publicAccount)],
+      netType
+    );
+    const anchorBft = TransferTransaction.create(
+      Deadline.create(),
+      makerTrading.address,
+      [],
+      PlainMessage.create(`SiriusCLOB:ACTIVATE_BFT:${makerOwner.publicKey}`),
+      netType
+    );
+    const aggActValid = AggregateTransaction.createCompleteV1(
+      Deadline.create(),
+      [modBft.toAggregateV1(makerTrading.publicAccount), anchorBft.toAggregateV1(makerOwner.publicAccount)],
+      netType,
+      [],
+      UInt64.fromUint(250000)
+    );
+    const signedActValid = makerOwner.sign(aggActValid, genHash);
+    const actRes = await verifyAndCosignOnNode(nodeName, {
+      action: 'ACTIVATE_TRADING_ACCOUNT',
+      aggregate_payload_hex: signedActValid.payload,
+      generation_hash: genHash,
+      caller_public_key: makerOwner.publicKey,
+      trading_account_public_key: makerTrading.publicKey,
+      validator_cluster_public_key: clusterAcc.publicKey,
+      metadata_json: JSON.stringify({}),
+    });
+    assert.strictEqual(actRes.approved, true, 'Instant BFT activation with owner anchor must be approved');
+
+    // 1b. Instant BFT Activation WITHOUT owner anchor -> REJECTED
+    const aggActNoAnchor = AggregateTransaction.createCompleteV1(
+      Deadline.create(),
+      [modBft.toAggregateV1(makerTrading.publicAccount)],
+      netType,
+      [],
+      UInt64.fromUint(250000)
+    );
+    const signedActNoAnchor = makerOwner.sign(aggActNoAnchor, genHash);
+    let actNoAnchorBlocked = false;
+    try {
+      await verifyAndCosignOnNode(nodeName, {
+        action: 'ACTIVATE_TRADING_ACCOUNT',
+        aggregate_payload_hex: signedActNoAnchor.payload,
+        generation_hash: genHash,
+        caller_public_key: makerOwner.publicKey,
+        trading_account_public_key: makerTrading.publicKey,
+        validator_cluster_public_key: clusterAcc.publicKey,
+        metadata_json: JSON.stringify({}),
+      });
+    } catch (e) {
+      actNoAnchorBlocked = /anchor/i.test(e.message);
+    }
+    assert.strictEqual(actNoAnchorBlocked, true, 'Instant BFT activation without owner anchor MUST be rejected');
+
+    // 2. Multi-participant SETTLEMENT with partial fills + cumulative outflow replay/over-drain guard
+    const now = Date.now();
+    const mkNonce = now * 1000 + 11;
+    const mkExpiry = now + 120_000;
+    const mkMsg = `${netType}:SiriusCLOB-v1:ORDER:XPX/USDT:sell:Limit:0.000100:10:${mkNonce}:${mkExpiry}`;
+    const mkSig = makerOwner.signData(mkMsg);
+
+    const makeTakerCtx = (amountStr, nonceOffset) => {
+      const tkNonce = now * 1000 + nonceOffset;
+      const tkExpiry = now + 120_000;
+      const tkMsg = `${netType}:SiriusCLOB-v1:ORDER:XPX/USDT:buy:Limit:0.000100:${amountStr}:${tkNonce}:${tkExpiry}`;
+      return {
+        pair: 'XPX/USDT',
+        side: 'buy',
+        type: 'Limit',
+        price: '0.000100',
+        amount: amountStr,
+        nonce: tkNonce,
+        expiry: tkExpiry,
+        signature: takerOwner.signData(tkMsg),
+        publicKey: takerOwner.publicKey.toLowerCase(),
+      };
+    };
+
+    const makerCtx = {
+      pair: 'XPX/USDT',
+      side: 'sell',
+      type: 'Limit',
+      price: '0.000100',
+      amount: '10',
+      nonce: mkNonce,
+      expiry: mkExpiry,
+      signature: mkSig,
+      publicKey: makerOwner.publicKey.toLowerCase(),
+    };
+
+    const buildMatchPayload = (xpxAtomic, usdtAtomic) => {
+      const tMaker = TransferTransaction.create(
+        Deadline.create(),
+        takerTrading.address,
+        [new Mosaic(new MosaicId(xpxHex), UInt64.fromUint(xpxAtomic))],
+        PlainMessage.create('fill'),
+        netType
+      ).toAggregateV1(makerTrading.publicAccount);
+      const tTaker = TransferTransaction.create(
+        Deadline.create(),
+        makerTrading.address,
+        [new Mosaic(new MosaicId(usdtHex), UInt64.fromUint(usdtAtomic))],
+        PlainMessage.create('fill'),
+        netType
+      ).toAggregateV1(takerTrading.publicAccount);
+      const agg = AggregateTransaction.createCompleteV1(
+        Deadline.create(),
+        [tMaker, tTaker],
+        netType,
+        [],
+        UInt64.fromUint(250000)
+      );
+      return vaultAcc.sign(agg, genHash).payload;
+    };
+
+    const participantTradingMap = {
+      [makerTrading.publicKey.toUpperCase()]: makerOwner.publicKey.toUpperCase(),
+      [takerTrading.publicKey.toUpperCase()]: takerOwner.publicKey.toUpperCase(),
+    };
+    const allowedSigners = [makerTrading.publicKey.toUpperCase(), takerTrading.publicKey.toUpperCase()];
+
+    // Partial fill 1: 4 XPX @ 0.0001 USDT (= 400 atomic USDT) -> APPROVED
+    const tkCtx1 = makeTakerCtx('4', 21);
+    const fill1 = await verifyAndCosignOnNode(nodeName, {
+      action: 'SETTLEMENT',
+      aggregate_payload_hex: buildMatchPayload(4_000_000, 400),
+      generation_hash: genHash,
+      caller_public_key: takerOwner.publicKey,
+      trading_account_public_key: takerTrading.publicKey,
+      metadata_json: JSON.stringify({
+        settlementId: `SET_OPT1_FILL1_${now}`,
+        allowedSigners,
+        vaultPublicKey: vaultAcc.publicKey.toUpperCase(),
+        participantTradingMap,
+        requireAllParticipantsVerified: true,
+        orderContext: {
+          ...tkCtx1,
+          participantContexts: {
+            [makerOwner.publicKey.toLowerCase()]: makerCtx,
+            [takerOwner.publicKey.toLowerCase()]: tkCtx1,
+          },
+        },
+      }),
+    });
+    assert.strictEqual(fill1.approved, true, 'Partial fill 1 (4/10 XPX) must be approved');
+
+    // Partial fill 2: remaining 6 XPX @ 0.0001 USDT (= 600 atomic USDT) -> APPROVED (4 + 6 = 10 XPX)
+    const tkCtx2 = makeTakerCtx('6', 22);
+    const fill2 = await verifyAndCosignOnNode(nodeName, {
+      action: 'SETTLEMENT',
+      aggregate_payload_hex: buildMatchPayload(6_000_000, 600),
+      generation_hash: genHash,
+      caller_public_key: takerOwner.publicKey,
+      trading_account_public_key: takerTrading.publicKey,
+      metadata_json: JSON.stringify({
+        settlementId: `SET_OPT1_FILL2_${now}`,
+        allowedSigners,
+        vaultPublicKey: vaultAcc.publicKey.toUpperCase(),
+        participantTradingMap,
+        requireAllParticipantsVerified: true,
+        orderContext: {
+          ...tkCtx2,
+          participantContexts: {
+            [makerOwner.publicKey.toLowerCase()]: makerCtx,
+            [takerOwner.publicKey.toLowerCase()]: tkCtx2,
+          },
+        },
+      }),
+    });
+    assert.strictEqual(fill2.approved, true, 'Partial fill 2 (6/10 XPX, cumulative 10/10) must be approved');
+
+    // Replay / Over-drain fill 3: +1 XPX on same Maker order (cumulative 11 > 10 XPX) -> REJECTED!
+    const tkCtx3 = makeTakerCtx('1', 23);
+    let overDrainBlocked = false;
+    try {
+      await verifyAndCosignOnNode(nodeName, {
+        action: 'SETTLEMENT',
+        aggregate_payload_hex: buildMatchPayload(1_000_000, 100),
+        generation_hash: genHash,
+        caller_public_key: takerOwner.publicKey,
+        trading_account_public_key: takerTrading.publicKey,
+        metadata_json: JSON.stringify({
+          settlementId: `SET_OPT1_OVERDRAIN_${now}`,
+          allowedSigners,
+          vaultPublicKey: vaultAcc.publicKey.toUpperCase(),
+          participantTradingMap,
+          requireAllParticipantsVerified: true,
+          orderContext: {
+            ...tkCtx3,
+            participantContexts: {
+              [makerOwner.publicKey.toLowerCase()]: makerCtx,
+              [takerOwner.publicKey.toLowerCase()]: tkCtx3,
+            },
+          },
+        }),
+      });
+    } catch (e) {
+      overDrainBlocked = /exceeds signed amount|exceeds signed limit/i.test(e.message);
+    }
+    assert.strictEqual(overDrainBlocked, true, 'Cumulative replay/over-drain beyond Maker signed order MUST be rejected by validator');
+
+    // Forged Maker signature -> REJECTED!
+    const tkCtx4 = makeTakerCtx('1', 24);
+    let forgedMakerBlocked = false;
+    try {
+      await verifyAndCosignOnNode(nodeName, {
+        action: 'SETTLEMENT',
+        aggregate_payload_hex: buildMatchPayload(1_000_000, 100),
+        generation_hash: genHash,
+        caller_public_key: takerOwner.publicKey,
+        trading_account_public_key: takerTrading.publicKey,
+        metadata_json: JSON.stringify({
+          settlementId: `SET_OPT1_FORGED_${now}`,
+          allowedSigners,
+          vaultPublicKey: vaultAcc.publicKey.toUpperCase(),
+          participantTradingMap,
+          requireAllParticipantsVerified: true,
+          orderContext: {
+            ...tkCtx4,
+            participantContexts: {
+              [makerOwner.publicKey.toLowerCase()]: { ...makerCtx, signature: '00'.repeat(64) },
+              [takerOwner.publicKey.toLowerCase()]: tkCtx4,
+            },
+          },
+        }),
+      });
+    } catch (e) {
+      forgedMakerBlocked = /signature/i.test(e.message);
+    }
+    assert.strictEqual(forgedMakerBlocked, true, 'Forged Maker Ed25519 signature MUST be rejected by validator');
+
+    // 3. WITHDRAWAL on minApproval=1: valid owner-initiated with 0-mosaic anchor -> APPROVED; forged initiator -> REJECTED
+    const origFetch = global.fetch;
+    global.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        account: {
+          mosaics: [{ id: [0xE40549D7, 0x13BFC518], amount: [5_000_000, 0] }],
+        },
+      }),
+    });
+    try {
+      const wdTx = TransferTransaction.create(
+        Deadline.create(),
+        makerOwner.address,
+        [new Mosaic(new MosaicId(xpxHex), UInt64.fromUint(2_000_000))],
+        PlainMessage.create('wd'),
+        netType
+      ).toAggregateV1(makerTrading.publicAccount);
+      const wdAnchor = TransferTransaction.create(
+        Deadline.create(),
+        makerTrading.address,
+        [],
+        PlainMessage.create('SiriusCLOB:WITHDRAW_AUTH'),
+        netType
+      ).toAggregateV1(makerOwner.publicAccount);
+      const aggWd = AggregateTransaction.createCompleteV1(
+        Deadline.create(),
+        [wdTx, wdAnchor],
+        netType,
+        [],
+        UInt64.fromUint(250000)
+      );
+      const signedWdValid = makerOwner.sign(aggWd, genHash);
+      const wdOk = await verifyAndCosignOnNode(nodeName, {
+        action: 'WITHDRAWAL',
+        aggregate_payload_hex: signedWdValid.payload,
+        generation_hash: genHash,
+        caller_public_key: makerOwner.publicKey,
+        trading_account_public_key: makerTrading.publicKey,
+        metadata_json: JSON.stringify({
+          recipientAddress: makerOwner.address.plain(),
+          mosaics: [{ mosaicHex: xpxHex, maxWithdrawableAtomic: '5000000', requestedAmountAtomic: '2000000' }],
+        }),
+      });
+      assert.strictEqual(wdOk.approved, true, 'Owner-initiated WITHDRAWAL with 0-mosaic anchor must be approved');
+
+      // Compromised gateway forging outer initiator as attacker -> REJECTED!
+      const signedWdForged = attacker.sign(aggWd, genHash);
+      let wdForgedBlocked = false;
+      try {
+        await verifyAndCosignOnNode(nodeName, {
+          action: 'WITHDRAWAL',
+          aggregate_payload_hex: signedWdForged.payload,
+          generation_hash: genHash,
+          caller_public_key: makerOwner.publicKey,
+          trading_account_public_key: makerTrading.publicKey,
+          metadata_json: JSON.stringify({
+            recipientAddress: makerOwner.address.plain(),
+            mosaics: [{ mosaicHex: xpxHex, maxWithdrawableAtomic: '5000000', requestedAmountAtomic: '2000000' }],
+          }),
+        });
+      } catch (e) {
+        wdForgedBlocked = /outer initiator/i.test(e.message);
+      }
+      assert.strictEqual(wdForgedBlocked, true, 'Forged outer initiator on WITHDRAWAL MUST be rejected');
+    } finally {
+      global.fetch = origFetch;
+    }
+  });
+
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
 
   console.log(`\n🎉 Red-Team 5-Pass Hardening Suite: ${passed} tests passed.\n`);

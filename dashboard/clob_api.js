@@ -4177,6 +4177,9 @@ async function _placeOrderUnlocked(orderReq) {
               participantContexts,
             },
           });
+          if (pendingSettlement && pendingSettlement.txHash) {
+            onChainTxHash = pendingSettlement.txHash;
+          }
         } catch (settleErr) {
           console.warn('[TradingCosigner] Pending settlement creation warning:', settleErr.message);
         }

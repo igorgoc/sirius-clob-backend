@@ -212,11 +212,63 @@ function parseDecimalToBigIntValidator(valStr, decimals) {
   return BigInt(intPart + paddedFrac);
 }
 
-function verifySettlementAgainstOrderContext(nodeName, tx, callerPub, tradingPub, metadata, networkType) {
-  if (!tradingPub || !/^[0-9A-F]{64}$/.test(tradingPub)) {
-    throw new Error(`Security rejection on ${nodeName}: missing or invalid trading_account_public_key for SETTLEMENT`);
+// Per-node persistent cumulative order-outflow tracker to block split-settlement replay/over-drain
+const validatorOrderOutflowCaches = new Map();
+
+function getValidatorOutflowFile(nodeName) {
+  return path.join(CLUSTER_DIR, nodeName, 'cosigned_order_outflows.json');
+}
+
+function loadValidatorOrderOutflows(nodeName) {
+  if (validatorOrderOutflowCaches.has(nodeName)) {
+    return validatorOrderOutflowCaches.get(nodeName);
   }
-  const ctx = metadata && metadata.orderContext;
+  const map = new Map();
+  const fp = getValidatorOutflowFile(nodeName);
+  try {
+    if (fs.existsSync(fp)) {
+      const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        for (const [k, v] of Object.entries(raw)) {
+          if (v && typeof v === 'object') {
+            map.set(k, {
+              outXpx: BigInt(v.outXpx || '0'),
+              outQuote: BigInt(v.outQuote || '0'),
+              settlementIds: new Set(Array.isArray(v.settlementIds) ? v.settlementIds : []),
+              updatedAt: Number(v.updatedAt || 0),
+            });
+          }
+        }
+      }
+    }
+  } catch (_) {}
+  validatorOrderOutflowCaches.set(nodeName, map);
+  return map;
+}
+
+function saveValidatorOrderOutflows(nodeName, map) {
+  try {
+    // Prune entries older than 7 days to keep file compact
+    const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const obj = {};
+    for (const [k, v] of map.entries()) {
+      if (v.updatedAt && v.updatedAt < cutoff) continue;
+      obj[k] = {
+        outXpx: v.outXpx.toString(),
+        outQuote: v.outQuote.toString(),
+        settlementIds: Array.from(v.settlementIds).slice(-50),
+        updatedAt: v.updatedAt || Date.now(),
+      };
+    }
+    const fp = getValidatorOutflowFile(nodeName);
+    fs.mkdirSync(path.dirname(fp), { recursive: true, mode: 0o700 });
+    const tmp = `${fp}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, fp);
+  } catch (_) {}
+}
+
+function verifySingleParticipantSettlement(nodeName, tx, expectedSignerPub, participantTradingPub, ctx, networkType, settlementId, outflowMap) {
   if (!ctx || !ctx.signature) {
     throw new Error(`Security rejection on ${nodeName}: missing signed orderContext for SETTLEMENT`);
   }
@@ -224,12 +276,14 @@ function verifySettlementAgainstOrderContext(nodeName, tx, callerPub, tradingPub
   if (!/^[0-9a-fA-F]{128}$/.test(sigHex)) {
     throw new Error(`Security rejection on ${nodeName}: malformed orderContext signature`);
   }
-
   const sdk = getXpxSdk();
   const { KeyPair, DerivationScheme, Address } = sdk;
-  const signerPub = String(ctx.publicKey || callerPub || '').toUpperCase();
+  const signerPub = String(ctx.publicKey || expectedSignerPub || '').toUpperCase();
   if (!signerPub || !/^[0-9A-F]{64}$/.test(signerPub)) {
     throw new Error(`Security rejection on ${nodeName}: invalid orderContext publicKey`);
+  }
+  if (expectedSignerPub && signerPub !== expectedSignerPub.toUpperCase()) {
+    throw new Error(`Security rejection on ${nodeName}: orderContext publicKey ${signerPub} does not match expected owner ${expectedSignerPub}`);
   }
   // Security: Always derive domain separator from the validator's own networkType (blocks cross-network replay)
   const domainSep = `${networkType}:SiriusCLOB-v1`;
@@ -251,7 +305,8 @@ function verifySettlementAgainstOrderContext(nodeName, tx, callerPub, tradingPub
     throw new Error(`Security rejection on ${nodeName}: forged or invalid user order signature in settlement`);
   }
 
-  const tradingAddr = Address.createFromPublicKey(tradingPub, Number(networkType)).plain().replace(/[- ]/g, '').toUpperCase();
+  const tradingPubUpper = String(participantTradingPub || '').toUpperCase();
+  const tradingAddr = Address.createFromPublicKey(tradingPubUpper, Number(networkType)).plain().replace(/[- ]/g, '').toUpperCase();
   const specs = getMosaicSpecForAsset(networkType);
   const xpxHex = specs.XPX;
   const quoteSym = normPair.endsWith('/BNB') ? 'BNB' : 'USDT';
@@ -263,6 +318,9 @@ function verifySettlementAgainstOrderContext(nodeName, tx, callerPub, tradingPub
     const sPub = inner.signer ? inner.signer.publicKey.toUpperCase() : '';
     const recipObj = inner.recipient || inner.recipientAddress;
     const rAddr = recipObj && typeof recipObj.plain === 'function' ? recipObj.plain().replace(/[- ]/g, '').toUpperCase() : '';
+    if (sPub === tradingPubUpper && rAddr === tradingAddr) {
+      throw new Error(`Security rejection on ${nodeName}: refused self-transfer loop on Trading Account ${tradingPubUpper}`);
+    }
     for (const m of (inner.mosaics || [])) {
       const mHex = m.id.toHex().toUpperCase();
       const amt = m.amount && typeof m.amount.toHex === 'function'
@@ -271,7 +329,7 @@ function verifySettlementAgainstOrderContext(nodeName, tx, callerPub, tradingPub
       if (amt <= 0n) {
         throw new Error(`Security rejection on ${nodeName}: settlement transfer mosaic amount must be > 0`);
       }
-      if (sPub === tradingPub) outByHex.set(mHex, (outByHex.get(mHex) || 0n) + amt);
+      if (sPub === tradingPubUpper) outByHex.set(mHex, (outByHex.get(mHex) || 0n) + amt);
       if (rAddr === tradingAddr) inByHex.set(mHex, (inByHex.get(mHex) || 0n) + amt);
     }
   }
@@ -294,14 +352,20 @@ function verifySettlementAgainstOrderContext(nodeName, tx, callerPub, tradingPub
     }
   }
 
+  const fingerprint = `${signerPub}:${String(ctx.nonce)}:${sigHex.slice(0, 16)}`;
+  const prevAcc = outflowMap ? outflowMap.get(fingerprint) : null;
+  const alreadyCounted = Boolean(settlementId && prevAcc && prevAcc.settlementIds.has(String(settlementId)));
+  const cumOutXpx = (prevAcc && !alreadyCounted ? prevAcc.outXpx : 0n) + outXpx;
+  const cumOutQuote = (prevAcc && !alreadyCounted ? prevAcc.outQuote : 0n) + outQuote;
+
   if (normSide === 'buy') {
     if (outXpx > 0n) {
       throw new Error(`Security rejection on ${nodeName}: BUY settlement cannot send XPX out of Trading Account`);
     }
     const maxQuoteBase = (orderAmtAtomic * limitPriceTicks + PRICE_SCALE - 1n) / PRICE_SCALE;
     const maxQuoteWithFee = (maxQuoteBase * 102n) / 100n + 1000n;
-    if (outQuote > maxQuoteWithFee) {
-      throw new Error(`Security rejection on ${nodeName}: BUY quote outflow ${outQuote} exceeds signed limit ${maxQuoteWithFee}`);
+    if (outQuote > maxQuoteWithFee || cumOutQuote > maxQuoteWithFee) {
+      throw new Error(`Security rejection on ${nodeName}: BUY quote outflow ${cumOutQuote} exceeds signed limit ${maxQuoteWithFee}`);
     }
     if (outQuote > 0n && inXpx === 0n) {
       throw new Error(`Security rejection on ${nodeName}: BUY settlement sends quote without delivering XPX`);
@@ -317,8 +381,8 @@ function verifySettlementAgainstOrderContext(nodeName, tx, callerPub, tradingPub
       throw new Error(`Security rejection on ${nodeName}: SELL settlement cannot send quote out of Trading Account`);
     }
     const maxXpxWithFee = (orderAmtAtomic * 102n) / 100n + 1000n;
-    if (outXpx > maxXpxWithFee) {
-      throw new Error(`Security rejection on ${nodeName}: SELL XPX outflow ${outXpx} exceeds signed amount ${maxXpxWithFee}`);
+    if (outXpx > maxXpxWithFee || cumOutXpx > maxXpxWithFee) {
+      throw new Error(`Security rejection on ${nodeName}: SELL XPX outflow ${cumOutXpx} exceeds signed amount ${maxXpxWithFee}`);
     }
     if (outXpx > 0n && inQuote === 0n) {
       throw new Error(`Security rejection on ${nodeName}: SELL settlement sends XPX without delivering ${quoteSym}`);
@@ -330,6 +394,73 @@ function verifySettlementAgainstOrderContext(nodeName, tx, callerPub, tradingPub
       }
     }
   }
+
+  return { fingerprint, outXpx, outQuote };
+}
+
+function verifySettlementAgainstOrderContext(nodeName, tx, callerPub, tradingPub, metadata, networkType) {
+  if (!tradingPub || !/^[0-9A-F]{64}$/.test(tradingPub)) {
+    throw new Error(`Security rejection on ${nodeName}: missing or invalid trading_account_public_key for SETTLEMENT`);
+  }
+  const rootCtx = metadata && metadata.orderContext;
+  if (!rootCtx || !rootCtx.signature) {
+    throw new Error(`Security rejection on ${nodeName}: missing signed orderContext for SETTLEMENT`);
+  }
+
+  const settlementId = metadata && metadata.settlementId ? String(metadata.settlementId) : '';
+  const outflowMap = loadValidatorOrderOutflows(nodeName);
+  const verifiedUpdates = [];
+
+  // 1. Always verify primary participant (Taker / callerPub)
+  verifiedUpdates.push(
+    verifySingleParticipantSettlement(nodeName, tx, callerPub, tradingPub, rootCtx, networkType, settlementId, outflowMap)
+  );
+
+  // 2. Multi-participant BFT Zero-Trust Verification (Option 1 Instant DEX + P2P):
+  // Independently verify EVERY OTHER non-Vault Trading Account that has an outflow in this aggregate!
+  const vaultPubUpper = String((metadata && metadata.vaultPublicKey) || '').toUpperCase();
+  const tradingToOwner = (metadata && metadata.participantTradingMap && typeof metadata.participantTradingMap === 'object')
+    ? metadata.participantTradingMap
+    : {};
+  const pContexts = (rootCtx && rootCtx.participantContexts && typeof rootCtx.participantContexts === 'object')
+    ? rootCtx.participantContexts
+    : {};
+
+  const outgoingSigners = new Set();
+  for (const inner of tx.innerTransactions) {
+    const sPub = inner.signer ? inner.signer.publicKey.toUpperCase() : '';
+    if (sPub && sPub !== tradingPub.toUpperCase() && (!vaultPubUpper || sPub !== vaultPubUpper)) {
+      outgoingSigners.add(sPub);
+    }
+  }
+
+  for (const otherTradingPub of outgoingSigners) {
+    const ownerPub = String(
+      tradingToOwner[otherTradingPub] ||
+      tradingToOwner[otherTradingPub.toLowerCase()] ||
+      ''
+    ).toUpperCase();
+    const otherCtx = ownerPub
+      ? (pContexts[ownerPub.toLowerCase()] || pContexts[ownerPub] || null)
+      : null;
+    if (!ownerPub || !otherCtx) {
+      // If metadata explicitly flags instantBftParticipants or participantTradingMap is provided, fail closed!
+      if (
+        (metadata && metadata.requireAllParticipantsVerified) ||
+        Object.keys(tradingToOwner).length > 0
+      ) {
+        throw new Error(
+          `Security rejection on ${nodeName}: missing signed participantContext for outgoing Trading Account ${otherTradingPub.slice(0, 12)}...`
+        );
+      }
+      continue;
+    }
+    verifiedUpdates.push(
+      verifySingleParticipantSettlement(nodeName, tx, ownerPub, otherTradingPub, otherCtx, networkType, settlementId, outflowMap)
+    );
+  }
+
+  return { outflowMap, verifiedUpdates, settlementId };
 }
 
 async function verifyAndCosignOnNode(nodeName, req) {
@@ -367,32 +498,71 @@ async function verifyAndCosignOnNode(nodeName, req) {
   if (!Array.isArray(tx.innerTransactions) || tx.innerTransactions.length === 0) {
     throw new Error('Rejected aggregate transaction with 0 inner transactions');
   }
+  // Catapult binary wire header: 4B size (0..8) + 64B signature (8..136) + 32B outer signer pubkey (136..200)
+  const outerSignerPub = (tx.signer && tx.signer.publicKey)
+    ? String(tx.signer.publicKey).toUpperCase()
+    : (payloadHex.length >= 200 && /^[0-9a-fA-F]+$/.test(payloadHex.slice(136, 200))
+      ? payloadHex.slice(136, 200).toUpperCase()
+      : '');
+
+  let pendingSettlementOutflowCommit = null;
 
   if (action === 'ACTIVATE_TRADING_ACCOUNT') {
-    if (tx.innerTransactions.length !== 1) {
-      throw new Error(`ACTIVATE_TRADING_ACCOUNT must contain exactly 1 inner transaction (got ${tx.innerTransactions.length})`);
+    if (tx.innerTransactions.length < 1 || tx.innerTransactions.length > 2) {
+      throw new Error(`ACTIVATE_TRADING_ACCOUNT must contain 1 or 2 inner transactions (got ${tx.innerTransactions.length})`);
     }
-    const inner = tx.innerTransactions[0];
-    if (inner.type !== TransactionType.MODIFY_MULTISIG_ACCOUNT) {
-      throw new Error(`Expected MODIFY_MULTISIG_ACCOUNT (16725), got ${inner.type}`);
+    const modTxs = tx.innerTransactions.filter((it) => it.type === TransactionType.MODIFY_MULTISIG_ACCOUNT);
+    const otherTxs = tx.innerTransactions.filter((it) => it.type !== TransactionType.MODIFY_MULTISIG_ACCOUNT);
+    if (modTxs.length !== 1) {
+      throw new Error(`ACTIVATE_TRADING_ACCOUNT must contain strictly 1 MODIFY_MULTISIG_ACCOUNT (got ${modTxs.length})`);
     }
+    const inner = modTxs[0];
     if (!inner.signer || inner.signer.publicKey.toUpperCase() !== tradingPub) {
       throw new Error('ModifyMultisigAccount signer does not match trading_account_public_key');
     }
-    if (inner.minApprovalDelta !== 2 || inner.minRemovalDelta !== 2) {
-      throw new Error(`Security rejection: minApprovalDelta and minRemovalDelta must both be 2 (got ${inner.minApprovalDelta}/${inner.minRemovalDelta})`);
-    }
-    if (!Array.isArray(inner.modifications) || inner.modifications.length !== 2) {
-      throw new Error('Security rejection: Trading Account must have exactly 2 cosignatories (User + ValidatorCluster)');
-    }
-    const modPks = inner.modifications.map((m) => {
+    const modPks = (inner.modifications || []).map((m) => {
       if (m.type !== 0) {
         throw new Error('Security rejection: Only Add cosignatory modifications are permitted during activation');
       }
       return m.cosignatoryPublicAccount.publicKey.toUpperCase();
     });
-    if (!modPks.includes(callerPub) || !clusterPub || !modPks.includes(clusterPub)) {
-      throw new Error('Security rejection: Modifications must strictly include [UserMainPublicKey, ValidatorClusterPublicKey]');
+
+    const isInstantBftMode = inner.minApprovalDelta === 1 && inner.minRemovalDelta === 1 && modPks.length === 1;
+    const isTwoOfTwoMode = inner.minApprovalDelta === 2 && inner.minRemovalDelta === 2 && modPks.length === 2;
+    if (!isInstantBftMode && !isTwoOfTwoMode) {
+      throw new Error(
+        `Security rejection: unsupported activation thresholds (${inner.minApprovalDelta}/${inner.minRemovalDelta}, cosigs=${modPks.length})`
+      );
+    }
+    if (isInstantBftMode) {
+      if (!clusterPub || !modPks.includes(clusterPub)) {
+        throw new Error('Security rejection: Instant BFT Trading Account cosignatory must strictly be [ValidatorClusterPublicKey]');
+      }
+      if (!outerSignerPub || outerSignerPub !== callerPub) {
+        throw new Error('Security rejection: Instant BFT activation outer initiator must be caller_public_key');
+      }
+      if (otherTxs.length !== 1) {
+        throw new Error('Security rejection: Instant BFT activation must include 1 owner authorization anchor transfer');
+      }
+      // Require 0-mosaic Transfer signed by callerPub -> tradingPub to prove Owner authorization on L1
+      for (const anchor of otherTxs) {
+        if (anchor.type !== TransactionType.TRANSFER) {
+          throw new Error(`Security rejection: unexpected inner tx type ${anchor.type} in Instant BFT activation`);
+        }
+        if (!anchor.signer || anchor.signer.publicKey.toUpperCase() !== callerPub) {
+          throw new Error('Security rejection: Instant BFT activation anchor must be signed by caller_public_key');
+        }
+        if (Array.isArray(anchor.mosaics) && anchor.mosaics.length > 0) {
+          throw new Error('Security rejection: Instant BFT activation anchor transfer must carry 0 mosaics');
+        }
+      }
+    } else {
+      if (otherTxs.length > 0) {
+        throw new Error('Security rejection: 2-of-2 activation must contain strictly 1 ModifyMultisigAccountTransaction');
+      }
+      if (!modPks.includes(callerPub) || !clusterPub || !modPks.includes(clusterPub)) {
+        throw new Error('Security rejection: Modifications must strictly include [UserMainPublicKey, ValidatorClusterPublicKey]');
+      }
     }
   } else if (action === 'WITHDRAWAL') {
     if (!tradingPub || !callerPub) {
@@ -411,7 +581,13 @@ async function verifyAndCosignOnNode(nodeName, req) {
       if (inner.type !== TransactionType.TRANSFER) {
         throw new Error(`Security rejection: WITHDRAWAL aggregate may ONLY contain TRANSFER transactions (got ${inner.type})`);
       }
-      if (!inner.signer || inner.signer.publicKey.toUpperCase() !== tradingPub) {
+      const sPub = inner.signer ? inner.signer.publicKey.toUpperCase() : '';
+      const innerMosaics = Array.isArray(inner.mosaics) ? inner.mosaics : [];
+      // Allow an optional 0-mosaic authorization anchor signed by callerPub (required by Catapult for minApproval=1 outer initiator)
+      if (sPub === callerPub && innerMosaics.length === 0) {
+        continue;
+      }
+      if (sPub !== tradingPub) {
         throw new Error('Security rejection: All withdrawal transfers must originate from trading_account_public_key');
       }
       const recipObj = inner.recipient || inner.recipientAddress;
@@ -419,7 +595,7 @@ async function verifyAndCosignOnNode(nodeName, req) {
       if (!recipAddr || (recipAddr !== expectedRecipientRaw && (!feeCollectorAddr || recipAddr !== feeCollectorAddr))) {
         throw new Error(`Security rejection: Transfer recipient ${recipAddr} does not match approved recipient ${expectedRecipientRaw}`);
       }
-      for (const m of (inner.mosaics || [])) {
+      for (const m of innerMosaics) {
         const mHex = m.id.toHex().toUpperCase();
         const amt = BigInt(m.amount.compact ? m.amount.compact() : m.amount);
         if (amt <= 0n) {
@@ -444,6 +620,9 @@ async function verifyAndCosignOnNode(nodeName, req) {
     const approvedHexSet = new Set(checks.map((c) => String(c.mosaicHex || '').toUpperCase()).filter(Boolean));
     if (approvedHexSet.size === 0) {
       throw new Error(`Security rejection on ${nodeName}: missing approved mosaic list in WITHDRAWAL metadata`);
+    }
+    if (!outerSignerPub || outerSignerPub !== callerPub) {
+      throw new Error(`Security rejection on ${nodeName}: WITHDRAWAL outer initiator must strictly be caller_public_key`);
     }
     for (const [mKey] of totalOutgoingByMosaic.entries()) {
       if (!approvedHexSet.has(mKey)) {
@@ -499,13 +678,31 @@ async function verifyAndCosignOnNode(nodeName, req) {
       }
     }
     const settlementNetType = Number(process.env.SIRIUS_NETWORK_TYPE || (String(process.env.SIRIUS_NETWORK || '').toLowerCase() === 'mainnet' ? 184 : 168));
-    verifySettlementAgainstOrderContext(nodeName, tx, callerPub, tradingPub, metadata, settlementNetType);
+    pendingSettlementOutflowCommit = verifySettlementAgainstOrderContext(nodeName, tx, callerPub, tradingPub, metadata, settlementNetType);
   } else {
     throw new Error(`Unsupported cosign action: ${action}`);
   }
 
   const validatorAcc = getOrInitNodeValidatorAccount(nodeName);
   const cosig = CosignatureTransaction.signTransactionPayload(validatorAcc, payloadHex, generationHash);
+
+  // Record verified cumulative order outflows ONLY AFTER all security checks and cosigning succeeded
+  if (pendingSettlementOutflowCommit && pendingSettlementOutflowCommit.verifiedUpdates.length > 0) {
+    const { outflowMap, verifiedUpdates, settlementId } = pendingSettlementOutflowCommit;
+    const nowTs = Date.now();
+    for (const u of verifiedUpdates) {
+      const cur = outflowMap.get(u.fingerprint) || { outXpx: 0n, outQuote: 0n, settlementIds: new Set(), updatedAt: nowTs };
+      if (!settlementId || !cur.settlementIds.has(settlementId)) {
+        cur.outXpx += u.outXpx;
+        cur.outQuote += u.outQuote;
+        if (settlementId) cur.settlementIds.add(settlementId);
+        cur.updatedAt = nowTs;
+        outflowMap.set(u.fingerprint, cur);
+      }
+    }
+    saveValidatorOrderOutflows(nodeName, outflowMap);
+  }
+
   return {
     approved: true,
     error: '',
