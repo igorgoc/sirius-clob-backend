@@ -1462,6 +1462,81 @@ async function main() {
     }
   });
 
+  await test('Encrypted Validator Keystore (AES-256-GCM + scrypt): round-trip, tamper/AAD rejection, fail-closed & CLI migration', () => {
+    const { spawnSync } = require('child_process');
+    const { Account } = require('tsjs-xpx-chain-sdk');
+    const ks = require('../executor/validator_keystore');
+
+    const acc = Account.generateNewAccount(168);
+    const pass = 'correct-horse-battery-staple-2026!';
+    // Use lower N=16384 in unit test for speed while verifying full AES-256-GCM + scrypt + AAD path
+    const env = ks.encryptValidatorKeyRecord(
+      {
+        nodeName: 'node-enc-test',
+        networkType: 168,
+        address: acc.address.plain(),
+        publicKey: acc.publicKey,
+        privateKey: acc.privateKey,
+      },
+      pass,
+      { N: 16384 }
+    );
+    assert.strictEqual(env.cipher, 'aes-256-gcm');
+    assert.strictEqual(env.kdf, 'scrypt');
+    assert.strictEqual(JSON.stringify(env).includes(acc.privateKey), false, 'Plaintext privateKey MUST NEVER appear in encrypted envelope');
+
+    // Valid decrypt succeeds
+    const dec = ks.decryptValidatorKeyEnvelope(env, pass);
+    assert.strictEqual(dec.privateKey.toUpperCase(), acc.privateKey.toUpperCase());
+    assert.strictEqual(dec.publicKey.toUpperCase(), acc.publicKey.toUpperCase());
+
+    // Wrong passphrase -> REJECTED
+    assert.throws(() => ks.decryptValidatorKeyEnvelope(env, 'wrong-passphrase-123'), /Failed to decrypt|invalid passphrase/i);
+
+    // Tampered AAD metadata (swapped nodeName or publicKey) -> REJECTED by GCM authTag!
+    assert.throws(() => ks.decryptValidatorKeyEnvelope({ ...env, nodeName: 'rogue-node' }, pass), /Failed to decrypt/i);
+
+    // Tampered ciphertext -> REJECTED by GCM authTag!
+    const flipped = (env.ciphertext[0] === '0' ? 'f' : '0') + env.ciphertext.slice(1);
+    assert.throws(() => ks.decryptValidatorKeyEnvelope({ ...env, ciphertext: flipped }, pass), /Failed to decrypt/i);
+
+    // End-to-end CLI test against sirius-validator-node/scripts/keystore.js (init -> inspect -> verify -> encrypt + shred)
+    const cliPath = '/Users/igorgoc/Projects/sirius-validator-node/scripts/keystore.js';
+    if (fs.existsSync(cliPath)) {
+      const ksDir = path.join(tmpDir, 'ks_cli_cluster');
+      const passFile = path.join(tmpDir, 'ks_pass.txt');
+      fs.writeFileSync(passFile, pass, { mode: 0o600 });
+      const cliEnv = {
+        ...process.env,
+        SIRIUS_CLUSTER_DIR: ksDir,
+        SIRIUS_KEYSTORE_PASSPHRASE_FILE: passFile,
+      };
+
+      const initRun = spawnSync(process.execPath, [cliPath, 'init', '--node', 'node1'], { env: cliEnv, encoding: 'utf8' });
+      assert.strictEqual(initRun.status, 0, `keystore init failed: ${initRun.stderr}`);
+      const encFile = path.join(ksDir, 'node1', 'validator_key.enc');
+      assert.ok(fs.existsSync(encFile), 'validator_key.enc must be created');
+      assert.strictEqual(fs.existsSync(path.join(ksDir, 'node1', 'validator_key.json')), false, 'Plaintext validator_key.json must NOT be created on init');
+
+      const inspectRun = spawnSync(process.execPath, [cliPath, 'inspect', '--node', 'node1'], { env: { ...process.env, SIRIUS_CLUSTER_DIR: ksDir }, encoding: 'utf8' });
+      assert.strictEqual(inspectRun.status, 0, `keystore inspect failed: ${inspectRun.stderr}`);
+      assert.ok(inspectRun.stdout.includes('"cipher": "aes-256-gcm"'));
+
+      const verifyRun = spawnSync(process.execPath, [cliPath, 'verify', '--node', 'node1'], { env: cliEnv, encoding: 'utf8' });
+      assert.strictEqual(verifyRun.status, 0, `keystore verify failed: ${verifyRun.stderr}`);
+
+      // Test encrypt migration from plaintext validator_key.json -> validator_key.enc + secure shred
+      const n2Dir = path.join(ksDir, 'node2');
+      fs.mkdirSync(n2Dir, { recursive: true });
+      const plainPath = path.join(n2Dir, 'validator_key.json');
+      fs.writeFileSync(plainPath, JSON.stringify({ nodeName: 'node2', networkType: 168, address: acc.address.plain(), publicKey: acc.publicKey, privateKey: acc.privateKey }), { mode: 0o600 });
+      const encRun = spawnSync(process.execPath, [cliPath, 'encrypt', '--node', 'node2'], { env: cliEnv, encoding: 'utf8' });
+      assert.strictEqual(encRun.status, 0, `keystore encrypt failed: ${encRun.stderr}`);
+      assert.ok(fs.existsSync(path.join(n2Dir, 'validator_key.enc')), 'Encrypted validator_key.enc must exist after migration');
+      assert.strictEqual(fs.existsSync(plainPath), false, 'Plaintext validator_key.json MUST be shredded & removed after encrypt');
+    }
+  });
+
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
 
   console.log(`\n🎉 Red-Team 5-Pass Hardening Suite: ${passed} tests passed.\n`);
