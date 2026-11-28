@@ -756,7 +756,10 @@ async function discoverTradingAccountStatus(ownerPublicKeyOrAddress, existingLoc
   if (!record && ownerAddress) {
     try {
       const nodeUrl = testnetClient.getActiveNodeUrl();
-      const inputMs = await testnetClient.fetchJson(`${nodeUrl}/account/${ownerAddress}/multisig`, 3500);
+      let inputMs = null;
+      try {
+        inputMs = await testnetClient.fetchJson(`${nodeUrl}/account/${ownerAddress}/multisig`, 3500);
+      } catch (_) {}
       const msObj = inputMs && inputMs.multisig;
       const inputCosigs = ((msObj && msObj.cosignatories) || []).map((c) => String(c).toUpperCase());
 
@@ -779,7 +782,7 @@ async function discoverTradingAccountStatus(ownerPublicKeyOrAddress, existingLoc
         }
       }
 
-      // Case 2: Queried with Main Owner address/publicKey -> inspect its multisigAccounts
+      // Case 2: Queried with Main Owner address/publicKey -> inspect its multisigAccounts (Legacy 2-of-2)
       if (!record) {
         const multisigAccounts = (msObj && msObj.multisigAccounts) || [];
         for (const candPub of multisigAccounts) {
@@ -801,6 +804,75 @@ async function discoverTradingAccountStatus(ownerPublicKeyOrAddress, existingLoc
                 status: 'active',
               });
               break;
+            }
+          } catch (_) {}
+        }
+      }
+
+      // Case 3: On-Chain L1 Self-Discovery for Instant 1-Click BFT Trading Accounts (minApproval = 1):
+      // Owner is NOT a multisig cosignatory of T_user; discover via confirmed ACTIVATE_BFT aggregate tx!
+      if (!record) {
+        let resolvedOwnerPub = ownerPublicKey ? ownerPublicKey.toUpperCase() : '';
+        if (!resolvedOwnerPub && ownerAddress) {
+          try {
+            const accInfo = await testnetClient.fetchJson(`${nodeUrl}/account/${ownerAddress}`, 3500);
+            const pk = accInfo && accInfo.account && accInfo.account.publicKey;
+            if (pk && /^[0-9A-Fa-f]{64}$/.test(pk) && !/^0+$/.test(pk)) {
+              resolvedOwnerPub = pk.toUpperCase();
+            }
+          } catch (_) {}
+        }
+        if (resolvedOwnerPub) {
+          const expectedMemoHex = Buffer.from(`SiriusCLOB:ACTIVATE_BFT:${resolvedOwnerPub}`, 'utf8').toString('hex').toUpperCase();
+          try {
+            const txList = await testnetClient.fetchJson(
+              `${nodeUrl}/transactions/confirmed?signerPublicKey=${resolvedOwnerPub}&pageSize=25`,
+              4000
+            );
+            const items = Array.isArray(txList && txList.data) ? txList.data : (Array.isArray(txList) ? txList : []);
+            for (const item of items) {
+              const t = item && item.transaction;
+              const hash = item && item.meta && item.meta.hash;
+              // 16705 = AGGREGATE_COMPLETE_V1
+              if (!t || Number(t.type) !== 16705 || !hash) continue;
+              const full = await testnetClient.fetchJson(`${nodeUrl}/transactions/confirmed/${hash}`, 3500);
+              const inners = Array.isArray(full && full.transaction && full.transaction.transactions)
+                ? full.transaction.transactions
+                : [];
+              let candTradingPub = '';
+              let hasValidAnchor = false;
+              for (const innWrap of inners) {
+                const inn = innWrap && innWrap.transaction;
+                if (!inn) continue;
+                if (Number(inn.type) === 16725 && inn.signer && /^[0-9A-Fa-f]{64}$/.test(inn.signer)) {
+                  candTradingPub = String(inn.signer).toUpperCase();
+                }
+                if (
+                  Number(inn.type) === 16724 &&
+                  String(inn.signer || '').toUpperCase() === resolvedOwnerPub &&
+                  String((inn.message && inn.message.payload) || '').toUpperCase() === expectedMemoHex
+                ) {
+                  hasValidAnchor = true;
+                }
+              }
+              if (candTradingPub && hasValidAnchor) {
+                const candAddr = Address.createFromPublicKey(candTradingPub, config.NETWORK_TYPE).plain();
+                const candMs = await testnetClient.fetchJson(`${nodeUrl}/account/${candAddr}/multisig`, 3500);
+                if (candMs && isValidInstantBftTradingMultisig(candMs.multisig, cfg.clusterPublicKey)) {
+                  record = clobDb.saveTradingAccount({
+                    tradingPublicKey: candTradingPub.toLowerCase(),
+                    tradingAddress: candAddr,
+                    ownerPublicKey: resolvedOwnerPub.toLowerCase(),
+                    ownerAddress,
+                    validatorClusterPublicKey: cfg.clusterPublicKey,
+                    validatorClusterAddress: cfg.clusterAddress,
+                    minApproval: 1,
+                    activationTxHash: hash,
+                    status: 'active',
+                  });
+                  break;
+                }
+              }
             }
           } catch (_) {}
         }
