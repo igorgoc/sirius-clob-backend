@@ -5,7 +5,11 @@
 'use strict';
 
 const assert = require('assert');
+const sdk = require('tsjs-xpx-chain-sdk');
+const config = require('../dashboard/testnet2_config');
 const l1 = require('../dashboard/native_l1_exchange');
+const bft = require('../dashboard/bft_l1_services');
+const mm = require('./native_l1_market_maker');
 
 let passed = 0;
 function test(name, fn) {
@@ -434,6 +438,355 @@ async function testAsync(name, fn) {
     assert.strictEqual(repCross.txPlan.transactions[0].kind, 'REMOVE_EXCHANGE_OFFER');
     assert.strictEqual(repCross.txPlan.transactions[1].kind, 'EXCHANGE_OFFER');
     assert.strictEqual(repCross.txPlan.transactions[2].kind, 'ADD_EXCHANGE_OFFER');
+  });
+
+  // =========================================================================
+  // PHASE 1 & PHASE 2: 2-Hop BNB/USDT + Pillar 1 (BFT Oracle + Fat-Finger)
+  //                    + Pillar 3 (Gasless 0-XPX Sponsor) + Pillar 2 (Deadband MM Collar)
+  // =========================================================================
+
+  // Build deterministic XPX/USDT & XPX/BNB books around XPX=$0.000075, XPX=0.00000013 BNB (~$577 USDT/BNB)
+  const usdtCfg = l1.getPairConfig('xpx_usdt');
+  const bnbCfg = l1.getPairConfig('xpx_bnb');
+  const makeBookOffer = (owner, type, quoteAtomic, xpxAtomic, cfg) =>
+    l1.normalizeRawL1Offer(
+      { owner, amount: String(quoteAtomic), initialAmount: String(quoteAtomic), initialCost: String(xpxAtomic), deadline: '99999999' },
+      type,
+      cfg,
+      100
+    );
+
+  // XPX/USDT: Bids @ $0.000074 (1000 XPX = 0.074 USDT), Asks @ $0.000076 (1000 XPX = 0.076 USDT)
+  const synUsdtDepth = l1.aggregateOffersToDepth(
+    [makeBookOffer(MAKER_A, l1.EXCHANGE_OFFER_TYPE.SELL_OFFER, 74_000, 1_000_000_000, usdtCfg)],
+    [makeBookOffer(MAKER_B, l1.EXCHANGE_OFFER_TYPE.BUY_OFFER, 76_000, 1_000_000_000, usdtCfg)],
+    usdtCfg,
+    100
+  );
+  // XPX/BNB: Bids @ 0.00000012 BNB (1000 XPX = 0.000120 BNB), Asks @ 0.00000014 BNB (1000 XPX = 0.000140 BNB)
+  const synBnbDepth = l1.aggregateOffersToDepth(
+    [makeBookOffer(MAKER_C, l1.EXCHANGE_OFFER_TYPE.SELL_OFFER, 120, 1_000_000_000, bnbCfg)],
+    [makeBookOffer(MAKER_A, l1.EXCHANGE_OFFER_TYPE.BUY_OFFER, 140, 1_000_000_000, bnbCfg)],
+    bnbCfg,
+    100
+  );
+
+  test('16. 2-Hop BNB/USDT synthetic orderbook depth & alias sanitization (usdt_bnb -> bnb_usdt)', () => {
+    assert.strictEqual(l1.sanitizePair('usdt_bnb'), 'bnb_usdt');
+    assert.strictEqual(l1.sanitizePair('BNB/USDT'), 'bnb_usdt');
+    const synDepth = l1.buildSynthetic2HopDepth(synUsdtDepth, synBnbDepth);
+    assert.strictEqual(synDepth.is2Hop, true);
+    assert.strictEqual(synDepth.market, 'bnb_usdt');
+    assert.ok(synDepth.bids.length >= 1, 'Synthetic BNB/USDT bids present');
+    assert.ok(synDepth.asks.length >= 1, 'Synthetic BNB/USDT asks present');
+    // Ask ~ 0.000076 / 0.00000012 = $633.33; Bid ~ 0.000074 / 0.00000014 = $528.57
+    assert.ok(synDepth.best_ask_float > synDepth.best_bid_float, 'Synthetic ask > bid');
+    assert.ok(synDepth.best_ask_float > 600 && synDepth.best_ask_float < 660);
+    assert.ok(synDepth.best_bid_float > 500 && synDepth.best_bid_float < 560);
+  });
+
+  test('17. 2-Hop Atomic BUY BNB (USDT -> XPX -> BNB) enforces hop1XpxReceived >= hop2XpxSpent in 1 AggregateComplete', () => {
+    const plan = l1.compute2HopSweepPlan({
+      xpxUsdtDepth: synUsdtDepth,
+      xpxBnbDepth: synBnbDepth,
+      side: 'BUY',
+      orderType: 'MARKET',
+      baseAmountAtomic: 60n, // 0.000060 BNB (~500 XPX bridge)
+      takerPublicKey: TAKER,
+    });
+    assert.strictEqual(plan.ok, true);
+    assert.strictEqual(plan.is2Hop, true);
+    assert.strictEqual(plan.route, 'USDT -> XPX -> BNB');
+    assert.strictEqual(plan.txPlan.bundleType, 'AGGREGATE_COMPLETE');
+    assert.strictEqual(plan.txPlan.transactions.length, 2);
+    assert.strictEqual(plan.txPlan.transactions[0].kind, 'EXCHANGE_OFFER');
+    assert.strictEqual(plan.txPlan.transactions[0].hopPair, 'xpx_usdt');
+    assert.strictEqual(plan.txPlan.transactions[1].kind, 'EXCHANGE_OFFER');
+    assert.strictEqual(plan.txPlan.transactions[1].hopPair, 'xpx_bnb');
+    const xpxIn = BigInt(plan.summary.bridgeXpxInAtomic);
+    const xpxOut = BigInt(plan.summary.bridgeXpxOutAtomic);
+    assert.ok(xpxIn >= xpxOut && xpxOut > 0n, `Bridge XPX invariant must hold: ${xpxIn} >= ${xpxOut}`);
+    assert.strictEqual(BigInt(plan.summary.sweepBaseAtomic), 60n);
+  });
+
+  test('18. 2-Hop Atomic SELL BNB (BNB -> XPX -> USDT) enforces hop1XpxReceived >= hop2XpxSpent & limit price guard', () => {
+    const plan = l1.compute2HopSweepPlan({
+      xpxUsdtDepth: synUsdtDepth,
+      xpxBnbDepth: synBnbDepth,
+      side: 'SELL',
+      orderType: 'MARKET',
+      baseAmountAtomic: 70n, // 0.000070 BNB (~500 XPX bridge)
+      takerPublicKey: TAKER,
+    });
+    assert.strictEqual(plan.ok, true);
+    assert.strictEqual(plan.route, 'BNB -> XPX -> USDT');
+    assert.strictEqual(plan.txPlan.bundleType, 'AGGREGATE_COMPLETE');
+    assert.strictEqual(plan.txPlan.transactions[0].hopPair, 'xpx_bnb');
+    assert.strictEqual(plan.txPlan.transactions[1].hopPair, 'xpx_usdt');
+    const xpxIn = BigInt(plan.summary.bridgeXpxInAtomic);
+    const xpxOut = BigInt(plan.summary.bridgeXpxOutAtomic);
+    assert.ok(xpxIn >= xpxOut && xpxOut > 0n, `Bridge XPX invariant must hold: ${xpxIn} >= ${xpxOut}`);
+
+    // Limit price violation must fail closed
+    const badLimit = l1.compute2HopSweepPlan({
+      xpxUsdtDepth: synUsdtDepth,
+      xpxBnbDepth: synBnbDepth,
+      side: 'SELL',
+      orderType: 'LIMIT',
+      baseAmountAtomic: 70n,
+      limitPriceFloat: 900.0, // Impossibly high for SELL (~$528 book)
+      takerPublicKey: TAKER,
+    });
+    assert.strictEqual(badLimit.ok, false);
+    assert.strictEqual(badLimit.code, 'LIMIT_PRICE_EXCEEDED');
+  });
+
+  await testAsync('19. Pillar 1: 2-of-3 BFT Fair-Price Oracle Ed25519 consensus, tamper rejection & outlier tolerance', async () => {
+    const testSigners = [1, 2, 3].map((i) => {
+      const acc = sdk.Account.generateNewAccount(config.NETWORK_TYPE);
+      return { nodeName: `test-node${i}`, publicKey: acc.publicKey.toUpperCase(), privateKey: acc.privateKey.toUpperCase(), account: acc };
+    });
+    const mockSources = {
+      pancake: { priceUsdt: 0.000075, priceBnb: 0.00000013, isFallback: false, stale: false },
+      usdtDepth: synUsdtDepth,
+      bnbDepth: synBnbDepth,
+    };
+
+    // Normal 3/3 consensus
+    const bundle = await bft.getVerifiedBftOraclePrice('xpx_usdt', {
+      forceRefresh: true,
+      overrideSigners: testSigners,
+      overrideSources: mockSources,
+    });
+    assert.strictEqual(bundle.ok, true);
+    assert.strictEqual(bundle.quorumCount, 3);
+    assert.strictEqual(bundle.cryptographicallyVerified, true);
+    assert.strictEqual(bundle.attestations.length, 3);
+
+    // Tampering with 2 signatures must FAIL verification (only 1 valid < 2 quorum)
+    const tampered = JSON.parse(JSON.stringify(bundle));
+    tampered.attestations[0].signature = '0'.repeat(128);
+    tampered.attestations[1].signature = 'F'.repeat(128);
+    const vFail = bft.verifyBftOracleBundle(tampered, testSigners.map((s) => s.publicKey));
+    assert.strictEqual(vFail.valid, false);
+
+    // 1 rogue Byzantine node reporting +500% spike MUST be tolerated & filtered out by 2-of-3 quorum!
+    const withRogue = await bft.getVerifiedBftOraclePrice('xpx_usdt', {
+      forceRefresh: true,
+      overrideSigners: testSigners,
+      overrideSources: mockSources,
+      nodePriceOverrides: { 'test-node3': 0.00045 }, // Rogue +500% price
+    });
+    assert.strictEqual(withRogue.quorumCount, 2);
+    assert.ok(Math.abs(withRogue.markPrice - 0.000075) < 1e-6, 'Rogue outlier ignored by 2-of-3 median');
+  });
+
+  test('20. Pillar 1: Fat-Finger Guard classifies safe (<5%), warn (5-15%), and block (>=15%) accurately', () => {
+    const oracle = { markPrice: 0.000075 };
+    const safeBuy = bft.checkFatFingerDeviation({ pair: 'xpx_usdt', side: 'BUY', limitPrice: 0.000077, bftOracle: oracle });
+    assert.strictEqual(safeBuy.isFatFinger, false);
+    assert.strictEqual(safeBuy.severity, 'none');
+
+    // Buying 10% ABOVE fair price => warn
+    const warnBuy = bft.checkFatFingerDeviation({ pair: 'xpx_usdt', side: 'BUY', limitPrice: 0.0000825, bftOracle: oracle });
+    assert.strictEqual(warnBuy.isFatFinger, true);
+    assert.strictEqual(warnBuy.severity, 'warn');
+
+    // Selling 25% BELOW fair price => block
+    const blockSell = bft.checkFatFingerDeviation({ pair: 'xpx_usdt', side: 'SELL', limitPrice: 0.000056, bftOracle: oracle });
+    assert.strictEqual(blockSell.isFatFinger, true);
+    assert.strictEqual(blockSell.severity, 'block');
+
+    // Buying 20% BELOW fair price is a great deal (passive resting bid), NOT a fat-finger!
+    const cheapBid = bft.checkFatFingerDeviation({ pair: 'xpx_usdt', side: 'BUY', limitPrice: 0.000060, bftOracle: oracle });
+    assert.strictEqual(cheapBid.isFatFinger, false);
+  });
+
+  test('21. Pillar 3: Gasless 0-XPX Fee Sponsor BFT policy approves valid 3-tx bundle & rejects attacks', () => {
+    bft.resetGaslessRateLimitForTests();
+    const sponsor = sdk.Account.generateNewAccount(config.NETWORK_TYPE);
+    const user = sdk.Account.generateNewAccount(config.NETWORK_TYPE);
+    const maker = sdk.Account.generateNewAccount(config.NETWORK_TYPE);
+    const attacker = sdk.Account.generateNewAccount(config.NETWORK_TYPE);
+    const dl = sdk.Deadline.create();
+
+    const makeBundle = ({ anchorMosaics = [], repayRecipient = sponsor.address, repayXpx = 250_000, offerType = sdk.ExchangeOfferType.BUY_OFFER, boughtXpx = 10_000_000, outerFee = 200_000 }) => {
+      const t0 = sdk.TransferTransaction.create(dl, user.address, anchorMosaics, sdk.PlainMessage.create('SiriusDEX:GASLESS_SPONSOR'), config.NETWORK_TYPE, sdk.UInt64.fromUint(0));
+      const t1 = sdk.ExchangeOfferTransaction.create(
+        dl,
+        [new sdk.ExchangeOffer(new sdk.MosaicId(config.USDT_MOSAIC_ID), sdk.UInt64.fromUint(760), sdk.UInt64.fromUint(boughtXpx), offerType, maker.publicAccount)],
+        config.NETWORK_TYPE,
+        sdk.UInt64.fromUint(0)
+      );
+      const t2 = sdk.TransferTransaction.create(
+        dl,
+        repayRecipient,
+        [new sdk.Mosaic(new sdk.MosaicId(config.XPX_MOSAIC_ID), sdk.UInt64.fromUint(repayXpx))],
+        sdk.PlainMessage.create('SiriusDEX:GASLESS_REPAY'),
+        config.NETWORK_TYPE,
+        sdk.UInt64.fromUint(0)
+      );
+      const agg = sdk.AggregateTransaction.createCompleteV1(
+        dl,
+        [t0.toAggregateV1(sponsor.publicAccount), t1.toAggregateV1(user.publicAccount), t2.toAggregateV1(user.publicAccount)],
+        config.NETWORK_TYPE,
+        [],
+        sdk.UInt64.fromUint(outerFee)
+      );
+      return sponsor.sign(agg, config.GENERATION_HASH).payload;
+    };
+
+    // Valid bundle passes 3/3 BFT quorum
+    const validRes = bft.runBftGaslessPolicyQuorum({
+      aggregatePayloadHex: makeBundle({}),
+      sponsorPublicKey: sponsor.publicKey,
+      sponsorAddress: sponsor.address.plain(),
+      userPublicKey: user.publicKey,
+    });
+    assert.strictEqual(validRes.approved, true);
+    assert.strictEqual(validRes.quorumCount, 3);
+    assert.strictEqual(validRes.netSponsorSurplusAtomic, '50000');
+
+    // Attack A: Draining Sponsor via anchor Transfer mosaics -> REJECTED!
+    const drainRes = bft.verifyGaslessSponsorPolicy({
+      aggregatePayloadHex: makeBundle({ anchorMosaics: [new sdk.Mosaic(new sdk.MosaicId(config.XPX_MOSAIC_ID), sdk.UInt64.fromUint(1_000_000))] }),
+      sponsorPublicKey: sponsor.publicKey,
+      sponsorAddress: sponsor.address.plain(),
+      userPublicKey: user.publicKey,
+    });
+    assert.strictEqual(drainRes.approved, false);
+    assert.strictEqual(drainRes.code, 'SPONSOR_OUTFLOW_FORBIDDEN');
+
+    // Attack B: Redirecting payback to attacker address -> REJECTED!
+    const stealRepay = bft.verifyGaslessSponsorPolicy({
+      aggregatePayloadHex: makeBundle({ repayRecipient: attacker.address }),
+      sponsorPublicKey: sponsor.publicKey,
+      sponsorAddress: sponsor.address.plain(),
+      userPublicKey: user.publicKey,
+    });
+    assert.strictEqual(stealRepay.approved, false);
+    assert.strictEqual(stealRepay.code, 'WRONG_REPAY_RECIPIENT');
+
+    // Attack C: Underpaying Sponsor below outerMaxFee -> REJECTED!
+    const lowRepay = bft.verifyGaslessSponsorPolicy({
+      aggregatePayloadHex: makeBundle({ repayXpx: 50_000 }),
+      sponsorPublicKey: sponsor.publicKey,
+      sponsorAddress: sponsor.address.plain(),
+      userPublicKey: user.publicKey,
+    });
+    assert.strictEqual(lowRepay.approved, false);
+    assert.strictEqual(lowRepay.code, 'INSUFFICIENT_REPAY');
+
+    // Attack D: Trying to SELL XPX (type 0) instead of BUY XPX -> REJECTED!
+    const wrongSide = bft.verifyGaslessSponsorPolicy({
+      aggregatePayloadHex: makeBundle({ offerType: sdk.ExchangeOfferType.SELL_OFFER }),
+      sponsorPublicKey: sponsor.publicKey,
+      sponsorAddress: sponsor.address.plain(),
+      userPublicKey: user.publicKey,
+    });
+    assert.strictEqual(wrongSide.approved, false);
+    assert.strictEqual(wrongSide.code, 'MUST_BUY_XPX');
+  });
+
+  test('22. Pillar 2: Smart Deadband Market Maker skips when quiet (0 XPX gas) & triggers REPLACE on drift/depletion', () => {
+    const fair = 0.000075;
+    // Resting BID at target = 0.000075 * (1 - 0.008) = 0.0000744 -> 0% drift -> SKIP (0 gas!)
+    const quiet = mm.evaluateDeadbandDecision({
+      existingOffer: { priceQuotePerXpx: 0.0000744, initialAmountAtomic: '10000', amountAtomic: '9000' },
+      fairPrice: fair,
+      side: 'BUY',
+      halfSpreadPct: 0.8,
+      deadbandPct: 1.5,
+    });
+    assert.strictEqual(quiet.action, 'SKIP');
+    assert.strictEqual(quiet.reason, 'WITHIN_DEADBAND_ZERO_GAS');
+
+    // Resting BID drifted by 3% (>1.5% deadband) -> atomic REPLACE
+    const drifted = mm.evaluateDeadbandDecision({
+      existingOffer: { priceQuotePerXpx: 0.000072, initialAmountAtomic: '10000', amountAtomic: '10000' },
+      fairPrice: fair,
+      side: 'BUY',
+      halfSpreadPct: 0.8,
+      deadbandPct: 1.5,
+    });
+    assert.strictEqual(drifted.action, 'REPLACE');
+    assert.strictEqual(drifted.reason, 'PRICE_DRIFT_EXCEEDED_DEADBAND');
+
+    // Resting BID 60% filled (40% left < 50% threshold) -> atomic REPLACE
+    const depleted = mm.evaluateDeadbandDecision({
+      existingOffer: { priceQuotePerXpx: 0.0000744, initialAmountAtomic: '10000', amountAtomic: '4000' },
+      fairPrice: fair,
+      side: 'BUY',
+      halfSpreadPct: 0.8,
+      deadbandPct: 1.5,
+    });
+    assert.strictEqual(depleted.action, 'REPLACE');
+    assert.strictEqual(depleted.reason, 'OFFER_DEPLETED');
+
+    // Missing offer -> ADD
+    const missing = mm.evaluateDeadbandDecision({ existingOffer: null, fairPrice: fair, side: 'SELL' });
+    assert.strictEqual(missing.action, 'ADD');
+  });
+
+  test('23. Pillar 2: 2-of-3 BFT Price Collar approves ±0.8% MM quote & REJECTS rogue -20% quote and Transfer drain!', () => {
+    const mmAcc = sdk.Account.generateNewAccount(config.NETWORK_TYPE);
+    const attacker = sdk.Account.generateNewAccount(config.NETWORK_TYPE);
+    const oracle = { markPrice: 0.000075 };
+
+    // Valid atomic REPLACE at -0.8% below fair price (within ±3% collar)
+    const validQuote = mm.buildSignedMmQuoteTx({
+      mmAccount: mmAcc,
+      pairCfg: usdtCfg,
+      side: 'BUY',
+      action: 'REPLACE',
+      targetPrice: 0.000075 * 0.992,
+      sizeXpx: 200,
+    });
+    const okVerdict = bft.verifyMmQuoteAgainstBftCollar({
+      signedPayloadHex: validQuote.signed.payload,
+      pair: 'xpx_usdt',
+      bftOracle: oracle,
+      maxCollarPct: 3.0,
+    });
+    assert.strictEqual(okVerdict.approved, true);
+    assert.strictEqual(okVerdict.quorumCount, 3);
+
+    // Rogue buggy MM quote at -20% below fair price -> REJECTED by ±3% collar!
+    const rogueQuote = mm.buildSignedMmQuoteTx({
+      mmAccount: mmAcc,
+      pairCfg: usdtCfg,
+      side: 'BUY',
+      action: 'ADD',
+      targetPrice: 0.000075 * 0.80,
+      sizeXpx: 200,
+    });
+    const collarReject = bft.verifyMmQuoteAgainstBftCollar({
+      signedPayloadHex: rogueQuote.signed.payload,
+      pair: 'xpx_usdt',
+      bftOracle: oracle,
+      maxCollarPct: 3.0,
+    });
+    assert.strictEqual(collarReject.approved, false);
+    assert.strictEqual(collarReject.code, 'PRICE_COLLAR_BREACH');
+
+    // Compromised bot trying to send a TransferTransaction to drain MM wallet -> UNCONDITIONALLY REJECTED!
+    const drainTx = sdk.TransferTransaction.create(
+      sdk.Deadline.create(),
+      attacker.address,
+      [new sdk.Mosaic(new sdk.MosaicId(config.USDT_MOSAIC_ID), sdk.UInt64.fromUint(1_000_000))],
+      sdk.PlainMessage.create('hack'),
+      config.NETWORK_TYPE,
+      sdk.UInt64.fromUint(100000)
+    );
+    const drainSigned = mmAcc.sign(drainTx, config.GENERATION_HASH);
+    const drainReject = bft.verifyMmQuoteAgainstBftCollar({
+      signedPayloadHex: drainSigned.payload,
+      pair: 'xpx_usdt',
+      bftOracle: oracle,
+      maxCollarPct: 3.0,
+    });
+    assert.strictEqual(drainReject.approved, false);
+    assert.strictEqual(drainReject.code, 'FORBIDDEN_TX_TYPE');
   });
 
   console.log(`\n🎉 Native Sirius L1 Exchange Suite: ${passed} tests passed.\n`);

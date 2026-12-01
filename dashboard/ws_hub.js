@@ -9,7 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const { WebSocketServer, WebSocket } = require('ws');
 
-const VALID_MARKETS = new Set(['xpx_usdt', 'xpx_bnb']);
+const VALID_MARKETS = new Set(['xpx_usdt', 'xpx_bnb', 'bnb_usdt']);
 const MAX_WS_CLIENTS = Math.max(20, Number(process.env.CLOB_MAX_WS_CLIENTS || 250));
 const MAX_WS_CLIENTS_PER_IP = Math.max(2, Number(process.env.CLOB_MAX_WS_CLIENTS_PER_IP || 15));
 const HEARTBEAT_INTERVAL_MS = 25000;
@@ -42,6 +42,7 @@ function isWsOriginAllowed(req) {
 
 function normalizeMarket(raw) {
   const s = String(raw || 'xpx_usdt').trim().toLowerCase().replace('/', '_');
+  if (s === 'usdt_bnb') return 'bnb_usdt';
   return VALID_MARKETS.has(s) ? s : 'xpx_usdt';
 }
 
@@ -63,8 +64,8 @@ function attachClobWebSocketHub(httpServer, { clusterDir, clobApi, nativeL1Excha
   const lastDepthPayload = { xpx_usdt: '', xpx_bnb: '' };
   const lastTradesMeta = { xpx_usdt: '', xpx_bnb: '' };
   const lastTradesPayload = { xpx_usdt: [], xpx_bnb: [] };
-  const lastL1DepthPayload = { xpx_usdt: '', xpx_bnb: '' };
-  const lastL1TradesPayload = { xpx_usdt: '', xpx_bnb: '' };
+  const lastL1DepthPayload = { xpx_usdt: '', xpx_bnb: '', bnb_usdt: '' };
+  const lastL1TradesPayload = { xpx_usdt: '', xpx_bnb: '', bnb_usdt: '' };
 
   function nextSeq() {
     seq += 1;

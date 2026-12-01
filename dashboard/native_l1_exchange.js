@@ -70,10 +70,28 @@ const SUPPORTED_PAIRS = {
     priceDecimals: 8,
     minBaseAtomic: 1_000_000n,
   },
+  bnb_usdt: {
+    market: 'bnb_usdt',
+    symbol: 'BNB/USDT',
+    baseSymbol: 'BNB',
+    quoteSymbol: 'USDT',
+    baseMosaicId: String(config.BNB_MOSAIC_ID || '').toUpperCase(),
+    quoteMosaicId: String(config.USDT_MOSAIC_ID || '').toUpperCase(),
+    bridgeMosaicId: String(config.XPX_MOSAIC_ID || '').toUpperCase(),
+    is2Hop: true,
+    hopMarkets: ['xpx_usdt', 'xpx_bnb'],
+    baseDecimals: 6,
+    quoteDecimals: 6,
+    priceDecimals: 2,
+    minBaseAtomic: 1_000n, // 0.001 BNB minimum practical 2-hop swap
+  },
 };
+
+const DIRECT_L1_MARKETS = ['xpx_usdt', 'xpx_bnb'];
 
 function sanitizePair(raw) {
   const s = String(raw || 'xpx_usdt').trim().toLowerCase().replace('/', '_');
+  if (s === 'usdt_bnb') return 'bnb_usdt';
   return SUPPORTED_PAIRS[s] ? s : 'xpx_usdt';
 }
 
@@ -200,6 +218,64 @@ function solveMatchMosaicForTargetXpx(offer, desiredXpxAtomic) {
     return { mosaicAmount: bestMosaic, costXpx: verifiedCost };
   }
   return { mosaicAmount: 0n, costXpx: 0n };
+}
+
+/**
+ * Given a resting Catapult offer and a minimum required XPX (`minXpxAtomic`),
+ * find the SMALLEST integer `matchMosaicAmount` (<= offer.amount) whose exact Catapult
+ * cost(matchMosaicAmount) is >= minXpxAtomic (or return the full offer if fullCost < minXpxAtomic).
+ * Used by 2-hop atomic routing so Hop 1 ALWAYS credits >= exact XPX needed by Hop 2.
+ */
+function solveMinMosaicForAtLeastXpx(offer, minXpxAtomic) {
+  const availMosaic = BigInt(offer.amountAtomic);
+  const initialAmount = BigInt(offer.initialAmountAtomic);
+  const initialCost = BigInt(offer.initialCostAtomic);
+  const needXpx = BigInt(minXpxAtomic);
+  if (availMosaic <= 0n || initialAmount <= 0n || initialCost <= 0n || needXpx <= 0n) {
+    return { mosaicAmount: 0n, costXpx: 0n };
+  }
+
+  const costFn = offer.catapultType === EXCHANGE_OFFER_TYPE.SELL_OFFER
+    ? computeSellOfferCost
+    : computeBuyOfferCost;
+
+  const maxOfferXpx = offer.residualCostAtomic !== null && offer.residualCostAtomic !== undefined
+    ? BigInt(offer.residualCostAtomic)
+    : costFn(initialCost, initialAmount, availMosaic);
+
+  const fullCost = costFn(initialCost, initialAmount, availMosaic);
+  const cappedMaxXpx = fullCost < maxOfferXpx ? fullCost : maxOfferXpx;
+  if (cappedMaxXpx <= 0n) return { mosaicAmount: 0n, costXpx: 0n };
+
+  // If the entire offer delivers <= needXpx, consume the maximum valid amount of this offer
+  if (cappedMaxXpx <= needXpx) {
+    return solveMatchMosaicForTargetXpx(offer, cappedMaxXpx);
+  }
+
+  // Binary search on [1, availMosaic] for smallest mid with costFn(mid) >= needXpx
+  let lo = 1n;
+  let hi = availMosaic;
+  let bestMosaic = 0n;
+  let bestCost = 0n;
+
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1n;
+    const c = costFn(initialCost, initialAmount, mid);
+    if (c >= needXpx) {
+      if (c <= maxOfferXpx) {
+        bestMosaic = mid;
+        bestCost = c;
+      }
+      hi = mid - 1n;
+    } else {
+      lo = mid + 1n;
+    }
+  }
+
+  if (bestMosaic > 0n && bestCost >= needXpx && bestCost <= maxOfferXpx) {
+    return { mosaicAmount: bestMosaic, costXpx: bestCost };
+  }
+  return solveMatchMosaicForTargetXpx(offer, maxOfferXpx);
 }
 
 /**
@@ -645,6 +721,550 @@ function computeSweepPlan({
 }
 
 /**
+ * Build synthetic BNB/USDT orderbook depth from the two live Sirius Native L1 books:
+ *   - XPX/USDT (`xpxUsdtDepth`)
+ *   - XPX/BNB  (`xpxBnbDepth`)
+ *
+ * Orientation: Base = BNB, Quote = USDT, Price = USDT per 1 BNB.
+ * - Synthetic ASKS (User BUYS BNB with USDT): cross `xpxUsdt.raw_asks` (USDT->XPX) × `xpxBnb.raw_bids` (XPX->BNB)
+ * - Synthetic BIDS (User SELLS BNB for USDT): cross `xpxBnb.raw_asks` (BNB->XPX) × `xpxUsdt.raw_bids` (XPX->USDT)
+ */
+function buildSynthetic2HopDepth(xpxUsdtDepth, xpxBnbDepth) {
+  const pairCfg = SUPPORTED_PAIRS.bnb_usdt;
+  const height = Math.max(Number(xpxUsdtDepth?.block_height || 0), Number(xpxBnbDepth?.block_height || 0));
+
+  const walkSyntheticSide = (usdtOffers, bnbOffers) => {
+    const uList = (usdtOffers || [])
+      .filter((o) => !o.pending && BigInt(o.remainingXpxAtomic || 0) > 0n && o.priceQuotePerXpx > 0)
+      .map((o) => ({ remXpx: Number(o.remainingXpxAtomic), price: o.priceQuotePerXpx }));
+    const bList = (bnbOffers || [])
+      .filter((o) => !o.pending && BigInt(o.remainingXpxAtomic || 0) > 0n && o.priceQuotePerXpx > 0)
+      .map((o) => ({ remXpx: Number(o.remainingXpxAtomic), price: o.priceQuotePerXpx }));
+
+    const levelsMap = new Map();
+    let ui = 0;
+    let bi = 0;
+    while (ui < uList.length && bi < bList.length) {
+      const u = uList[ui];
+      const b = bList[bi];
+      const xpxAtomic = Math.min(u.remXpx, b.remXpx);
+      if (xpxAtomic > 0) {
+        // Price in USDT per 1 BNB = (USDT per XPX) / (BNB per XPX)
+        const usdtPerBnb = u.price / b.price;
+        if (Number.isFinite(usdtPerBnb) && usdtPerBnb > 0) {
+          const xpxFloat = xpxAtomic / 1e6;
+          const bnbAtomic = Math.max(1, Math.round(xpxFloat * b.price * 1e6));
+          const usdtAtomic = Math.max(1, Math.round(xpxFloat * u.price * 1e6));
+          // Group to $0.10 ticks for a clean readable ladder
+          const roundedPrice = Math.round(usdtPerBnb * 10) / 10;
+          const tick = Math.round(roundedPrice * PRICE_TICK_SCALE);
+          const key = String(tick);
+          const prev = levelsMap.get(key);
+          if (prev) {
+            const nextBnb = BigInt(prev.total_amount) + BigInt(bnbAtomic);
+            prev.total_amount = nextBnb.toString();
+            prev.total_depth = Number(nextBnb);
+            prev.total_quote = (BigInt(prev.total_quote) + BigInt(usdtAtomic)).toString();
+            prev.order_count += 1;
+          } else {
+            levelsMap.set(key, {
+              price: tick,
+              price_float: roundedPrice,
+              total_depth: bnbAtomic,
+              total_amount: String(bnbAtomic),
+              total_quote: String(usdtAtomic),
+              order_count: 1,
+              pending_count: 0,
+            });
+          }
+        }
+      }
+      u.remXpx -= xpxAtomic;
+      b.remXpx -= xpxAtomic;
+      if (u.remXpx <= 1) ui += 1;
+      if (b.remXpx <= 1) bi += 1;
+    }
+    return Array.from(levelsMap.values());
+  };
+
+  const asks = walkSyntheticSide(xpxUsdtDepth?.raw_asks, xpxBnbDepth?.raw_bids).sort((a, b) => a.price - b.price);
+  const bids = walkSyntheticSide(xpxUsdtDepth?.raw_bids, xpxBnbDepth?.raw_asks).sort((a, b) => b.price - a.price);
+
+  const bestBid = bids.length > 0 ? bids[0].price : null;
+  const bestAsk = asks.length > 0 ? asks[0].price : null;
+  const bestBidFloat = bids.length > 0 ? bids[0].price_float : null;
+  const bestAskFloat = asks.length > 0 ? asks[0].price_float : null;
+  const spread = bestBidFloat !== null && bestAskFloat !== null ? Math.max(0, bestAskFloat - bestBidFloat) : null;
+
+  return {
+    mode: 'native_l1_exchange',
+    plugin: 'catapult.plugins.exchange',
+    is2Hop: true,
+    route: 'USDT <-> XPX <-> BNB',
+    market: pairCfg.market,
+    symbol: pairCfg.symbol,
+    base_mosaic_hex: '0x' + pairCfg.baseMosaicId,
+    quote_mosaic_hex: '0x' + pairCfg.quoteMosaicId,
+    bridge_mosaic_hex: '0x' + pairCfg.bridgeMosaicId,
+    block_height: height,
+    updated_at: Date.now(),
+    best_bid: bestBid,
+    best_ask: bestAsk,
+    best_bid_float: bestBidFloat,
+    best_ask_float: bestAskFloat,
+    spread,
+    bids,
+    asks,
+    raw_bids: [],
+    raw_asks: [],
+    mempool_pending_txs: (xpxUsdtDepth?.mempool_pending_txs || 0) + (xpxBnbDepth?.mempool_pending_txs || 0),
+    mempool_reserved_offers: (xpxUsdtDepth?.mempool_reserved_offers || 0) + (xpxBnbDepth?.mempool_reserved_offers || 0),
+  };
+}
+
+/**
+ * 2-Hop Atomic Smart Order Router for `BNB/USDT` (`USDT <-> XPX <-> BNB` in 1 signature & 1 block):
+ * Bundles `[Hop1 ExchangeOfferTransaction, Hop2 ExchangeOfferTransaction]` inside ONE
+ * `AggregateCompleteTransaction`, leveraging Catapult's strict sequential inner-tx execution
+ * (`AggregateTransactionPlugin.cpp:101-127`).
+ *
+ * Mathematical invariant enforced: `hop1XpxReceivedAtomic >= hop2XpxSpentAtomic`
+ * (so Hop 2 NEVER reverts for insufficient XPX, even if the user holds only minimal XPX for gas!).
+ */
+function compute2HopSweepPlan({
+  xpxUsdtDepth,
+  xpxBnbDepth,
+  side, // 'BUY' = Buy BNB with USDT (USDT->XPX->BNB); 'SELL' = Sell BNB for USDT (BNB->XPX->USDT)
+  orderType = 'MARKET',
+  baseAmountAtomic, // BNB amount in 6-decimal atomic units
+  limitPriceFloat = null, // Optional USDT per 1 BNB protection bound
+  takerPublicKey = null,
+  maxSlippagePct = null,
+  uiFeeBps = 0,
+  feeCollectorAddress = null,
+}) {
+  const pairCfg = SUPPORTED_PAIRS.bnb_usdt;
+  const normSide = String(side || '').trim().toUpperCase();
+  if (normSide !== 'BUY' && normSide !== 'SELL') {
+    throw new Error('Invalid side: expected BUY or SELL');
+  }
+  const normType = String(orderType || 'MARKET').trim().toUpperCase();
+  if (normType === 'POST_ONLY') {
+    return {
+      ok: false,
+      code: 'TWO_HOP_INSTANT_ONLY',
+      error: 'BNB/USDT uses 2-hop atomic routing (USDT <-> XPX <-> BNB) and executes immediately in 1 block. Use Market or Limit (IOC) instead of Post-Only.',
+    };
+  }
+  const targetBnbAtomic = BigInt(baseAmountAtomic);
+  if (targetBnbAtomic <= 0n) {
+    throw new Error('baseAmountAtomic must be positive');
+  }
+  const normTakerPk = normalizePubKey(takerPublicKey);
+  const limitPrice = limitPriceFloat !== null && Number(limitPriceFloat) > 0 && Number.isFinite(Number(limitPriceFloat))
+    ? Number(limitPriceFloat)
+    : null;
+  const warnings = [];
+  let skippedSelfOffers = 0;
+
+  const filterEligible = (rawList) => {
+    const out = [];
+    const seen = new Set();
+    for (const o of rawList || []) {
+      if (o.pending) continue;
+      if (normTakerPk && o.owner === normTakerPk) {
+        skippedSelfOffers += 1;
+        continue;
+      }
+      if (seen.has(o.owner)) continue;
+      seen.add(o.owner);
+      out.push(o);
+    }
+    return out;
+  };
+
+  let hop1Legs = [];
+  let hop2Legs = [];
+  let totalBnbAtomic = 0n;
+  let totalUsdtAtomic = 0n;
+  let hop1XpxReceived = 0n;
+  let hop2XpxSpent = 0n;
+  let hop1Pair = '';
+  let hop2Pair = '';
+
+  if (normSide === 'BUY') {
+    // BUY BNB paying USDT => Hop 1: USDT -> XPX (xpx_usdt raw_asks), Hop 2: XPX -> BNB (xpx_bnb raw_bids)
+    hop1Pair = 'xpx_usdt';
+    hop2Pair = 'xpx_bnb';
+    const hop1Book = filterEligible(xpxUsdtDepth?.raw_asks);
+    const hop2Book = filterEligible(xpxBnbDepth?.raw_bids);
+
+    // Maximum XPX Hop 1 can produce
+    let maxHop1Xpx = 0n;
+    for (const o of hop1Book) {
+      maxHop1Xpx += BigInt(o.remainingXpxAtomic || 0);
+    }
+    if (maxHop1Xpx <= 0n || hop2Book.length === 0) {
+      return {
+        ok: false,
+        code: 'NO_LIQUIDITY',
+        error: 'Insufficient resting L1 liquidity on XPX/USDT or XPX/BNB to complete 2-hop BUY BNB.',
+        warnings,
+      };
+    }
+
+    const solveHop2WithBudget = (xpxBudget) => {
+      const legs = [];
+      let remBnb = targetBnbAtomic;
+      let remXpx = xpxBudget;
+      let gotBnb = 0n;
+      let spentXpx = 0n;
+      for (const o of hop2Book) {
+        if (remBnb <= 0n || remXpx <= 0n || legs.length >= MAX_MATCHED_OFFERS_PER_TX) break;
+        const availBnb = BigInt(o.amountAtomic);
+        let matchBnb = remBnb < availBnb ? remBnb : availBnb;
+        let costXpx = computeSellOfferCost(BigInt(o.initialCostAtomic), BigInt(o.initialAmountAtomic), matchBnb);
+        if (costXpx > remXpx) {
+          const capped = solveMatchMosaicForTargetXpx(o, remXpx);
+          matchBnb = capped.mosaicAmount;
+          costXpx = capped.costXpx;
+        }
+        if (matchBnb <= 0n || costXpx <= 0n) continue;
+        legs.push({
+          hop: 2,
+          makerPublicKey: o.owner,
+          catapultOfferType: o.catapultType,
+          mosaicId: SUPPORTED_PAIRS.xpx_bnb.quoteMosaicId,
+          mosaicAmountAtomic: matchBnb.toString(),
+          costXpxAtomic: costXpx.toString(),
+          makerPriceQuotePerXpx: o.priceQuotePerXpx,
+        });
+        gotBnb += matchBnb;
+        spentXpx += costXpx;
+        remBnb -= matchBnb;
+        remXpx -= costXpx;
+      }
+      return { legs, gotBnb, spentXpx };
+    };
+
+    let h2 = solveHop2WithBudget(maxHop1Xpx);
+    if (h2.legs.length === 0 || h2.spentXpx <= 0n) {
+      return {
+        ok: false,
+        code: 'NO_LIQUIDITY',
+        error: 'Insufficient XPX/BNB resting bids to fill 2-hop BUY BNB.',
+        warnings,
+      };
+    }
+
+    // Now solve Hop 1 (USDT -> XPX) to acquire AT LEAST h2.spentXpx
+    const solveHop1ForMinXpx = (neededXpx) => {
+      const legs = [];
+      let gotXpx = 0n;
+      let spentUsdt = 0n;
+      for (const o of hop1Book) {
+        if (gotXpx >= neededXpx || legs.length >= MAX_MATCHED_OFFERS_PER_TX) break;
+        const needMore = neededXpx - gotXpx;
+        const res = solveMinMosaicForAtLeastXpx(o, needMore);
+        if (res.mosaicAmount <= 0n || res.costXpx <= 0n) continue;
+        legs.push({
+          hop: 1,
+          makerPublicKey: o.owner,
+          catapultOfferType: o.catapultType,
+          mosaicId: SUPPORTED_PAIRS.xpx_usdt.quoteMosaicId,
+          mosaicAmountAtomic: res.mosaicAmount.toString(),
+          costXpxAtomic: res.costXpx.toString(),
+          makerPriceQuotePerXpx: o.priceQuotePerXpx,
+        });
+        gotXpx += res.costXpx;
+        spentUsdt += res.mosaicAmount;
+      }
+      return { legs, gotXpx, spentUsdt };
+    };
+
+    let h1 = solveHop1ForMinXpx(h2.spentXpx);
+    // Strict safety invariant: if rounding caused h1.gotXpx < h2.spentXpx, re-cap Hop 2 to h1.gotXpx!
+    if (h1.gotXpx < h2.spentXpx && h1.gotXpx > 0n) {
+      h2 = solveHop2WithBudget(h1.gotXpx);
+      if (h2.spentXpx > 0n) {
+        h1 = solveHop1ForMinXpx(h2.spentXpx);
+      }
+    }
+    if (h1.legs.length === 0 || h2.legs.length === 0 || h1.gotXpx < h2.spentXpx) {
+      return {
+        ok: false,
+        code: 'NO_LIQUIDITY',
+        error: 'Unable to satisfy atomic XPX bridge invariant across XPX/USDT and XPX/BNB books.',
+        warnings,
+      };
+    }
+
+    hop1Legs = h1.legs;
+    hop2Legs = h2.legs;
+    hop1XpxReceived = h1.gotXpx;
+    hop2XpxSpent = h2.spentXpx;
+    totalUsdtAtomic = h1.spentUsdt;
+    totalBnbAtomic = h2.gotBnb;
+  } else {
+    // SELL BNB for USDT => Hop 1: BNB -> XPX (xpx_bnb raw_asks), Hop 2: XPX -> USDT (xpx_usdt raw_bids)
+    hop1Pair = 'xpx_bnb';
+    hop2Pair = 'xpx_usdt';
+    const hop1Book = filterEligible(xpxBnbDepth?.raw_asks);
+    const hop2Book = filterEligible(xpxUsdtDepth?.raw_bids);
+
+    let maxHop2Xpx = 0n;
+    for (const o of hop2Book) {
+      maxHop2Xpx += BigInt(o.remainingXpxAtomic || 0);
+    }
+    if (maxHop2Xpx <= 0n || hop1Book.length === 0) {
+      return {
+        ok: false,
+        code: 'NO_LIQUIDITY',
+        error: 'Insufficient resting L1 liquidity on XPX/BNB or XPX/USDT to complete 2-hop SELL BNB.',
+        warnings,
+      };
+    }
+
+    // Solve Hop 1: sell up to targetBnbAtomic BNB for XPX, capped so produced XPX <= maxHop2Xpx
+    let remBnb = targetBnbAtomic;
+    let remXpxCap = maxHop2Xpx;
+    let spentBnb = 0n;
+    let gotXpx = 0n;
+    for (const o of hop1Book) {
+      if (remBnb <= 0n || remXpxCap <= 0n || hop1Legs.length >= MAX_MATCHED_OFFERS_PER_TX) break;
+      const availBnb = BigInt(o.amountAtomic);
+      let matchBnb = remBnb < availBnb ? remBnb : availBnb;
+      let recvXpx = computeBuyOfferCost(BigInt(o.initialCostAtomic), BigInt(o.initialAmountAtomic), matchBnb);
+      const maxOfferXpx = o.residualCostAtomic !== null && o.residualCostAtomic !== undefined
+        ? BigInt(o.residualCostAtomic)
+        : recvXpx;
+      const effectiveCap = maxOfferXpx < remXpxCap ? maxOfferXpx : remXpxCap;
+      if (recvXpx > effectiveCap) {
+        const capped = solveMatchMosaicForTargetXpx(o, effectiveCap);
+        matchBnb = capped.mosaicAmount;
+        recvXpx = capped.costXpx;
+      }
+      if (matchBnb <= 0n || recvXpx <= 0n) continue;
+      hop1Legs.push({
+        hop: 1,
+        makerPublicKey: o.owner,
+        catapultOfferType: o.catapultType,
+        mosaicId: SUPPORTED_PAIRS.xpx_bnb.quoteMosaicId,
+        mosaicAmountAtomic: matchBnb.toString(),
+        costXpxAtomic: recvXpx.toString(),
+        makerPriceQuotePerXpx: o.priceQuotePerXpx,
+      });
+      spentBnb += matchBnb;
+      gotXpx += recvXpx;
+      remBnb -= matchBnb;
+      remXpxCap -= recvXpx;
+    }
+
+    if (hop1Legs.length === 0 || gotXpx <= 0n) {
+      return {
+        ok: false,
+        code: 'NO_LIQUIDITY',
+        error: 'Insufficient XPX/BNB resting asks to fill 2-hop SELL BNB.',
+        warnings,
+      };
+    }
+
+    // Solve Hop 2: spend <= gotXpx XPX into xpx_usdt raw_bids to receive USDT
+    let remXpxToSpend = gotXpx;
+    let spentXpx = 0n;
+    let gotUsdt = 0n;
+    for (const o of hop2Book) {
+      if (remXpxToSpend <= 0n || hop2Legs.length >= MAX_MATCHED_OFFERS_PER_TX) break;
+      const res = solveMatchMosaicForTargetXpx(o, remXpxToSpend);
+      if (res.mosaicAmount <= 0n || res.costXpx <= 0n) continue;
+      hop2Legs.push({
+        hop: 2,
+        makerPublicKey: o.owner,
+        catapultOfferType: o.catapultType,
+        mosaicId: SUPPORTED_PAIRS.xpx_usdt.quoteMosaicId,
+        mosaicAmountAtomic: res.mosaicAmount.toString(),
+        costXpxAtomic: res.costXpx.toString(),
+        makerPriceQuotePerXpx: o.priceQuotePerXpx,
+      });
+      spentXpx += res.costXpx;
+      gotUsdt += res.mosaicAmount;
+      remXpxToSpend -= res.costXpx;
+    }
+
+    if (hop2Legs.length === 0 || gotUsdt <= 0n || spentXpx > gotXpx) {
+      return {
+        ok: false,
+        code: 'NO_LIQUIDITY',
+        error: 'Insufficient XPX/USDT resting bids to complete Hop 2 of SELL BNB.',
+        warnings,
+      };
+    }
+
+    hop1XpxReceived = gotXpx;
+    hop2XpxSpent = spentXpx;
+    totalBnbAtomic = spentBnb;
+    totalUsdtAtomic = gotUsdt;
+  }
+
+  if (skippedSelfOffers > 0) {
+    warnings.push(`Self-Trade Prevention skipped ${skippedSelfOffers} of your own resting L1 offer(s).`);
+  }
+
+  const baseScale = Math.pow(10, pairCfg.baseDecimals);
+  const quoteScale = Math.pow(10, pairCfg.quoteDecimals);
+  const filledBnbFloat = Number(totalBnbAtomic) / baseScale;
+  const filledUsdtFloat = Number(totalUsdtAtomic) / quoteScale;
+  const averageFillPrice = filledBnbFloat > 0 ? filledUsdtFloat / filledBnbFloat : null;
+
+  // Enforce Limit / Slippage Price Bound if requested
+  if (limitPrice !== null && averageFillPrice !== null) {
+    const violatesLimit = normSide === 'BUY'
+      ? averageFillPrice > limitPrice * 1.000001
+      : averageFillPrice < limitPrice * 0.999999;
+    if (violatesLimit) {
+      return {
+        ok: false,
+        code: 'LIMIT_PRICE_EXCEEDED',
+        error: `2-Hop ${normSide} BNB effective price ($${averageFillPrice.toFixed(2)}/BNB) is worse than your limit ($${limitPrice.toFixed(2)}/BNB).`,
+        averageFillPrice,
+        warnings,
+      };
+    }
+  }
+
+  // Optional maxSlippagePct check against top-of-book synthetic price
+  if (maxSlippagePct !== null && Number(maxSlippagePct) > 0 && averageFillPrice !== null) {
+    const syn = buildSynthetic2HopDepth(xpxUsdtDepth, xpxBnbDepth);
+    const refTop = normSide === 'BUY' ? syn.best_ask_float : syn.best_bid_float;
+    if (refTop && refTop > 0) {
+      const slipPct = normSide === 'BUY'
+        ? ((averageFillPrice - refTop) / refTop) * 100
+        : ((refTop - averageFillPrice) / refTop) * 100;
+      if (slipPct > Number(maxSlippagePct)) {
+        return {
+          ok: false,
+          code: 'SLIPPAGE_EXCEEDED',
+          error: `2-Hop swap slippage (${slipPct.toFixed(2)}%) exceeds max allowed (${maxSlippagePct}%).`,
+          averageFillPrice,
+          warnings,
+        };
+      }
+    }
+  }
+
+  const txDescriptors = [
+    {
+      kind: 'EXCHANGE_OFFER',
+      entityType: TX_TYPE.EXCHANGE_OFFER,
+      version: 2,
+      hop: 1,
+      hopPair: hop1Pair,
+      offers: hop1Legs.map((l) => ({
+        mosaicId: l.mosaicId,
+        mosaicAmount: l.mosaicAmountAtomic,
+        cost: l.costXpxAtomic,
+        type: l.catapultOfferType,
+        ownerPublicKey: l.makerPublicKey,
+      })),
+    },
+    {
+      kind: 'EXCHANGE_OFFER',
+      entityType: TX_TYPE.EXCHANGE_OFFER,
+      version: 2,
+      hop: 2,
+      hopPair: hop2Pair,
+      offers: hop2Legs.map((l) => ({
+        mosaicId: l.mosaicId,
+        mosaicAmount: l.mosaicAmountAtomic,
+        cost: l.costXpxAtomic,
+        type: l.catapultOfferType,
+        ownerPublicKey: l.makerPublicKey,
+      })),
+    },
+  ];
+
+  // Optional transparent UI fee (paid in XPX from bridge or wallet if configured)
+  const safeFeeBps = Math.min(100, Math.max(0, Math.floor(Number(uiFeeBps) || 0)));
+  let uiFeeDescriptor = null;
+  if (safeFeeBps > 0 && hop1XpxReceived > 0n && feeCollectorAddress) {
+    const feeXpxAtomic = (hop1XpxReceived * BigInt(safeFeeBps)) / 10000n;
+    if (feeXpxAtomic > 0n) {
+      uiFeeDescriptor = {
+        kind: 'TRANSFER_UI_FEE',
+        entityType: TX_TYPE.TRANSFER,
+        recipientAddress: feeCollectorAddress,
+        mosaicId: pairCfg.bridgeMosaicId,
+        amountAtomic: feeXpxAtomic.toString(),
+        feeBps: safeFeeBps,
+        message: `SiriusDEX:L1_2HOP_FEE:${pairCfg.symbol}`,
+      };
+      txDescriptors.push(uiFeeDescriptor);
+    }
+  }
+
+  const totalLegsCount = hop1Legs.length + hop2Legs.length;
+  const estimatedMaxFeeAtomic = 200_000n + BigInt(totalLegsCount) * 15_000n;
+  const leftoverBridgeXpxAtomic = hop1XpxReceived - hop2XpxSpent;
+  const remainingBnbAtomic = targetBnbAtomic > totalBnbAtomic ? targetBnbAtomic - totalBnbAtomic : 0n;
+
+  if (remainingBnbAtomic > 0n) {
+    warnings.push(
+      `Partial 2-hop fill: ${filledBnbFloat.toFixed(6)} BNB of ${(Number(targetBnbAtomic) / baseScale).toFixed(6)} BNB available across both books.`
+    );
+  }
+
+  return {
+    ok: true,
+    mode: 'native_l1_exchange',
+    is2Hop: true,
+    route: normSide === 'BUY' ? 'USDT -> XPX -> BNB' : 'BNB -> XPX -> USDT',
+    pair: pairCfg.market,
+    symbol: pairCfg.symbol,
+    side: normSide,
+    orderType: normType,
+    existingOfferConflict: false,
+    existingOfferOnSide: null,
+    summary: {
+      requestedBaseAtomic: targetBnbAtomic.toString(),
+      requestedBaseFloat: Number(targetBnbAtomic) / baseScale,
+      sweepBaseAtomic: totalBnbAtomic.toString(),
+      sweepBaseFloat: filledBnbFloat,
+      sweepQuoteAtomic: totalUsdtAtomic.toString(),
+      sweepQuoteFloat: filledUsdtFloat,
+      remainderBaseAtomic: remainingBnbAtomic.toString(),
+      remainderBaseFloat: Number(remainingBnbAtomic) / baseScale,
+      bridgeXpxInAtomic: hop1XpxReceived.toString(),
+      bridgeXpxOutAtomic: hop2XpxSpent.toString(),
+      bridgeXpxSurplusAtomic: leftoverBridgeXpxAtomic.toString(),
+      bridgeXpxFloat: Number(hop2XpxSpent) / 1e6,
+      willPostRemainder: false,
+      willReplaceExisting: false,
+      makerCount: totalLegsCount,
+      hop1MakerCount: hop1Legs.length,
+      hop2MakerCount: hop2Legs.length,
+      averageFillPrice,
+      worstFillPrice: averageFillPrice,
+      priceImpactPct: 0,
+      estimatedMaxFeeAtomic: estimatedMaxFeeAtomic.toString(),
+      estimatedMaxFeeXpx: Number(estimatedMaxFeeAtomic) / 1e6,
+    },
+    legs: [...hop1Legs, ...hop2Legs],
+    hop1Legs,
+    hop2Legs,
+    remainderOffer: null,
+    uiFee: uiFeeDescriptor,
+    warnings,
+    txPlan: {
+      networkType: config.NETWORK_TYPE,
+      generationHash: config.GENERATION_HASH,
+      bundleType: 'AGGREGATE_COMPLETE',
+      maxFeeAtomic: estimatedMaxFeeAtomic.toString(),
+      transactions: txDescriptors,
+    },
+  };
+}
+
+/**
  * Build OHLCV candles from L1 trade records.
  */
 function buildCandlesFromTrades(trades, intervalSec = 60, limit = 200) {
@@ -762,6 +1382,7 @@ const metrics = {
   totalOptimisticOverlaysApplied: 0,
   totalCollisionsAvoided: 0,
   totalAtomicReplacesQuoted: 0,
+  total2HopSwapsQuoted: 0,
 };
 
 function sdkU64ToBigInt(u64Obj) {
@@ -1034,6 +1655,13 @@ async function fetchBlockTimestampMs(height) {
  */
 async function getL1MarketDepth(rawPair, { forceRefresh = false, includeMempoolOverlay = true } = {}) {
   const pairCfg = getPairConfig(rawPair);
+  if (pairCfg.is2Hop) {
+    const [usdtDepth, bnbDepth] = await Promise.all([
+      getL1MarketDepth('xpx_usdt', { forceRefresh, includeMempoolOverlay }),
+      getL1MarketDepth('xpx_bnb', { forceRefresh, includeMempoolOverlay }),
+    ]);
+    return buildSynthetic2HopDepth(usdtDepth, bnbDepth);
+  }
   const cached = depthCache.get(pairCfg.market);
   if (!forceRefresh && cached && Date.now() - cached.ts < DEPTH_CACHE_TTL_MS) {
     return includeMempoolOverlay ? applyMempoolOverlayToDepth(cached.data, pairCfg) : cached.data;
@@ -1109,7 +1737,10 @@ async function getAccountL1Offers(accountIdRaw, pairFilter = null) {
     };
   });
 
-  const targetPairs = pairFilter ? [getPairConfig(pairFilter)] : Object.values(SUPPORTED_PAIRS);
+  const requestedPairCfg = pairFilter ? getPairConfig(pairFilter) : null;
+  const targetPairs = requestedPairCfg && !requestedPairCfg.is2Hop
+    ? [requestedPairCfg]
+    : Object.values(SUPPORTED_PAIRS).filter((p) => !p.is2Hop);
   const byQuoteHex = new Map(targetPairs.map((p) => [p.quoteMosaicId, p]));
   const ownerPub = normalizePubKey(exchangeData.owner) || (accountId.length === 64 ? accountId : '');
 
@@ -1168,6 +1799,68 @@ async function getAccountL1Offers(accountIdRaw, pairFilter = null) {
 async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } = {}) {
   const pairCfg = getPairConfig(rawPair);
   const safeLimit = Math.min(200, Math.max(1, Number(limit) || 100));
+  if (pairCfg.is2Hop) {
+    // Reconstruct confirmed 2-hop BNB/USDT trades from aggregate hashes containing BOTH USDT and BNB ExchangeOffers
+    const [usdtTrades, bnbTrades] = await Promise.all([
+      getL1RecentTrades('xpx_usdt', { limit: 200, forceRefresh }),
+      getL1RecentTrades('xpx_bnb', { limit: 200, forceRefresh }),
+    ]);
+    const usdtByHash = new Map();
+    for (const t of usdtTrades) {
+      if (!t.txHash) continue;
+      const arr = usdtByHash.get(t.txHash) || [];
+      arr.push(t);
+      usdtByHash.set(t.txHash, arr);
+    }
+    const bnbByHash = new Map();
+    for (const t of bnbTrades) {
+      if (!t.txHash) continue;
+      const arr = bnbByHash.get(t.txHash) || [];
+      arr.push(t);
+      bnbByHash.set(t.txHash, arr);
+    }
+    const syntheticTrades = [];
+    for (const [txHash, uLegs] of usdtByHash.entries()) {
+      const bLegs = bnbByHash.get(txHash);
+      if (!bLegs || bLegs.length === 0) continue;
+      const totalUsdt = uLegs.reduce((s, x) => s + Number(x.quoteAmount || 0), 0);
+      const totalBnb = bLegs.reduce((s, x) => s + Number(x.quoteAmount || 0), 0);
+      if (!(totalUsdt > 0) || !(totalBnb > 0)) continue;
+      const price = totalUsdt / totalBnb;
+      // If taker bought XPX with USDT on leg 1 (uLegs[0].side === 'BUY'), then taker BOUGHT BNB with USDT!
+      const side = uLegs[0].side === 'BUY' ? 'BUY' : 'SELL';
+      const tsMs = uLegs[0].timestamp || bLegs[0].timestamp || Date.now();
+      const bnbAtomic = Math.round(totalBnb * 1e6);
+      const usdtAtomic = Math.round(totalUsdt * 1e6);
+      syntheticTrades.push({
+        id: `${txHash}_2hop`,
+        maker_order_id: `${txHash.slice(0, 12)}_2hop`,
+        txHash,
+        blockHeight: uLegs[0].blockHeight || bLegs[0].blockHeight || 0,
+        pair: 'bnb_usdt',
+        symbol: 'BNB/USDT',
+        side,
+        taker_side: side === 'BUY' ? 'Buy' : 'Sell',
+        price,
+        price_tick: Math.round(price * PRICE_TICK_SCALE),
+        baseAmount: totalBnb,
+        quoteAmount: totalUsdt,
+        base_amount: bnbAtomic,
+        quote_amount: usdtAtomic,
+        baseAmountAtomic: String(bnbAtomic),
+        quoteAmountAtomic: String(usdtAtomic),
+        makerPublicKey: bLegs[0].makerPublicKey || '',
+        takerPublicKey: uLegs[0].takerPublicKey || '',
+        maker_pubkey: bLegs[0].makerPublicKey || '',
+        taker_pubkey: uLegs[0].takerPublicKey || '',
+        timestamp: tsMs,
+        time: new Date(tsMs).toISOString(),
+        source: 'native_l1_2hop_exchange',
+      });
+    }
+    syntheticTrades.sort((a, b) => (b.blockHeight - a.blockHeight) || (b.timestamp - a.timestamp));
+    return syntheticTrades.slice(0, safeLimit);
+  }
   const cached = tradesCache.get(pairCfg.market);
   if (!forceRefresh && cached && Date.now() - cached.ts < TRADES_CACHE_TTL_MS) {
     return cached.trades.slice(0, safeLimit);
@@ -1297,6 +1990,40 @@ async function buildOrderQuote(params = {}) {
   const takerPublicKey = normalizePubKey(params.takerPublicKey || params.publicKey);
   // Use mempool-overlaid depth (fresh cache if WS is warm, or force refresh if stale)
   const useMempoolOverlay = params.useMempoolOverlay !== false;
+  const uiFeeBps = params.uiFeeBps !== undefined
+    ? Number(params.uiFeeBps)
+    : Number(process.env.L1_EXCHANGE_UI_FEE_BPS || 0);
+
+  // 2-Hop Atomic BNB/USDT Routing (USDT <-> XPX <-> BNB in 1 signature & 1 block!)
+  if (pairCfg.is2Hop) {
+    const [xpxUsdtDepth, xpxBnbDepth] = await Promise.all([
+      getL1MarketDepth('xpx_usdt', {
+        forceRefresh: !metrics.wsConnected || params.forceRefresh === true,
+        includeMempoolOverlay: useMempoolOverlay,
+      }),
+      getL1MarketDepth('xpx_bnb', {
+        forceRefresh: !metrics.wsConnected || params.forceRefresh === true,
+        includeMempoolOverlay: useMempoolOverlay,
+      }),
+    ]);
+    const twoHopPlan = compute2HopSweepPlan({
+      xpxUsdtDepth,
+      xpxBnbDepth,
+      side,
+      orderType,
+      baseAmountAtomic,
+      limitPriceFloat,
+      takerPublicKey,
+      maxSlippagePct: params.maxSlippagePct,
+      uiFeeBps,
+      feeCollectorAddress: config.FEE_COLLECTOR_ADDRESS || null,
+    });
+    if (twoHopPlan && twoHopPlan.ok) {
+      metrics.total2HopSwapsQuoted = (metrics.total2HopSwapsQuoted || 0) + 1;
+    }
+    return twoHopPlan;
+  }
+
   const depthSnapshot = await getL1MarketDepth(pairCfg.market, {
     forceRefresh: !metrics.wsConnected || params.forceRefresh === true,
     includeMempoolOverlay: useMempoolOverlay,
@@ -1317,9 +2044,6 @@ async function buildOrderQuote(params = {}) {
   }
 
   const replaceExisting = Boolean(params.replaceExisting);
-  const uiFeeBps = params.uiFeeBps !== undefined
-    ? Number(params.uiFeeBps)
-    : Number(process.env.L1_EXCHANGE_UI_FEE_BPS || 0);
 
   const plan = computeSweepPlan({
     depthSnapshot,
@@ -1528,11 +2252,14 @@ async function announceSignedL1Payload({ payload, hash = null, pair = null }) {
   if (reg.registered && typeof onUpdateCallback === 'function') {
     const affectedMarkets = new Set();
     for (const act of reg.actions) {
-      for (const pCfg of Object.values(SUPPORTED_PAIRS)) {
-        if (act.mosaicId === pCfg.quoteMosaicId) affectedMarkets.add(pCfg.market);
+      for (const m of DIRECT_L1_MARKETS) {
+        if (act.mosaicId === SUPPORTED_PAIRS[m].quoteMosaicId) affectedMarkets.add(m);
       }
     }
-    if (affectedMarkets.size === 0 && pair) affectedMarkets.add(sanitizePair(pair));
+    if (affectedMarkets.size === 0 && pair) {
+      const sp = sanitizePair(pair);
+      if (DIRECT_L1_MARKETS.includes(sp)) affectedMarkets.add(sp);
+    }
     for (const m of affectedMarkets) {
       const cached = depthCache.get(m);
       if (cached && cached.data) {
@@ -1541,6 +2268,16 @@ async function announceSignedL1Payload({ payload, hash = null, pair = null }) {
           onUpdateCallback(m, optimisticSnap);
         } catch (_) {}
       }
+    }
+    // Also broadcast updated synthetic 2-hop BNB/USDT depth if both underlying books are cached
+    const uCached = depthCache.get('xpx_usdt');
+    const bCached = depthCache.get('xpx_bnb');
+    if (affectedMarkets.size > 0 && uCached?.data && bCached?.data) {
+      try {
+        const uOpt = applyMempoolOverlayToDepth(uCached.data, SUPPORTED_PAIRS.xpx_usdt);
+        const bOpt = applyMempoolOverlayToDepth(bCached.data, SUPPORTED_PAIRS.xpx_bnb);
+        onUpdateCallback('bnb_usdt', buildSynthetic2HopDepth(uOpt, bOpt));
+      } catch (_) {}
     }
   }
 
@@ -1670,13 +2407,18 @@ function startSiriusL1WsListener() {
 
           // Immediately reconcile any pending mempool txs and push fresh confirmed depth to all WS clients!
           await reconcilePendingMempoolTxsOnBlock();
-          for (const market of Object.keys(SUPPORTED_PAIRS)) {
+          const refreshed = {};
+          for (const market of DIRECT_L1_MARKETS) {
             depthCache.delete(market);
             tradesCache.delete(market);
             const freshSnap = await getL1MarketDepth(market, { forceRefresh: true });
+            refreshed[market] = freshSnap;
             if (typeof onUpdateCallback === 'function') {
               onUpdateCallback(market, freshSnap);
             }
+          }
+          if (refreshed.xpx_usdt && refreshed.xpx_bnb && typeof onUpdateCallback === 'function') {
+            onUpdateCallback('bnb_usdt', buildSynthetic2HopDepth(refreshed.xpx_usdt, refreshed.xpx_bnb));
           }
         }
       } catch (_) {}
@@ -1739,6 +2481,7 @@ function getMetrics() {
     totalOptimisticOverlaysApplied: metrics.totalOptimisticOverlaysApplied,
     totalCollisionsAvoided: metrics.totalCollisionsAvoided,
     totalAtomicReplacesQuoted: metrics.totalAtomicReplacesQuoted,
+    total2HopSwapsQuoted: metrics.total2HopSwapsQuoted || 0,
   };
 }
 
@@ -1747,13 +2490,17 @@ function getInfo() {
     ok: true,
     mode: 'native_l1_exchange',
     plugin: 'catapult.plugins.exchange',
-    custodyModel: '100% Non-Custodial Native Sirius L1 (Zero Validators, Zero Multisig)',
+    custodyModel: '100% Non-Custodial Native Sirius L1 (Direct Main Wallet Signing + 2-of-3 BFT Behind-the-Scenes Services)',
     features: {
       siriusL1WebSocket: true,
       optimisticMempoolOverlay: true,
       antiCollisionRouter: true,
       multiNodeParallelBroadcast: true,
       atomicOneBlockOrderReplace: true,
+      twoHopAtomicRouting: true,
+      bftSignedFairPriceOracle: true,
+      gaslessFirstTradeSponsor: true,
+      collarGuardedMarketMaker: true,
     },
     network: config.NETWORK_ENV,
     networkName: config.NETWORK_NAME,
@@ -1777,12 +2524,12 @@ function startBackgroundPoller(callback, intervalMs = 12000) {
   startSiriusL1WsListener();
 
   if (pollTimer) return;
-  const lastDepthFingerprint = { xpx_usdt: '', xpx_bnb: '' };
+  const lastDepthFingerprint = { xpx_usdt: '', xpx_bnb: '', bnb_usdt: '' };
 
   // Fallback / reconciliation timer (runs faster only if WS is disconnected)
   pollTimer = setInterval(async () => {
     await reconcilePendingMempoolTxsOnBlock();
-    for (const market of Object.keys(SUPPORTED_PAIRS)) {
+    for (const market of DIRECT_L1_MARKETS) {
       try {
         const snap = await getL1MarketDepth(market, { forceRefresh: !metrics.wsConnected });
         const fp = `${snap.block_height}:${snap.mempool_pending_txs || 0}:${JSON.stringify(snap.bids)}:${JSON.stringify(snap.asks)}`;
@@ -1794,6 +2541,16 @@ function startBackgroundPoller(callback, intervalMs = 12000) {
         }
       } catch (_) {}
     }
+    try {
+      const synSnap = await getL1MarketDepth('bnb_usdt', { forceRefresh: false });
+      const synFp = `${synSnap.block_height}:${synSnap.mempool_pending_txs || 0}:${JSON.stringify(synSnap.bids)}:${JSON.stringify(synSnap.asks)}`;
+      if (synFp !== lastDepthFingerprint.bnb_usdt) {
+        lastDepthFingerprint.bnb_usdt = synFp;
+        if (typeof onUpdateCallback === 'function') {
+          onUpdateCallback('bnb_usdt', synSnap);
+        }
+      }
+    } catch (_) {}
   }, Math.max(4000, Number(intervalMs) || 12000));
   if (pollTimer.unref) pollTimer.unref();
 }
@@ -1819,9 +2576,12 @@ module.exports = {
   computeSellOfferCost,
   computeBuyOfferCost,
   solveMatchMosaicForTargetXpx,
+  solveMinMosaicForAtLeastXpx,
   normalizeRawL1Offer,
   aggregateOffersToDepth,
   computeSweepPlan,
+  buildSynthetic2HopDepth,
+  compute2HopSweepPlan,
   decodeSignedExchangePayload,
   registerPendingMempoolTx,
   clearPendingMempoolTx,

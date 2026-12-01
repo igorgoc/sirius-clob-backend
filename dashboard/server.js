@@ -20,6 +20,8 @@ const l1Config = require('./testnet2_config');
 const testnet2Config = l1Config;
 const l1Client = require('./testnet2_client');
 const nativeL1Exchange = require('./native_l1_exchange');
+const bftL1Services = require('./bft_l1_services');
+const nativeL1MarketMaker = require('../scripts/native_l1_market_maker');
 const { attachClobWebSocketHub } = require('./ws_hub');
 let clobWsHub = null;
 
@@ -710,7 +712,9 @@ const server = http.createServer((req, res) => {
     pathname === '/api/l1-exchange/quote' ||
     pathname === '/api/l1-exchange/replace-plan' ||
     pathname === '/api/l1-exchange/cancel-plan' ||
-    pathname === '/api/l1-exchange/announce'
+    pathname === '/api/l1-exchange/announce' ||
+    pathname === '/api/l1-exchange/gasless/quote' ||
+    pathname === '/api/l1-exchange/gasless/submit'
   ) {
     const adminHeader = req.headers['x-admin-key'] || req.headers['x-load-test-key'];
     const isLoadTestAuth = isTimingSafeStringEqual(adminHeader, clusterAdminKey);
@@ -2418,6 +2422,25 @@ const server = http.createServer((req, res) => {
       .then(async (body) => {
         try {
           const result = await nativeL1Exchange.buildOrderQuote(body || {});
+          // Attach Pillar 1 BFT Fat-Finger Guard telemetry when a limit price is provided
+          const lp = body && (body.limitPrice ?? body.price);
+          if (lp !== undefined && lp !== null && String(lp).trim() !== '' && result && result.pair && result.side) {
+            try {
+              const oracle = await bftL1Services.getVerifiedBftOraclePrice(result.pair);
+              result.bftOracle = {
+                markPrice: oracle.markPrice,
+                quorumCount: oracle.quorumCount,
+                quorumRequired: oracle.quorumRequired,
+                source: oracle.source,
+              };
+              result.fatFinger = bftL1Services.checkFatFingerDeviation({
+                pair: result.pair,
+                side: result.side,
+                limitPrice: Number(lp),
+                bftOracle: oracle,
+              });
+            } catch (_) {}
+          }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));
         } catch (err) {
@@ -2490,6 +2513,119 @@ const server = http.createServer((req, res) => {
       .then(async (body) => {
         try {
           const result = await nativeL1Exchange.announceSignedL1Payload(body || {});
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      })
+      .catch((err) => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  // Pillar 1: 2-of-3 BFT Cryptographically Signed Fair-Price Oracle + Fat-Finger Guard
+  if (pathname === '/api/l1-exchange/oracle/verified' && req.method === 'GET') {
+    const pair = parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market') || 'xpx_usdt';
+    const forceRefresh = parsedUrl.searchParams.get('refresh') === '1';
+    const checkSide = parsedUrl.searchParams.get('side');
+    const checkLimitPrice = parsedUrl.searchParams.get('limitPrice');
+    bftL1Services
+      .getVerifiedBftOraclePrice(pair, { forceRefresh })
+      .then((bundle) => {
+        const out = { ...bundle };
+        if (checkSide && checkLimitPrice) {
+          out.fatFinger = bftL1Services.checkFatFingerDeviation({
+            pair: bundle.pair,
+            side: checkSide,
+            limitPrice: Number(checkLimitPrice),
+            bftOracle: bundle,
+          });
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(out));
+      })
+      .catch((err) => {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  // Combined 2-of-3 BFT Behind-the-Scenes Services Metrics
+  if (pathname === '/api/l1-exchange/bft/metrics' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+    res.end(JSON.stringify(bftL1Services.getBftServicesMetrics()));
+    return;
+  }
+
+  // Pillar 3: Gasless "0-XPX" First-Trade Fee Sponsor (2-of-3 BFT Guarded)
+  if (pathname === '/api/l1-exchange/gasless/info' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+    res.end(JSON.stringify(bftL1Services.getGaslessSponsorInfo()));
+    return;
+  }
+
+  if (pathname === '/api/l1-exchange/gasless/quote' && req.method === 'POST') {
+    parseJsonBody(req)
+      .then(async (body) => {
+        try {
+          const result = await bftL1Services.buildGaslessSponsoredQuote(body || {});
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      })
+      .catch((err) => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  if (pathname === '/api/l1-exchange/gasless/submit' && req.method === 'POST') {
+    parseJsonBody(req)
+      .then(async (body) => {
+        try {
+          const result = await bftL1Services.submitGaslessSponsoredTrade(body || {});
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      })
+      .catch((err) => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  // Pillar 2: Collar-Guarded 2-of-3 Autonomous Native L1 Market Maker Status & Admin Trigger
+  if (pathname === '/api/l1-exchange/mm/status' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+    res.end(JSON.stringify(nativeL1MarketMaker.getMarketMakerStatus()));
+    return;
+  }
+
+  if (pathname === '/api/l1-exchange/mm/step' && req.method === 'POST') {
+    const adminHeader = req.headers['x-admin-key'] || '';
+    const isAuthed = isDirectLocal || isTimingSafeStringEqual(adminHeader, clusterAdminKey);
+    if (!isAuthed) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Forbidden: x-admin-key required to trigger L1 Market Maker step' }));
+      return;
+    }
+    parseJsonBody(req)
+      .then(async (body) => {
+        try {
+          const result = await nativeL1MarketMaker.runMarketMakerStep(body || {});
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));
         } catch (err) {
