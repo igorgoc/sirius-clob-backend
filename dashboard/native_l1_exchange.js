@@ -277,13 +277,16 @@ function aggregateOffersToDepth(rawBids, rawAsks, pairCfg, currentHeight = 0) {
       const key = String(o.priceTick);
       const prev = map.get(key);
       if (prev) {
-        prev.total_amount = (BigInt(prev.total_amount) + BigInt(o.remainingXpxAtomic)).toString();
+        const nextTotal = BigInt(prev.total_amount) + BigInt(o.remainingXpxAtomic);
+        prev.total_amount = nextTotal.toString();
+        prev.total_depth = Number(nextTotal);
         prev.total_quote = (BigInt(prev.total_quote) + BigInt(o.amountAtomic)).toString();
         prev.order_count += 1;
       } else {
         map.set(key, {
           price: o.priceTick,
           price_float: o.priceQuotePerXpx,
+          total_depth: Number(o.remainingXpxAtomic),
           total_amount: o.remainingXpxAtomic,
           total_quote: o.amountAtomic,
           order_count: 1,
@@ -920,19 +923,25 @@ async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } 
 
           parsed.push({
             id: `${txHash}_${idx}`,
+            maker_order_id: `${txHash.slice(0, 12)}_${idx}`,
             txHash,
             blockHeight: height,
             pair: pairCfg.market,
             symbol: pairCfg.symbol,
             side: takerSide,
+            taker_side: takerSide === 'BUY' ? 'Buy' : 'Sell',
             price,
             price_tick: Math.round(price * PRICE_TICK_SCALE),
             baseAmount,
             quoteAmount,
+            base_amount: Number(baseAtomic),
+            quote_amount: Number(quoteAtomic),
             baseAmountAtomic: baseAtomic.toString(),
             quoteAmountAtomic: quoteAtomic.toString(),
             makerPublicKey: normalizePubKey(o.owner) || '',
             takerPublicKey: taker,
+            maker_pubkey: normalizePubKey(o.owner) || '',
+            taker_pubkey: taker,
             timestamp: tsMs,
             time: new Date(tsMs).toISOString(),
             source: 'native_l1_exchange',
