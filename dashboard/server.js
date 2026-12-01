@@ -19,6 +19,7 @@ const { defaultBatchSettlerTestnet2: defaultBatchSettler } = require('./batch_se
 const l1Config = require('./testnet2_config');
 const testnet2Config = l1Config;
 const l1Client = require('./testnet2_client');
+const nativeL1Exchange = require('./native_l1_exchange');
 const { attachClobWebSocketHub } = require('./ws_hub');
 let clobWsHub = null;
 
@@ -705,7 +706,10 @@ const server = http.createServer((req, res) => {
     pathname === '/api/clob/deposit' ||
     pathname === '/api/clob/account/activate-trading-account' ||
     pathname === '/api/clob/trading-account/cosign-withdrawal' ||
-    pathname === '/api/clob/trading-account/cosign-settlement'
+    pathname === '/api/clob/trading-account/cosign-settlement' ||
+    pathname === '/api/l1-exchange/quote' ||
+    pathname === '/api/l1-exchange/cancel-plan' ||
+    pathname === '/api/l1-exchange/announce'
   ) {
     const adminHeader = req.headers['x-admin-key'] || req.headers['x-load-test-key'];
     const isLoadTestAuth = isTimingSafeStringEqual(adminHeader, clusterAdminKey);
@@ -743,8 +747,8 @@ const server = http.createServer((req, res) => {
     }
   }
 
-  // 4. CLOB General Market & Account Read Queries: High-throughput capacity for streaming & load testing
-  if (pathname.startsWith('/api/clob/') && req.method === 'GET') {
+  // 4. CLOB & Native L1 Exchange General Market & Account Read Queries: High-throughput capacity
+  if ((pathname.startsWith('/api/clob/') || pathname.startsWith('/api/l1-exchange/')) && req.method === 'GET') {
     const adminHeader = req.headers['x-admin-key'] || req.headers['x-load-test-key'];
     const isLoadTestAuth = isTimingSafeStringEqual(adminHeader, clusterAdminKey);
     const isPrivileged = isDirectLocal || isLoadTestAuth;
@@ -1466,6 +1470,14 @@ const server = http.createServer((req, res) => {
       explorerBaseUrl: l1Config.EXPLORER_BASE_URL,
       faucetEnabled: Boolean(l1Config.FAUCET_ENABLED),
       confirmationDepth: l1Config.CONFIRMATION_DEPTH,
+      nativeL1Exchange: {
+        enabled: true,
+        plugin: 'catapult.plugins.exchange',
+        apiPrefix: '/api/l1-exchange',
+        custodyModel: '100% Non-Custodial Native Sirius L1 (Direct Main Wallet)',
+        maxOfferDurationBlocks: nativeL1Exchange.MAX_OFFER_DURATION_BLOCKS,
+        maxMatchedOffersPerTx: nativeL1Exchange.MAX_MATCHED_OFFERS_PER_TX,
+      },
       pairs: [
         {
           symbol: 'XPX/USDT',
@@ -2257,6 +2269,189 @@ const server = http.createServer((req, res) => {
           const publicKey = body.publicKey || parsedUrl.searchParams.get('publicKey');
           const address = body.address || parsedUrl.searchParams.get('address');
           const result = await clobApi.claimFaucet(publicKey, address);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      })
+      .catch((err) => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  // ===========================================================================
+  // Native Sirius L1 Exchange Mode (catapult.plugins.exchange — 100% Non-Custodial)
+  // Zero private keys held on backend; users sign directly from Main Wallet!
+  // ===========================================================================
+  if (pathname === '/api/l1-exchange/info' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+    res.end(JSON.stringify(nativeL1Exchange.getInfo()));
+    return;
+  }
+
+  if (pathname === '/api/l1-exchange/depth' && req.method === 'GET') {
+    const pair = parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market') || parsedUrl.searchParams.get('symbol') || 'xpx_usdt';
+    const forceRefresh = parsedUrl.searchParams.get('refresh') === '1' || parsedUrl.searchParams.get('refresh') === 'true';
+    nativeL1Exchange
+      .getL1MarketDepth(pair, { forceRefresh })
+      .then((depth) => {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify({ ok: true, ...depth }));
+      })
+      .catch((err) => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  if (pathname === '/api/l1-exchange/ticker' && req.method === 'GET') {
+    const pair = parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market') || 'xpx_usdt';
+    Promise.all([
+      nativeL1Exchange.getL1MarketDepth(pair),
+      nativeL1Exchange.getL1RecentTrades(pair, { limit: 200 }),
+    ])
+      .then(([depth, trades]) => {
+        const ticker = nativeL1Exchange.computeTicker24h(depth, trades);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify({ ok: true, pair: depth.market, symbol: depth.symbol, blockHeight: depth.block_height, ...ticker }));
+      })
+      .catch((err) => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  if (pathname === '/api/l1-exchange/trades' && req.method === 'GET') {
+    const pair = parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market') || 'xpx_usdt';
+    const limit = Math.min(200, Math.max(1, parseInt(parsedUrl.searchParams.get('limit') || '100', 10) || 100));
+    const forceRefresh = parsedUrl.searchParams.get('refresh') === '1';
+    nativeL1Exchange
+      .getL1RecentTrades(pair, { limit, forceRefresh })
+      .then((trades) => {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify({ ok: true, mode: 'native_l1_exchange', pair: nativeL1Exchange.sanitizePair(pair), count: trades.length, trades }));
+      })
+      .catch((err) => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  if (pathname === '/api/l1-exchange/candles' && req.method === 'GET') {
+    const pair = parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market') || 'xpx_usdt';
+    const intervalParam = String(parsedUrl.searchParams.get('interval') || '1m').toLowerCase();
+    const intervalMap = { '1m': 60, '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400 };
+    const intervalSec = intervalMap[intervalParam] || Math.max(60, parseInt(intervalParam, 10) || 60);
+    const limit = Math.min(500, Math.max(1, parseInt(parsedUrl.searchParams.get('limit') || '200', 10) || 200));
+    nativeL1Exchange
+      .getL1RecentTrades(pair, { limit: 200 })
+      .then((trades) => {
+        const candles = nativeL1Exchange.buildCandlesFromTrades(trades, intervalSec, limit);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify({ ok: true, mode: 'native_l1_exchange', pair: nativeL1Exchange.sanitizePair(pair), interval: intervalParam, candles }));
+      })
+      .catch((err) => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  if (pathname === '/api/l1-exchange/offers' && req.method === 'GET') {
+    const accountId = parsedUrl.searchParams.get('account') || parsedUrl.searchParams.get('publicKey') || parsedUrl.searchParams.get('address');
+    const pair = parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market') || null;
+    if (!accountId) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Missing required query parameter: account (address or publicKey)' }));
+      return;
+    }
+    nativeL1Exchange
+      .getAccountL1Offers(accountId, pair)
+      .then((result) => {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(result));
+      })
+      .catch((err) => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  if (pathname === '/api/l1-exchange/tx-status' && req.method === 'GET') {
+    const hash = parsedUrl.searchParams.get('hash');
+    const pair = parsedUrl.searchParams.get('pair') || null;
+    if (!hash) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Missing required query parameter: hash' }));
+      return;
+    }
+    nativeL1Exchange
+      .getL1TransactionStatus(hash, pair)
+      .then((result) => {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(result));
+      })
+      .catch((err) => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  if (pathname === '/api/l1-exchange/quote' && req.method === 'POST') {
+    parseJsonBody(req)
+      .then(async (body) => {
+        try {
+          const result = await nativeL1Exchange.buildOrderQuote(body || {});
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      })
+      .catch((err) => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  if (pathname === '/api/l1-exchange/cancel-plan' && req.method === 'POST') {
+    parseJsonBody(req)
+      .then(async (body) => {
+        try {
+          const accountId = (body && (body.account || body.publicKey || body.address)) || '';
+          const pair = (body && (body.pair || body.market)) || 'xpx_usdt';
+          const side = (body && body.side) || '';
+          const result = await nativeL1Exchange.buildCancelPlan({ accountId, pair, side });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      })
+      .catch((err) => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  if (pathname === '/api/l1-exchange/announce' && req.method === 'POST') {
+    parseJsonBody(req)
+      .then(async (body) => {
+        try {
+          const result = await nativeL1Exchange.announceSignedL1Payload(body || {});
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));
         } catch (err) {
@@ -3516,11 +3711,24 @@ server.listen(PORT, HOST, () => {
     clobWsHub = attachClobWebSocketHub(server, {
       clusterDir: CLUSTER_DIR,
       clobApi,
+      nativeL1Exchange,
       enrichTradeWithTimestamp,
     });
-    console.log('[WebSocket Hub] Real-time CLOB streaming active on /ws/clob');
+    console.log('[WebSocket Hub] Real-time CLOB & Native L1 Exchange streaming active on /ws/clob');
   } catch (wsErr) {
     console.warn('[WebSocket Hub] Could not attach WebSocket server:', wsErr.message);
+  }
+
+  // Start Native L1 Exchange (catapult.plugins.exchange) live orderbook poller
+  try {
+    nativeL1Exchange.startBackgroundPoller((market, snapshot) => {
+      if (clobWsHub && typeof clobWsHub.broadcastL1MarketUpdate === 'function') {
+        clobWsHub.broadcastL1MarketUpdate(market, snapshot);
+      }
+    }, 6000);
+    console.log('[Native L1 Exchange] Live catapult.plugins.exchange indexer & smart router active (/api/l1-exchange/*)');
+  } catch (l1Err) {
+    console.warn('[Native L1 Exchange] Poller init notice:', l1Err.message);
   }
 
   // Start autonomous BSC Testnet block watcher & relayer

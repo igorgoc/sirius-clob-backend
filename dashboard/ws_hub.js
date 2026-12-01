@@ -50,7 +50,7 @@ function normalizePubKey(raw) {
   return /^[0-9a-f]{64}$/.test(s) ? s : null;
 }
 
-function attachClobWebSocketHub(httpServer, { clusterDir, clobApi, enrichTradeWithTimestamp }) {
+function attachClobWebSocketHub(httpServer, { clusterDir, clobApi, nativeL1Exchange = null, enrichTradeWithTimestamp }) {
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: 16 * 1024, // 16 KB client message cap
@@ -63,6 +63,8 @@ function attachClobWebSocketHub(httpServer, { clusterDir, clobApi, enrichTradeWi
   const lastDepthPayload = { xpx_usdt: '', xpx_bnb: '' };
   const lastTradesMeta = { xpx_usdt: '', xpx_bnb: '' };
   const lastTradesPayload = { xpx_usdt: [], xpx_bnb: [] };
+  const lastL1DepthPayload = { xpx_usdt: '', xpx_bnb: '' };
+  const lastL1TradesPayload = { xpx_usdt: '', xpx_bnb: '' };
 
   function nextSeq() {
     seq += 1;
@@ -124,16 +126,82 @@ function attachClobWebSocketHub(httpServer, { clusterDir, clobApi, enrichTradeWi
   }
 
   function sendSnapshot(ws, market) {
+    if (ws.subscribedMode === 'l1' && nativeL1Exchange) {
+      Promise.all([
+        nativeL1Exchange.getL1MarketDepth(market),
+        nativeL1Exchange.getL1RecentTrades(market, { limit: 100 }),
+      ])
+        .then(([depth, trades]) => {
+          safeSend(ws, {
+            type: 'l1_snapshot',
+            mode: 'l1',
+            seq: nextSeq(),
+            market,
+            timestamp: Date.now(),
+            depth,
+            trades,
+          });
+        })
+        .catch(() => {});
+      return;
+    }
     const depth = readDepthForMarket(market);
     const { trades } = readTradesForMarket(market, 100);
     safeSend(ws, {
       type: 'snapshot',
+      mode: 'clob',
       seq: nextSeq(),
       market,
       timestamp: Date.now(),
       depth,
       trades,
     });
+  }
+
+  function broadcastL1MarketUpdate(rawMarket, preloadedDepth = null, preloadedTrades = null) {
+    if (wss.clients.size === 0 || !nativeL1Exchange) return;
+    const market = normalizeMarket(rawMarket);
+    let hasL1Client = false;
+    for (const c of wss.clients) {
+      if (c.readyState === WebSocket.OPEN && c.subscribedMode === 'l1' && c.subscribedMarket === market) {
+        hasL1Client = true;
+        break;
+      }
+    }
+    if (!hasL1Client) return;
+
+    Promise.all([
+      preloadedDepth ? Promise.resolve(preloadedDepth) : nativeL1Exchange.getL1MarketDepth(market),
+      preloadedTrades ? Promise.resolve(preloadedTrades) : nativeL1Exchange.getL1RecentTrades(market, { limit: 100 }),
+    ])
+      .then(([depth, trades]) => {
+        const depthJson = JSON.stringify(depth);
+        const tradesJson = JSON.stringify(trades);
+        const depthChanged = depthJson !== lastL1DepthPayload[market];
+        const tradesChanged = tradesJson !== lastL1TradesPayload[market];
+        if (!depthChanged && !tradesChanged) return;
+        if (depthChanged) lastL1DepthPayload[market] = depthJson;
+        if (tradesChanged) lastL1TradesPayload[market] = tradesJson;
+
+        const now = Date.now();
+        const depthFrame = depthChanged
+          ? JSON.stringify({ type: 'l1_depth', mode: 'l1', seq: nextSeq(), market, timestamp: now, data: depth })
+          : null;
+        const tradesFrame = tradesChanged
+          ? JSON.stringify({ type: 'l1_trades', mode: 'l1', seq: nextSeq(), market, timestamp: now, data: trades })
+          : null;
+
+        for (const client of wss.clients) {
+          if (client.readyState !== WebSocket.OPEN) continue;
+          if (client.subscribedMode !== 'l1' || client.subscribedMarket !== market) continue;
+          if (client.bufferedAmount > MAX_WS_BUFFERED_BYTES) continue;
+          try {
+            if (depthFrame) client.send(depthFrame);
+            if (tradesFrame) client.send(tradesFrame);
+          } catch (_) {}
+        }
+      })
+      .catch(() => {});
   }
 
   function broadcastMarketUpdate(rawMarket, { force = false } = {}) {
@@ -156,6 +224,7 @@ function attachClobWebSocketHub(httpServer, { clusterDir, clobApi, enrichTradeWi
 
     for (const client of wss.clients) {
       if (client.readyState !== WebSocket.OPEN) continue;
+      if (client.subscribedMode === 'l1') continue;
       if (client.subscribedMarket !== market) continue;
       if (client.bufferedAmount > MAX_WS_BUFFERED_BYTES) continue;
       try {
@@ -279,6 +348,7 @@ function attachClobWebSocketHub(httpServer, { clusterDir, clobApi, enrichTradeWi
       try { ws.terminate(); } catch (_) {}
     });
     ws.isAlive = true;
+    ws.subscribedMode = 'clob';
     ws.subscribedMarket = 'xpx_usdt';
     ws.subscribedPublicKey = null;
     ws.msgWindowStart = Date.now();
@@ -286,6 +356,8 @@ function attachClobWebSocketHub(httpServer, { clusterDir, clobApi, enrichTradeWi
 
     try {
       const u = new URL(req.url || '/', 'http://localhost');
+      const rawMode = String(u.searchParams.get('mode') || 'clob').trim().toLowerCase();
+      ws.subscribedMode = rawMode === 'l1' ? 'l1' : 'clob';
       ws.subscribedMarket = normalizeMarket(u.searchParams.get('pair') || u.searchParams.get('market'));
       ws.subscribedPublicKey = normalizePubKey(u.searchParams.get('publicKey'));
     } catch (_) {}
@@ -311,6 +383,9 @@ function attachClobWebSocketHub(httpServer, { clusterDir, clobApi, enrichTradeWi
           return;
         }
         if (msg.type === 'subscribe') {
+          if (msg.mode !== undefined) {
+            ws.subscribedMode = String(msg.mode || '').trim().toLowerCase() === 'l1' ? 'l1' : 'clob';
+          }
           ws.subscribedMarket = normalizeMarket(msg.pair || msg.market || ws.subscribedMarket);
           if (msg.publicKey !== undefined) {
             ws.subscribedPublicKey = normalizePubKey(msg.publicKey);
@@ -352,6 +427,7 @@ function attachClobWebSocketHub(httpServer, { clusterDir, clobApi, enrichTradeWi
   return {
     wss,
     broadcastMarketUpdate,
+    broadcastL1MarketUpdate,
     notifyUserEvent,
     getClientCount: () => wss.clients.size,
   };
