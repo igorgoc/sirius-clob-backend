@@ -708,6 +708,7 @@ const server = http.createServer((req, res) => {
     pathname === '/api/clob/trading-account/cosign-withdrawal' ||
     pathname === '/api/clob/trading-account/cosign-settlement' ||
     pathname === '/api/l1-exchange/quote' ||
+    pathname === '/api/l1-exchange/replace-plan' ||
     pathname === '/api/l1-exchange/cancel-plan' ||
     pathname === '/api/l1-exchange/announce'
   ) {
@@ -2293,6 +2294,12 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (pathname === '/api/l1-exchange/metrics' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+    res.end(JSON.stringify(nativeL1Exchange.getMetrics()));
+    return;
+  }
+
   if (pathname === '/api/l1-exchange/depth' && req.method === 'GET') {
     const pair = parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market') || parsedUrl.searchParams.get('symbol') || 'xpx_usdt';
     const forceRefresh = parsedUrl.searchParams.get('refresh') === '1' || parsedUrl.searchParams.get('refresh') === 'true';
@@ -2433,6 +2440,37 @@ const server = http.createServer((req, res) => {
           const pair = (body && (body.pair || body.market)) || 'xpx_usdt';
           const side = (body && body.side) || '';
           const result = await nativeL1Exchange.buildCancelPlan({ accountId, pair, side });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      })
+      .catch((err) => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  if (pathname === '/api/l1-exchange/replace-plan' && req.method === 'POST') {
+    parseJsonBody(req)
+      .then(async (body) => {
+        try {
+          const accountId = (body && (body.account || body.publicKey || body.address)) || '';
+          const pair = (body && (body.pair || body.market)) || 'xpx_usdt';
+          const side = (body && body.side) || '';
+          const result = await nativeL1Exchange.buildReplacePlan({
+            accountId,
+            pair,
+            side,
+            baseAmount: body && (body.baseAmount ?? body.amount),
+            baseAmountAtomic: body && body.baseAmountAtomic,
+            limitPrice: body && (body.limitPrice ?? body.price),
+            durationBlocks: body && body.durationBlocks,
+            orderType: body && body.orderType,
+          });
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));
         } catch (err) {

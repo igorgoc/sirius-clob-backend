@@ -17,6 +17,8 @@
 
 'use strict';
 
+const WebSocket = require('ws');
+const { TransactionMapping } = require('tsjs-xpx-chain-sdk');
 const config = require('./testnet2_config');
 const l1Client = require('./testnet2_client');
 
@@ -282,6 +284,7 @@ function aggregateOffersToDepth(rawBids, rawAsks, pairCfg, currentHeight = 0) {
         prev.total_depth = Number(nextTotal);
         prev.total_quote = (BigInt(prev.total_quote) + BigInt(o.amountAtomic)).toString();
         prev.order_count += 1;
+        if (o.pending) prev.pending_count = (prev.pending_count || 0) + 1;
       } else {
         map.set(key, {
           price: o.priceTick,
@@ -290,6 +293,7 @@ function aggregateOffersToDepth(rawBids, rawAsks, pairCfg, currentHeight = 0) {
           total_amount: o.remainingXpxAtomic,
           total_quote: o.amountAtomic,
           order_count: 1,
+          pending_count: o.pending ? 1 : 0,
         });
       }
     }
@@ -341,6 +345,7 @@ function computeSweepPlan({
   maxSlippagePct = null,
   takerHasExistingOfferOnSide = false,
   existingOfferOnSide = null,
+  replaceExisting = false,
   uiFeeBps = 0,
   feeCollectorAddress = null,
 }) {
@@ -395,9 +400,10 @@ function computeSweepPlan({
   let totalFilledQuote = 0n;
   const usedOwners = new Set(); // Catapult ExchangeValidator forbids duplicate (owner, mosaicId) in 1 tx
 
-  // POST_ONLY crossing check
+  // POST_ONLY crossing check (ignore optimistic unconfirmed offers & self offers)
   if (normType === 'POST_ONLY') {
     for (const offer of bookSide) {
+      if (offer.pending) continue;
       if (normTakerPk && offer.owner === normTakerPk) continue;
       const crosses = normSide === 'BUY'
         ? offer.priceQuotePerXpx <= limitPrice
@@ -414,6 +420,8 @@ function computeSweepPlan({
   } else {
     for (const offer of bookSide) {
       if (remainingXpx <= 0n || legs.length >= MAX_MATCHED_OFFERS_PER_TX) break;
+      // Never route a taker into an unconfirmed optimistic ADD offer (not yet in Catapult state!)
+      if (offer.pending) continue;
       if (normTakerPk && offer.owner === normTakerPk) {
         skippedSelfOffers += 1;
         continue;
@@ -453,9 +461,10 @@ function computeSweepPlan({
     warnings.push(`Self-Trade Prevention skipped ${skippedSelfOffers} of your own resting L1 offer(s).`);
   }
 
-  // Decide whether to post resting remainder as AddExchangeOffer
+  // Decide whether to post resting remainder as AddExchangeOffer (or atomically Replace existing offer!)
   let remainderOffer = null;
   let existingOfferConflict = false;
+  let willReplaceExisting = false;
   if ((normType === 'LIMIT' || normType === 'POST_ONLY') && remainingXpx > 0n) {
     const baseScale = Math.pow(10, pairCfg.baseDecimals);
     const quoteScale = Math.pow(10, pairCfg.quoteDecimals);
@@ -467,10 +476,15 @@ function computeSweepPlan({
     const addType = normSide === 'BUY' ? EXCHANGE_OFFER_TYPE.SELL_OFFER : EXCHANGE_OFFER_TYPE.BUY_OFFER;
 
     if (takerHasExistingOfferOnSide) {
-      existingOfferConflict = true;
-      warnings.push(
-        `Your account already has an active L1 ${normSide} offer on ${pairCfg.symbol}. Catapult allows 1 active ${normSide} offer per pair per account—cancel your existing offer first or wait for it to fill.`
-      );
+      if (replaceExisting) {
+        // Feature #2: 1-Click Atomic Replace ([RemoveExchangeOffer, AddExchangeOffer]) in ONE 15s block!
+        willReplaceExisting = true;
+      } else {
+        existingOfferConflict = true;
+        warnings.push(
+          `Your account already has an active L1 ${normSide} offer on ${pairCfg.symbol}. Catapult allows 1 active ${normSide} offer per pair per account—enable Atomic Replace or cancel your existing offer first.`
+        );
+      }
     }
 
     remainderOffer = {
@@ -504,6 +518,23 @@ function computeSweepPlan({
 
   // Build unsigned Catapult SDK transaction plan
   const txDescriptors = [];
+
+  // If replacing an existing offer atomically, REMOVE_EXCHANGE_OFFER MUST execute FIRST
+  // so Catapult refunds the locked balance and clears buyOffers()/sellOffers() before ADD_EXCHANGE_OFFER!
+  if (willReplaceExisting && remainderOffer) {
+    txDescriptors.push({
+      kind: 'REMOVE_EXCHANGE_OFFER',
+      entityType: TX_TYPE.REMOVE_EXCHANGE_OFFER,
+      version: 2,
+      offers: [
+        {
+          mosaicId: pairCfg.quoteMosaicId,
+          offerType: existingOfferOnSide ? existingOfferOnSide.catapultType : remainderOffer.catapultOfferType,
+        },
+      ],
+    });
+  }
+
   if (legs.length > 0) {
     txDescriptors.push({
       kind: 'EXCHANGE_OFFER',
@@ -591,6 +622,7 @@ function computeSweepPlan({
       remainderBaseAtomic: remainingXpx.toString(),
       remainderBaseFloat: Number(remainingXpx) / baseScale,
       willPostRemainder: Boolean(remainderOffer && !existingOfferConflict),
+      willReplaceExisting,
       makerCount: legs.length,
       averageFillPrice,
       worstFillPrice,
@@ -693,21 +725,287 @@ function computeTicker24h(depthSnapshot, trades) {
 }
 
 // ============================================================================
-// Live L1 State Cache & Indexer
+// Live L1 State Cache, Optimistic Mempool Overlay, Anti-Collision & Sirius WS
 // ============================================================================
 
 const DEPTH_CACHE_TTL_MS = 4000;
 const TRADES_CACHE_TTL_MS = 8000;
 const BLOCK_TS_CACHE_MAX = 500;
+const MEMPOOL_TX_TTL_MS = 45000; // Auto-expire pending reservation if not confirmed within 45s (~3 blocks)
+const MAX_MEMPOOL_ENTRIES = 2000;
 
-const depthCache = new Map();       // market -> { ts, data }
-const depthInFlight = new Map();    // market -> Promise
-const tradesCache = new Map();      // market -> { ts, trades }
-const tradesInFlight = new Map();   // market -> Promise
+const depthCache = new Map();          // market -> { ts, data (confirmed) }
+const depthInFlight = new Map();       // market -> Promise
+const tradesCache = new Map();         // market -> { ts, trades }
+const tradesInFlight = new Map();      // market -> Promise
 const blockTimestampCache = new Map(); // height -> unixMs
+const mempoolTxMap = new Map();        // txHash -> { txHash, createdAtMs, expiresAtMs, pair, actions: [...] }
 
 let pollTimer = null;
 let onUpdateCallback = null;
+let siriusWs = null;
+let siriusWsReconnectTimer = null;
+let siriusWsDisposed = false;
+let siriusWsNodeIdx = 0;
+
+// Real-time operational metrics (exposed via GET /api/l1-exchange/metrics)
+const metrics = {
+  wsConnected: false,
+  wsNodeUrl: null,
+  wsBlockEventsCount: 0,
+  lastWsBlockHeight: 0,
+  lastWsBlockReceivedAt: 0,
+  totalBroadcasts: 0,
+  totalParallelNodesAccepted: 0,
+  lastBroadcastLatencyMs: 0,
+  broadcastLatencySumMs: 0,
+  totalOptimisticOverlaysApplied: 0,
+  totalCollisionsAvoided: 0,
+  totalAtomicReplacesQuoted: 0,
+};
+
+function sdkU64ToBigInt(u64Obj) {
+  if (!u64Obj) return 0n;
+  if (typeof u64Obj.toHex === 'function') {
+    return BigInt('0x' + u64Obj.toHex());
+  }
+  if (typeof u64Obj.compact === 'function') {
+    return BigInt(u64Obj.compact());
+  }
+  return u64DtoToBigInt(u64Obj);
+}
+
+/**
+ * Decode a signed Catapult binary hex payload (standalone or AggregateComplete) into
+ * structured exchange mempool actions (RESERVE / ADD / REMOVE).
+ * Never trusts untrusted client metadata—reads directly from the signed Catapult bytes!
+ */
+function decodeSignedExchangePayload(cleanHexPayload, txHash = null) {
+  const actions = [];
+  if (!cleanHexPayload || cleanHexPayload.length < 200) return actions;
+  try {
+    // Catapult signed tx binary header: [size:4][signature:64][signerPubKey:32] => hex chars 136..200
+    const outerSigner = normalizePubKey(cleanHexPayload.slice(136, 200)) || '';
+    const decoded = TransactionMapping.createFromPayload(cleanHexPayload);
+    if (!decoded) return actions;
+
+    const innerList =
+      decoded.type === TX_TYPE.AGGREGATE_COMPLETE && Array.isArray(decoded.innerTransactions)
+        ? decoded.innerTransactions
+        : [decoded];
+
+    for (const tx of innerList) {
+      const txSigner = (tx.signer && normalizePubKey(tx.signer.publicKey)) || outerSigner;
+      const offers = Array.isArray(tx.offers) ? tx.offers : [];
+
+      if (tx.type === TX_TYPE.EXCHANGE_OFFER) {
+        for (const o of offers) {
+          const mosaicId = o.mosaicId && typeof o.mosaicId.toHex === 'function' ? o.mosaicId.toHex().toUpperCase() : '';
+          const owner = o.owner && normalizePubKey(o.owner.publicKey);
+          const mosaicAmountAtomic = sdkU64ToBigInt(o.mosaicAmount);
+          const costXpxAtomic = sdkU64ToBigInt(o.cost);
+          const catapultType = Number(o.type);
+          if (mosaicId && owner && mosaicAmountAtomic > 0n && costXpxAtomic > 0n) {
+            actions.push({
+              kind: 'RESERVE',
+              txHash,
+              takerPublicKey: txSigner,
+              ownerPublicKey: owner,
+              mosaicId,
+              catapultType,
+              mosaicAmountAtomic: mosaicAmountAtomic.toString(),
+              costXpxAtomic: costXpxAtomic.toString(),
+            });
+          }
+        }
+      } else if (tx.type === TX_TYPE.ADD_EXCHANGE_OFFER) {
+        for (const o of offers) {
+          const mosaicId = o.mosaicId && typeof o.mosaicId.toHex === 'function' ? o.mosaicId.toHex().toUpperCase() : '';
+          const mosaicAmountAtomic = sdkU64ToBigInt(o.mosaicAmount);
+          const costXpxAtomic = sdkU64ToBigInt(o.cost);
+          const durationBlocks = Number(sdkU64ToBigInt(o.duration)) || DEFAULT_OFFER_DURATION_BLOCKS;
+          const catapultType = Number(o.type);
+          if (mosaicId && txSigner && mosaicAmountAtomic > 0n && costXpxAtomic > 0n) {
+            actions.push({
+              kind: 'ADD',
+              txHash,
+              ownerPublicKey: txSigner,
+              mosaicId,
+              catapultType,
+              mosaicAmountAtomic: mosaicAmountAtomic.toString(),
+              costXpxAtomic: costXpxAtomic.toString(),
+              durationBlocks,
+            });
+          }
+        }
+      } else if (tx.type === TX_TYPE.REMOVE_EXCHANGE_OFFER) {
+        for (const o of offers) {
+          const mosaicId = o.mosaicId && typeof o.mosaicId.toHex === 'function' ? o.mosaicId.toHex().toUpperCase() : '';
+          const catapultType = Number(o.offerType !== undefined ? o.offerType : o.type);
+          if (mosaicId && txSigner) {
+            actions.push({
+              kind: 'REMOVE',
+              txHash,
+              ownerPublicKey: txSigner,
+              mosaicId,
+              catapultType,
+            });
+          }
+        }
+      }
+    }
+  } catch (_) {
+    // Non-exchange or unparseable payload safely yields no overlay actions
+  }
+  return actions;
+}
+
+function pruneExpiredMempoolTxs(nowMs = Date.now()) {
+  let pruned = 0;
+  for (const [k, entry] of mempoolTxMap.entries()) {
+    if (nowMs >= entry.expiresAtMs) {
+      mempoolTxMap.delete(k);
+      pruned += 1;
+    }
+  }
+  return pruned;
+}
+
+function registerPendingMempoolTx({ txHash, cleanPayload, pair = null, actionsOverride = null }) {
+  pruneExpiredMempoolTxs();
+  const key = (txHash && String(txHash).trim().toUpperCase()) || `MEM_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
+  const actions = Array.isArray(actionsOverride) ? actionsOverride : decodeSignedExchangePayload(cleanPayload, key);
+  if (actions.length === 0) return { registered: false, actionsCount: 0 };
+
+  if (mempoolTxMap.size >= MAX_MEMPOOL_ENTRIES) {
+    const oldestKey = mempoolTxMap.keys().next().value;
+    if (oldestKey) mempoolTxMap.delete(oldestKey);
+  }
+  const now = Date.now();
+  mempoolTxMap.set(key, {
+    txHash: key,
+    pair: pair ? sanitizePair(pair) : null,
+    createdAtMs: now,
+    expiresAtMs: now + MEMPOOL_TX_TTL_MS,
+    actions,
+  });
+  return { registered: true, txHash: key, actionsCount: actions.length, actions };
+}
+
+function clearPendingMempoolTx(txHash) {
+  if (!txHash) return false;
+  return mempoolTxMap.delete(String(txHash).trim().toUpperCase());
+}
+
+function clearAllMempoolTxs() {
+  mempoolTxMap.clear();
+}
+
+/**
+ * Pure Mempool Overlay Transformer:
+ * Applies active in-flight mempool REMOVE, RESERVE (anti-collision), and optimistic ADD actions
+ * on top of a confirmed Sirius L1 depth snapshot.
+ */
+function applyMempoolOverlayToDepth(confirmedDepth, pairCfg, nowMs = Date.now()) {
+  pruneExpiredMempoolTxs(nowMs);
+  if (!confirmedDepth || mempoolTxMap.size === 0) {
+    return {
+      ...confirmedDepth,
+      mempool_pending_txs: 0,
+      mempool_reserved_offers: 0,
+    };
+  }
+
+  const cloneOffer = (o) => ({ ...o });
+  let bids = (confirmedDepth.raw_bids || []).map(cloneOffer);
+  let asks = (confirmedDepth.raw_asks || []).map(cloneOffer);
+
+  const orderedEntries = Array.from(mempoolTxMap.values()).sort((a, b) => a.createdAtMs - b.createdAtMs);
+  let appliedTxCount = 0;
+  let reservedOffersCount = 0;
+
+  for (const entry of orderedEntries) {
+    let touchedMarket = false;
+    for (const act of entry.actions) {
+      if (act.mosaicId !== pairCfg.quoteMosaicId) continue;
+      touchedMarket = true;
+
+      if (act.kind === 'REMOVE') {
+        if (act.catapultType === EXCHANGE_OFFER_TYPE.SELL_OFFER) {
+          bids = bids.filter((o) => o.owner !== act.ownerPublicKey);
+        } else {
+          asks = asks.filter((o) => o.owner !== act.ownerPublicKey);
+        }
+      } else if (act.kind === 'RESERVE') {
+        const list = act.catapultType === EXCHANGE_OFFER_TYPE.SELL_OFFER ? bids : asks;
+        const target = list.find((o) => !o.pending && o.owner === act.ownerPublicKey);
+        if (target) {
+          const curAmt = BigInt(target.amountAtomic);
+          const resAmt = BigInt(act.mosaicAmountAtomic);
+          const nextAmt = curAmt > resAmt ? curAmt - resAmt : 0n;
+          reservedOffersCount += 1;
+          metrics.totalCollisionsAvoided += 1;
+
+          if (nextAmt <= 0n) {
+            const idx = list.indexOf(target);
+            if (idx >= 0) list.splice(idx, 1);
+          } else {
+            target.amountAtomic = nextAmt.toString();
+            const costFn = act.catapultType === EXCHANGE_OFFER_TYPE.SELL_OFFER ? computeSellOfferCost : computeBuyOfferCost;
+            const nextXpx = costFn(BigInt(target.initialCostAtomic), BigInt(target.initialAmountAtomic), nextAmt);
+            if (nextXpx <= 0n) {
+              const idx = list.indexOf(target);
+              if (idx >= 0) list.splice(idx, 1);
+            } else {
+              target.remainingXpxAtomic = nextXpx.toString();
+              target.remainingXpxFloat = Number(nextXpx) / Math.pow(10, pairCfg.baseDecimals);
+              target.remainingQuoteFloat = Number(nextAmt) / Math.pow(10, pairCfg.quoteDecimals);
+              target.mempoolReserved = true;
+            }
+          }
+        }
+      } else if (act.kind === 'ADD') {
+        const fakeDto = {
+          owner: act.ownerPublicKey,
+          amount: act.mosaicAmountAtomic,
+          initialAmount: act.mosaicAmountAtomic,
+          initialCost: act.costXpxAtomic,
+          deadline: (confirmedDepth.block_height || 0) + (act.durationBlocks || DEFAULT_OFFER_DURATION_BLOCKS),
+        };
+        const norm = normalizeRawL1Offer(fakeDto, act.catapultType, pairCfg, 0);
+        if (norm) {
+          norm.pending = true;
+          norm.txHash = act.txHash || entry.txHash;
+          norm.blocksRemaining = act.durationBlocks || DEFAULT_OFFER_DURATION_BLOCKS;
+          if (act.catapultType === EXCHANGE_OFFER_TYPE.SELL_OFFER) {
+            bids = bids.filter((o) => !(o.owner === norm.owner && o.pending));
+            bids.push(norm);
+          } else {
+            asks = asks.filter((o) => !(o.owner === norm.owner && o.pending));
+            asks.push(norm);
+          }
+        }
+      }
+    }
+    if (touchedMarket) appliedTxCount += 1;
+  }
+
+  if (appliedTxCount === 0) {
+    return {
+      ...confirmedDepth,
+      mempool_pending_txs: 0,
+      mempool_reserved_offers: 0,
+    };
+  }
+
+  metrics.totalOptimisticOverlaysApplied += 1;
+  const rebuilt = aggregateOffersToDepth(bids, asks, pairCfg, confirmedDepth.block_height || 0);
+  return {
+    ...rebuilt,
+    mempool_pending_txs: appliedTxCount,
+    mempool_reserved_offers: reservedOffersCount,
+  };
+}
 
 async function fetchBlockTimestampMs(height) {
   const h = Number(height);
@@ -732,15 +1030,17 @@ async function fetchBlockTimestampMs(height) {
 
 /**
  * Fetch live Native L1 Exchange depth for a pair from Sirius L1 (/exchange/sell & /exchange/buy)
+ * and overlay active mempool reservations / optimistic adds / removes.
  */
-async function getL1MarketDepth(rawPair, { forceRefresh = false } = {}) {
+async function getL1MarketDepth(rawPair, { forceRefresh = false, includeMempoolOverlay = true } = {}) {
   const pairCfg = getPairConfig(rawPair);
   const cached = depthCache.get(pairCfg.market);
   if (!forceRefresh && cached && Date.now() - cached.ts < DEPTH_CACHE_TTL_MS) {
-    return cached.data;
+    return includeMempoolOverlay ? applyMempoolOverlayToDepth(cached.data, pairCfg) : cached.data;
   }
   if (depthInFlight.has(pairCfg.market)) {
-    return depthInFlight.get(pairCfg.market);
+    const confirmed = await depthInFlight.get(pairCfg.market);
+    return includeMempoolOverlay ? applyMempoolOverlayToDepth(confirmed, pairCfg) : confirmed;
   }
 
   const p = (async () => {
@@ -782,7 +1082,8 @@ async function getL1MarketDepth(rawPair, { forceRefresh = false } = {}) {
   })();
 
   depthInFlight.set(pairCfg.market, p);
-  return p;
+  const confirmed = await p;
+  return includeMempoolOverlay ? applyMempoolOverlayToDepth(confirmed, pairCfg) : confirmed;
 }
 
 /**
@@ -994,7 +1295,12 @@ async function buildOrderQuote(params = {}) {
       : (params.price !== undefined && params.price !== null && String(params.price).trim() !== '' ? Number(params.price) : null);
 
   const takerPublicKey = normalizePubKey(params.takerPublicKey || params.publicKey);
-  const depthSnapshot = await getL1MarketDepth(pairCfg.market, { forceRefresh: true });
+  // Use mempool-overlaid depth (fresh cache if WS is warm, or force refresh if stale)
+  const useMempoolOverlay = params.useMempoolOverlay !== false;
+  const depthSnapshot = await getL1MarketDepth(pairCfg.market, {
+    forceRefresh: !metrics.wsConnected || params.forceRefresh === true,
+    includeMempoolOverlay: useMempoolOverlay,
+  });
 
   // Check if taker already has an active offer on the same (pair, side) when posting a resting remainder
   let takerHasExistingOfferOnSide = false;
@@ -1010,11 +1316,12 @@ async function buildOrderQuote(params = {}) {
     } catch (_) {}
   }
 
+  const replaceExisting = Boolean(params.replaceExisting);
   const uiFeeBps = params.uiFeeBps !== undefined
     ? Number(params.uiFeeBps)
     : Number(process.env.L1_EXCHANGE_UI_FEE_BPS || 0);
 
-  return computeSweepPlan({
+  const plan = computeSweepPlan({
     depthSnapshot,
     pairCfg,
     side,
@@ -1026,8 +1333,58 @@ async function buildOrderQuote(params = {}) {
     maxSlippagePct: params.maxSlippagePct,
     takerHasExistingOfferOnSide,
     existingOfferOnSide,
+    replaceExisting,
     uiFeeBps,
     feeCollectorAddress: config.FEE_COLLECTOR_ADDRESS || null,
+  });
+
+  if (plan && plan.summary && plan.summary.willReplaceExisting) {
+    metrics.totalAtomicReplacesQuoted += 1;
+  }
+  return plan;
+}
+
+/**
+ * Feature #2: Dedicated 1-Click Atomic Edit / Replace Plan builder.
+ * Atomically bundles [RemoveExchangeOffer, (optional ExchangeOffer sweep), AddExchangeOffer]
+ * inside ONE AggregateCompleteTransaction so modifying a limit order completes in 1 signature & 1 block!
+ */
+async function buildReplacePlan({
+  accountId,
+  pair,
+  side,
+  baseAmount,
+  baseAmountAtomic,
+  limitPrice,
+  durationBlocks,
+  orderType = 'LIMIT',
+}) {
+  const pairCfg = getPairConfig(pair);
+  const normSide = String(side || '').trim().toUpperCase();
+  if (normSide !== 'BUY' && normSide !== 'SELL') {
+    throw new Error('Invalid side: expected BUY or SELL');
+  }
+  const acct = await getAccountL1Offers(accountId, pairCfg.market);
+  const activeOffer = acct.offers.find((o) => o.pair === pairCfg.market && o.dexSide === normSide);
+  if (!activeOffer) {
+    return {
+      ok: false,
+      code: 'OFFER_NOT_FOUND',
+      error: `No active L1 ${normSide} offer found on ${pairCfg.symbol} to replace.`,
+    };
+  }
+  const pubKey = acct.ownerPublicKey || normalizePubKey(accountId);
+  return buildOrderQuote({
+    pair: pairCfg.market,
+    side: normSide,
+    orderType: orderType === 'POST_ONLY' ? 'POST_ONLY' : 'LIMIT',
+    baseAmount,
+    baseAmountAtomic,
+    limitPrice,
+    takerPublicKey: pubKey,
+    durationBlocks,
+    replaceExisting: true,
+    forceRefresh: true,
   });
 }
 
@@ -1078,8 +1435,27 @@ async function buildCancelPlan({ accountId, pair, side }) {
   };
 }
 
+function getUniqueBroadcastNodes(maxNodes = 3) {
+  const raw = [l1Client.getActiveNodeUrl(), config.NODE_URL, ...(config.FALLBACK_NODE_URLS || [])].filter(Boolean);
+  // Deduplicate by hostname so we broadcast to truly distinct Sirius nodes in parallel
+  const byHost = new Map();
+  for (const url of raw) {
+    try {
+      const parsed = new URL(url);
+      const host = parsed.hostname.toLowerCase();
+      const existing = byHost.get(host);
+      // Prefer HTTPS over HTTP for same host
+      if (!existing || (parsed.protocol === 'https:' && !existing.startsWith('https:'))) {
+        byHost.set(host, url.replace(/\/+$/, ''));
+      }
+    } catch (_) {}
+  }
+  return Array.from(byHost.values()).slice(0, maxNodes);
+}
+
 /**
- * Announce a client-signed Catapult L1 exchange transaction payload via Sirius REST failover.
+ * Announce a client-signed Catapult L1 exchange transaction payload via MULTI-NODE PARALLEL BROADCAST
+ * + immediate Optimistic Mempool Overlay registration (<200ms UI update & anti-collision reservation!).
  * NEVER touches private keys!
  */
 async function announceSignedL1Payload({ payload, hash = null, pair = null }) {
@@ -1092,39 +1468,92 @@ async function announceSignedL1Payload({ payload, hash = null, pair = null }) {
     throw new Error('Invalid transaction hash format');
   }
 
-  const announceRes = await l1Client.withNodeFailover(async (_, nodeUrl) => {
-    const res = await fetch(`${nodeUrl}/transactions`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ payload: cleanPayload }),
-    });
-    const text = await res.text();
-    let parsedBody = text;
+  const startMs = Date.now();
+  const targetNodes = getUniqueBroadcastNodes(3);
+  const bodyJson = JSON.stringify({ payload: cleanPayload });
+
+  const announceOne = async (nodeUrl) => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 4500) : null;
     try {
-      parsedBody = JSON.parse(text);
-    } catch (_) {}
-    if (!res.ok) {
-      throw new Error(`Sirius L1 announce failed (HTTP ${res.status}): ${typeof parsedBody === 'string' ? parsedBody : JSON.stringify(parsedBody)}`);
+      const res = await fetch(`${nodeUrl}/transactions`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: bodyJson,
+        signal: controller ? controller.signal : undefined,
+      });
+      const text = await res.text();
+      let parsedBody = text;
+      try {
+        parsedBody = JSON.parse(text);
+      } catch (_) {}
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} on ${nodeUrl}: ${typeof parsedBody === 'string' ? parsedBody : JSON.stringify(parsedBody)}`);
+      }
+      return { status: res.status, body: parsedBody, nodeUrl, latencyMs: Date.now() - startMs };
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    return { status: res.status, body: parsedBody, nodeUrl };
+  };
+
+  // Race for fastest node acceptance while propagating to all parallel nodes for P2P resilience!
+  const parallelPromises = targetNodes.map((u) => announceOne(u));
+  let firstAccepted;
+  try {
+    firstAccepted = await Promise.any(parallelPromises);
+  } catch (aggErr) {
+    const msgs = (aggErr && Array.isArray(aggErr.errors) ? aggErr.errors : [aggErr])
+      .map((e) => (e && e.message) || String(e))
+      .join(' | ');
+    throw new Error(`Sirius L1 parallel announce failed across ${targetNodes.length} node(s): ${msgs}`);
+  }
+
+  const broadcastLatencyMs = firstAccepted.latencyMs;
+  metrics.totalBroadcasts += 1;
+  metrics.lastBroadcastLatencyMs = broadcastLatencyMs;
+  metrics.broadcastLatencySumMs += broadcastLatencyMs;
+
+  // Count total nodes accepting in background without blocking the HTTP response
+  Promise.allSettled(parallelPromises).then((results) => {
+    const okCount = results.filter((r) => r.status === 'fulfilled').length;
+    metrics.totalParallelNodesAccepted += okCount;
   });
 
-  // Invalidate L1 caches so next poll reflects confirmed state quickly
-  if (pair) {
-    const p = sanitizePair(pair);
-    depthCache.delete(p);
-    tradesCache.delete(p);
-  } else {
-    depthCache.clear();
-    tradesCache.clear();
+  // Immediately decode signed Catapult binary & register Optimistic Mempool Overlay + Anti-Collision Reservation!
+  const overlayStartMs = Date.now();
+  const reg = registerPendingMempoolTx({ txHash: cleanHash, cleanPayload, pair });
+  const overlayLatencyMs = Date.now() - overlayStartMs;
+
+  // Push instant optimistic depth update (<50ms) to all connected /ws/clob?mode=l1 clients!
+  if (reg.registered && typeof onUpdateCallback === 'function') {
+    const affectedMarkets = new Set();
+    for (const act of reg.actions) {
+      for (const pCfg of Object.values(SUPPORTED_PAIRS)) {
+        if (act.mosaicId === pCfg.quoteMosaicId) affectedMarkets.add(pCfg.market);
+      }
+    }
+    if (affectedMarkets.size === 0 && pair) affectedMarkets.add(sanitizePair(pair));
+    for (const m of affectedMarkets) {
+      const cached = depthCache.get(m);
+      if (cached && cached.data) {
+        try {
+          const optimisticSnap = applyMempoolOverlayToDepth(cached.data, getPairConfig(m));
+          onUpdateCallback(m, optimisticSnap);
+        } catch (_) {}
+      }
+    }
   }
 
   return {
     ok: true,
     hash: cleanHash,
-    status: announceRes.status,
-    message: (announceRes.body && announceRes.body.message) || 'Announced to Sirius L1',
-    nodeUrl: announceRes.nodeUrl,
+    status: firstAccepted.status,
+    message: (firstAccepted.body && firstAccepted.body.message) || 'Announced to Sirius L1',
+    nodeUrl: firstAccepted.nodeUrl,
+    nodesAttempted: targetNodes.length,
+    broadcastLatencyMs,
+    overlayLatencyMs,
+    mempoolActionsRegistered: reg.actionsCount || 0,
   };
 }
 
@@ -1148,7 +1577,8 @@ async function getL1TransactionStatus(txHashRaw, pair = null) {
     }
   });
 
-  if (statusObj && statusObj.group === 'confirmed') {
+  if (statusObj && (statusObj.group === 'confirmed' || statusObj.group === 'failed')) {
+    clearPendingMempoolTx(txHash);
     if (pair) {
       const p = sanitizePair(pair);
       depthCache.delete(p);
@@ -1174,17 +1604,163 @@ async function getL1TransactionStatus(txHashRaw, pair = null) {
   };
 }
 
+async function reconcilePendingMempoolTxsOnBlock() {
+  pruneExpiredMempoolTxs();
+  if (mempoolTxMap.size === 0) return;
+  const keys = Array.from(mempoolTxMap.keys()).slice(0, 25);
+  await Promise.all(
+    keys.map(async (txHash) => {
+      if (!/^[0-9A-F]{64}$/.test(txHash)) return;
+      try {
+        const st = await l1Client.withNodeFailover(async (_, nodeUrl) => {
+          return await l1Client.fetchJson(`${nodeUrl}/transactionStatus/${txHash}`, 3000);
+        });
+        if (st && (st.group === 'confirmed' || st.group === 'failed')) {
+          mempoolTxMap.delete(txHash);
+        }
+      } catch (_) {}
+    })
+  );
+}
+
+function buildSiriusWsUrl(httpUrl) {
+  return String(httpUrl || '')
+    .replace(/\/+$/, '')
+    .replace(/^https:/i, 'wss:')
+    .replace(/^http:/i, 'ws:') + '/ws';
+}
+
+/**
+ * Connect directly to Sirius L1 Node WebSocket (/ws) and subscribe to `block` events
+ * for near-zero-latency confirmed orderbook & trade updates (replaces 6s blind polling!).
+ */
+function startSiriusL1WsListener() {
+  if (siriusWsDisposed) return;
+  if (siriusWs && (siriusWs.readyState === WebSocket.OPEN || siriusWs.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  const nodes = getUniqueBroadcastNodes(3);
+  if (nodes.length === 0) return;
+
+  const chosenHttp = nodes[siriusWsNodeIdx % nodes.length];
+  siriusWsNodeIdx += 1;
+  const wsUrl = buildSiriusWsUrl(chosenHttp);
+
+  try {
+    const ws = new WebSocket(wsUrl, { handshakeTimeout: 5000 });
+    siriusWs = ws;
+
+    ws.on('open', () => {
+      metrics.wsConnected = true;
+      metrics.wsNodeUrl = wsUrl;
+    });
+
+    ws.on('message', async (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString('utf8'));
+        if (msg && msg.uid) {
+          ws.send(JSON.stringify({ uid: msg.uid, subscribe: 'block' }));
+          return;
+        }
+        if (msg && msg.block) {
+          const blkHeight = Number(u64DtoToBigInt(msg.block.height));
+          metrics.wsBlockEventsCount += 1;
+          metrics.lastWsBlockHeight = blkHeight;
+          metrics.lastWsBlockReceivedAt = Date.now();
+
+          // Immediately reconcile any pending mempool txs and push fresh confirmed depth to all WS clients!
+          await reconcilePendingMempoolTxsOnBlock();
+          for (const market of Object.keys(SUPPORTED_PAIRS)) {
+            depthCache.delete(market);
+            tradesCache.delete(market);
+            const freshSnap = await getL1MarketDepth(market, { forceRefresh: true });
+            if (typeof onUpdateCallback === 'function') {
+              onUpdateCallback(market, freshSnap);
+            }
+          }
+        }
+      } catch (_) {}
+    });
+
+    const scheduleReconnect = () => {
+      metrics.wsConnected = false;
+      if (siriusWs === ws) siriusWs = null;
+      if (siriusWsDisposed) return;
+      if (siriusWsReconnectTimer) clearTimeout(siriusWsReconnectTimer);
+      siriusWsReconnectTimer = setTimeout(() => {
+        startSiriusL1WsListener();
+      }, 4000);
+      if (siriusWsReconnectTimer.unref) siriusWsReconnectTimer.unref();
+    };
+
+    ws.on('close', scheduleReconnect);
+    ws.on('error', () => {
+      try { ws.terminate(); } catch (_) {}
+      scheduleReconnect();
+    });
+  } catch (_) {}
+}
+
+function stopSiriusL1WsListener() {
+  siriusWsDisposed = true;
+  metrics.wsConnected = false;
+  if (siriusWsReconnectTimer) {
+    clearTimeout(siriusWsReconnectTimer);
+    siriusWsReconnectTimer = null;
+  }
+  if (siriusWs) {
+    try { siriusWs.close(); } catch (_) {}
+    siriusWs = null;
+  }
+}
+
+function getMetrics() {
+  pruneExpiredMempoolTxs();
+  let activeReservations = 0;
+  for (const e of mempoolTxMap.values()) {
+    for (const a of e.actions) {
+      if (a.kind === 'RESERVE') activeReservations += 1;
+    }
+  }
+  return {
+    ok: true,
+    wsConnected: metrics.wsConnected,
+    wsNodeUrl: metrics.wsNodeUrl,
+    wsBlockEventsCount: metrics.wsBlockEventsCount,
+    lastWsBlockHeight: metrics.lastWsBlockHeight,
+    lastWsBlockReceivedAt: metrics.lastWsBlockReceivedAt || null,
+    mempoolPendingCount: mempoolTxMap.size,
+    mempoolActiveReservations: activeReservations,
+    totalBroadcasts: metrics.totalBroadcasts,
+    avgBroadcastLatencyMs:
+      metrics.totalBroadcasts > 0 ? Math.round(metrics.broadcastLatencySumMs / metrics.totalBroadcasts) : 0,
+    lastBroadcastLatencyMs: metrics.lastBroadcastLatencyMs,
+    totalParallelNodesAccepted: metrics.totalParallelNodesAccepted,
+    totalOptimisticOverlaysApplied: metrics.totalOptimisticOverlaysApplied,
+    totalCollisionsAvoided: metrics.totalCollisionsAvoided,
+    totalAtomicReplacesQuoted: metrics.totalAtomicReplacesQuoted,
+  };
+}
+
 function getInfo() {
   return {
     ok: true,
     mode: 'native_l1_exchange',
     plugin: 'catapult.plugins.exchange',
     custodyModel: '100% Non-Custodial Native Sirius L1 (Zero Validators, Zero Multisig)',
+    features: {
+      siriusL1WebSocket: true,
+      optimisticMempoolOverlay: true,
+      antiCollisionRouter: true,
+      multiNodeParallelBroadcast: true,
+      atomicOneBlockOrderReplace: true,
+    },
     network: config.NETWORK_ENV,
     networkName: config.NETWORK_NAME,
     networkType: config.NETWORK_TYPE,
     generationHash: config.GENERATION_HASH,
     activeNodeUrl: l1Client.getActiveNodeUrl(),
+    wsConnected: metrics.wsConnected,
     explorerBaseUrl: config.EXPLORER_BASE_URL,
     maxOfferDurationBlocks: MAX_OFFER_DURATION_BLOCKS,
     maxMatchedOffersPerTx: MAX_MATCHED_OFFERS_PER_TX,
@@ -1194,16 +1770,22 @@ function getInfo() {
   };
 }
 
-function startBackgroundPoller(callback, intervalMs = 6000) {
+function startBackgroundPoller(callback, intervalMs = 12000) {
   onUpdateCallback = typeof callback === 'function' ? callback : null;
+  siriusWsDisposed = false;
+  // Primary: Real-time Sirius L1 Node WebSocket (/ws block stream)
+  startSiriusL1WsListener();
+
   if (pollTimer) return;
   const lastDepthFingerprint = { xpx_usdt: '', xpx_bnb: '' };
 
+  // Fallback / reconciliation timer (runs faster only if WS is disconnected)
   pollTimer = setInterval(async () => {
+    await reconcilePendingMempoolTxsOnBlock();
     for (const market of Object.keys(SUPPORTED_PAIRS)) {
       try {
-        const snap = await getL1MarketDepth(market, { forceRefresh: true });
-        const fp = `${snap.block_height}:${JSON.stringify(snap.bids)}:${JSON.stringify(snap.asks)}`;
+        const snap = await getL1MarketDepth(market, { forceRefresh: !metrics.wsConnected });
+        const fp = `${snap.block_height}:${snap.mempool_pending_txs || 0}:${JSON.stringify(snap.bids)}:${JSON.stringify(snap.asks)}`;
         if (fp !== lastDepthFingerprint[market]) {
           lastDepthFingerprint[market] = fp;
           if (typeof onUpdateCallback === 'function') {
@@ -1212,11 +1794,12 @@ function startBackgroundPoller(callback, intervalMs = 6000) {
         }
       } catch (_) {}
     }
-  }, Math.max(3000, Number(intervalMs) || 6000));
+  }, Math.max(4000, Number(intervalMs) || 12000));
   if (pollTimer.unref) pollTimer.unref();
 }
 
 function stopBackgroundPoller() {
+  stopSiriusL1WsListener();
   if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
@@ -1239,16 +1822,25 @@ module.exports = {
   normalizeRawL1Offer,
   aggregateOffersToDepth,
   computeSweepPlan,
+  decodeSignedExchangePayload,
+  registerPendingMempoolTx,
+  clearPendingMempoolTx,
+  clearAllMempoolTxs,
+  applyMempoolOverlayToDepth,
   buildCandlesFromTrades,
   computeTicker24h,
   getL1MarketDepth,
   getAccountL1Offers,
   getL1RecentTrades,
   buildOrderQuote,
+  buildReplacePlan,
   buildCancelPlan,
   announceSignedL1Payload,
   getL1TransactionStatus,
+  getMetrics,
   getInfo,
+  startSiriusL1WsListener,
+  stopSiriusL1WsListener,
   startBackgroundPoller,
   stopBackgroundPoller,
 };

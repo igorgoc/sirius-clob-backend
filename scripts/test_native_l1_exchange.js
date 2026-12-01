@@ -278,5 +278,163 @@ async function testAsync(name, fn) {
     );
   });
 
+  test('12. decodeSignedExchangePayload accurately decodes bundled AggregateComplete [Remove, Exchange, Add]', () => {
+    const sdk = require('tsjs-xpx-chain-sdk');
+    const acc = sdk.Account.generateNewAccount(sdk.NetworkType.TEST_NET);
+    const makerPub = sdk.PublicAccount.createFromPublicKey(MAKER_A, sdk.NetworkType.TEST_NET);
+    const gen = '56D112C98F7A7E34D1AEDC4BD01BC06CA2276DD546A93E36690B785E82439CA9';
+    const rem = sdk.RemoveExchangeOfferTransaction.create(
+      sdk.Deadline.create(),
+      [new sdk.RemoveExchangeOffer(new sdk.MosaicId(pairCfg.quoteMosaicId), sdk.ExchangeOfferType.BUY_OFFER)],
+      sdk.NetworkType.TEST_NET
+    );
+    const ex = sdk.ExchangeOfferTransaction.create(
+      sdk.Deadline.create(),
+      [new sdk.ExchangeOffer(new sdk.MosaicId(pairCfg.quoteMosaicId), sdk.UInt64.fromUint(50_000), sdk.UInt64.fromUint(10_000_000), sdk.ExchangeOfferType.BUY_OFFER, makerPub)],
+      sdk.NetworkType.TEST_NET
+    );
+    const add = sdk.AddExchangeOfferTransaction.create(
+      sdk.Deadline.create(),
+      [new sdk.AddExchangeOffer(new sdk.MosaicId(pairCfg.quoteMosaicId), sdk.UInt64.fromUint(78_000), sdk.UInt64.fromUint(15_000_000), sdk.ExchangeOfferType.SELL_OFFER, sdk.UInt64.fromUint(500))],
+      sdk.NetworkType.TEST_NET
+    );
+    const agg = sdk.AggregateTransaction.createCompleteV1(
+      sdk.Deadline.create(),
+      [rem.toAggregateV1(acc.publicAccount), ex.toAggregateV1(acc.publicAccount), add.toAggregateV1(acc.publicAccount)],
+      sdk.NetworkType.TEST_NET,
+      [],
+      sdk.UInt64.fromUint(200_000)
+    );
+    const signed = acc.sign(agg, gen);
+    const actions = l1.decodeSignedExchangePayload(signed.payload, signed.hash);
+    assert.strictEqual(actions.length, 3);
+    assert.strictEqual(actions[0].kind, 'REMOVE');
+    assert.strictEqual(actions[0].ownerPublicKey, acc.publicKey.toUpperCase());
+    assert.strictEqual(actions[1].kind, 'RESERVE');
+    assert.strictEqual(actions[1].ownerPublicKey, MAKER_A);
+    assert.strictEqual(actions[1].mosaicAmountAtomic, '50000');
+    assert.strictEqual(actions[2].kind, 'ADD');
+    assert.strictEqual(actions[2].ownerPublicKey, acc.publicKey.toUpperCase());
+    assert.strictEqual(actions[2].costXpxAtomic, '15000000');
+  });
+
+  test('13. Anti-Collision Mempool Reservation prevents 2 concurrent takers hitting the same top maker', () => {
+    l1.clearAllMempoolTxs();
+    // Taker 1 claims 100% of Maker A (10 XPX @ $0.0050, 50_000 micro-USDT) in mempool
+    l1.registerPendingMempoolTx({
+      txHash: '1'.repeat(64),
+      pair: 'xpx_usdt',
+      actionsOverride: [
+        {
+          kind: 'RESERVE',
+          ownerPublicKey: MAKER_A,
+          mosaicId: pairCfg.quoteMosaicId,
+          catapultType: l1.EXCHANGE_OFFER_TYPE.BUY_OFFER,
+          mosaicAmountAtomic: '50000',
+          costXpxAtomic: '10000000',
+        },
+      ],
+    });
+    const overlaid = l1.applyMempoolOverlayToDepth(depth, pairCfg);
+    assert.strictEqual(overlaid.mempool_pending_txs, 1);
+    assert.strictEqual(overlaid.mempool_reserved_offers, 1);
+    // Maker A is fully reserved, so top Ask is now Maker B ($0.0055)!
+    assert.strictEqual(overlaid.raw_asks[0].owner, MAKER_B);
+
+    // Taker 2 submits MARKET BUY 10 XPX right after Taker 1 -> automatically routed to Maker B (ZERO collision!)
+    const taker2Plan = l1.computeSweepPlan({
+      depthSnapshot: overlaid,
+      pairCfg,
+      side: 'BUY',
+      orderType: 'MARKET',
+      baseAmountAtomic: 10_000_000n,
+      takerPublicKey: TAKER,
+    });
+    assert.strictEqual(taker2Plan.ok, true);
+    assert.strictEqual(taker2Plan.legs.length, 1);
+    assert.strictEqual(taker2Plan.legs[0].makerPublicKey, MAKER_B);
+    l1.clearPendingMempoolTx('1'.repeat(64));
+  });
+
+  test('14. Optimistic Mempool ADD appears immediately for UI (pending_count=1) but is NEVER matched prematurely by router', () => {
+    l1.clearAllMempoolTxs();
+    const NEW_MAKER = 'E'.repeat(64);
+    // Optimistic Ask @ $0.0049 (cheaper than Maker A's $0.0050!)
+    l1.registerPendingMempoolTx({
+      txHash: '2'.repeat(64),
+      pair: 'xpx_usdt',
+      actionsOverride: [
+        {
+          kind: 'ADD',
+          ownerPublicKey: NEW_MAKER,
+          mosaicId: pairCfg.quoteMosaicId,
+          catapultType: l1.EXCHANGE_OFFER_TYPE.BUY_OFFER,
+          mosaicAmountAtomic: '49000',
+          costXpxAtomic: '10000000',
+          durationBlocks: 500,
+        },
+      ],
+    });
+    const overlaid = l1.applyMempoolOverlayToDepth(depth, pairCfg);
+    // Visible immediately on UI depth ladder with pending_count = 1!
+    assert.strictEqual(overlaid.asks[0].pending_count, 1);
+    assert.ok(Math.abs(overlaid.asks[0].price_float - 0.0049) < 1e-9);
+    // Router MUST skip unconfirmed pending ADD and match confirmed Maker A ($0.0050) instead!
+    const safePlan = l1.computeSweepPlan({
+      depthSnapshot: overlaid,
+      pairCfg,
+      side: 'BUY',
+      orderType: 'MARKET',
+      baseAmountAtomic: 10_000_000n,
+      takerPublicKey: TAKER,
+    });
+    assert.strictEqual(safePlan.ok, true);
+    assert.strictEqual(safePlan.legs[0].makerPublicKey, MAKER_A);
+    l1.clearAllMempoolTxs();
+  });
+
+  test('15. 1-Click Atomic Replace (replaceExisting=true) bundles [REMOVE, (SWEEP), ADD] in ONE AGGREGATE_COMPLETE', () => {
+    // Case A: Non-crossing replace -> [REMOVE_EXCHANGE_OFFER, ADD_EXCHANGE_OFFER]
+    const repRest = l1.computeSweepPlan({
+      depthSnapshot: depth,
+      pairCfg,
+      side: 'BUY',
+      orderType: 'LIMIT',
+      baseAmountAtomic: 12_000_000n,
+      limitPriceFloat: 0.0047,
+      takerPublicKey: TAKER,
+      takerHasExistingOfferOnSide: true,
+      existingOfferOnSide: { catapultType: l1.EXCHANGE_OFFER_TYPE.SELL_OFFER },
+      replaceExisting: true,
+    });
+    assert.strictEqual(repRest.ok, true);
+    assert.strictEqual(repRest.summary.willReplaceExisting, true);
+    assert.strictEqual(repRest.txPlan.bundleType, 'AGGREGATE_COMPLETE');
+    assert.strictEqual(repRest.txPlan.transactions.length, 2);
+    assert.strictEqual(repRest.txPlan.transactions[0].kind, 'REMOVE_EXCHANGE_OFFER');
+    assert.strictEqual(repRest.txPlan.transactions[1].kind, 'ADD_EXCHANGE_OFFER');
+
+    // Case B: Crossing replace -> [REMOVE_EXCHANGE_OFFER, EXCHANGE_OFFER, ADD_EXCHANGE_OFFER]
+    const repCross = l1.computeSweepPlan({
+      depthSnapshot: depth,
+      pairCfg,
+      side: 'BUY',
+      orderType: 'LIMIT',
+      baseAmountAtomic: 25_000_000n,
+      limitPriceFloat: 0.0052,
+      takerPublicKey: TAKER,
+      takerHasExistingOfferOnSide: true,
+      existingOfferOnSide: { catapultType: l1.EXCHANGE_OFFER_TYPE.SELL_OFFER },
+      replaceExisting: true,
+    });
+    assert.strictEqual(repCross.ok, true);
+    assert.strictEqual(repCross.summary.willReplaceExisting, true);
+    assert.strictEqual(repCross.txPlan.bundleType, 'AGGREGATE_COMPLETE');
+    assert.strictEqual(repCross.txPlan.transactions.length, 3);
+    assert.strictEqual(repCross.txPlan.transactions[0].kind, 'REMOVE_EXCHANGE_OFFER');
+    assert.strictEqual(repCross.txPlan.transactions[1].kind, 'EXCHANGE_OFFER');
+    assert.strictEqual(repCross.txPlan.transactions[2].kind, 'ADD_EXCHANGE_OFFER');
+  });
+
   console.log(`\n🎉 Native Sirius L1 Exchange Suite: ${passed} tests passed.\n`);
 })();
