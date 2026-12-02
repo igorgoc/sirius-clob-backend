@@ -812,8 +812,8 @@ function buildSynthetic2HopDepth(xpxUsdtDepth, xpxBnbDepth) {
       }
       u.remXpx -= xpxAtomic;
       b.remXpx -= xpxAtomic;
-      if (u.remXpx <= 1) ui += 1;
-      if (b.remXpx <= 1) bi += 1;
+      if (u.remXpx <= 0) ui += 1;
+      if (b.remXpx <= 0) bi += 1;
     }
     return Array.from(levelsMap.values());
   };
@@ -980,10 +980,13 @@ function compute2HopSweepPlan({
 
     let h2 = solveHop2WithBudget(maxHop1Xpx);
     if (h2.legs.length === 0 || h2.spentXpx <= 0n) {
+      const hop1Short = maxHop1Xpx < 10_000_000n; // < 10 XPX available on XPX/USDT asks
       return {
         ok: false,
         code: 'NO_LIQUIDITY',
-        error: 'Insufficient XPX/BNB resting bids to fill 2-hop BUY BNB.',
+        error: hop1Short
+          ? `Insufficient XPX/USDT ask liquidity (${(Number(maxHop1Xpx) / 1e6).toFixed(2)} XPX available) to fill BUY BNB.`
+          : 'Insufficient XPX/BNB resting bids to fill BUY BNB.',
         warnings,
       };
     }
@@ -1517,6 +1520,14 @@ const MAX_MEMPOOL_TXS_PER_SIGNER = 4; // Anti-DoS cap per signer publicKey
  * Cryptographically verify the outer Ed25519 (SHA3-512) signature of a signed Catapult payload
  * (supports both standalone transactions and AggregateComplete transactions with or without cosignatures).
  */
+const ALLOWED_OUTER_TX_TYPES = new Set([
+  TX_TYPE.AGGREGATE_COMPLETE,
+  TX_TYPE.EXCHANGE_OFFER,
+  TX_TYPE.ADD_EXCHANGE_OFFER,
+  TX_TYPE.REMOVE_EXCHANGE_OFFER,
+  TX_TYPE.TRANSFER,
+]);
+
 function verifyCatapultPayloadOuterSignature(payloadHex, generationHashHex = config.GENERATION_HASH) {
   try {
     const cleanHex = String(payloadHex || '').trim().toUpperCase();
@@ -1531,6 +1542,7 @@ function verifyCatapultPayloadOuterSignature(payloadHex, generationHashHex = con
     const signature = buf.subarray(4, 68);
     const signerPubKey = buf.subarray(68, 100);
     const txType = buf.readUInt16LE(104);
+    if (!ALLOWED_OUTER_TX_TYPES.has(txType)) return false;
 
     let signingBody;
     if (txType === TX_TYPE.AGGREGATE_COMPLETE) {
@@ -1557,6 +1569,12 @@ function verifyCatapultPayloadOuterSignature(payloadHex, generationHashHex = con
 function computeCanonicalCatapultTxHash(payloadHex, generationHashHex = config.GENERATION_HASH) {
   const cleanHex = String(payloadHex || '').trim().toUpperCase();
   const genHex = String(generationHashHex || '').trim().toUpperCase();
+  if (!/^[0-9A-F]+$/.test(cleanHex) || cleanHex.length % 2 !== 0) {
+    throw new Error('Malformed non-hex Catapult payload');
+  }
+  if (!/^[0-9A-F]{64}$/.test(genHex)) {
+    throw new Error('Invalid 64-hex Catapult generation hash');
+  }
   const buf = Buffer.from(cleanHex, 'hex');
   if (buf.length < 108) {
     throw new Error('Signed Catapult payload too short to compute canonical hash');
@@ -2111,6 +2129,7 @@ async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } 
       const tsMs = uLegs[0].timestamp || bLegs[0].timestamp || Date.now();
       const bnbAtomic = Math.round(totalBnb * 1e6);
       const usdtAtomic = Math.round(totalUsdt * 1e6);
+      if (bnbAtomic <= 0 || usdtAtomic <= 0) continue;
       syntheticTrades.push({
         id: `${txHash}_2hop`,
         maker_order_id: `${txHash.slice(0, 12)}_2hop`,
@@ -2163,11 +2182,11 @@ async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } 
       const baseScale = Math.pow(10, pairCfg.baseDecimals);
       const quoteScale = Math.pow(10, pairCfg.quoteDecimals);
 
-      // Collect unique heights for batch timestamp lookup (bounded to latest 25 heights)
+      // Collect unique heights for batch timestamp lookup (bounded to latest 25 heights; resilient to individual failures)
       const uniqueHeights = Array.from(
         new Set(txRows.map((r) => Number(u64DtoToBigInt(r && r.meta && r.meta.height))).filter((h) => h > 0))
       ).slice(0, 25);
-      await Promise.all(uniqueHeights.map((h) => fetchBlockTimestampMs(h)));
+      await Promise.allSettled(uniqueHeights.map((h) => fetchBlockTimestampMs(h)));
 
       for (const row of txRows) {
         const meta = row.meta || {};

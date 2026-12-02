@@ -2359,9 +2359,10 @@ const server = http.createServer((req, res) => {
       nativeL1Exchange.getL1RecentTrades(pair, { limit: 200 }),
     ])
       .then(([depth, trades]) => {
-        const ticker = nativeL1Exchange.computeTicker24h(depth, trades);
+        const safeDepth = depth || { market: nativeL1Exchange.sanitizePair(pair), symbol: pair.toUpperCase(), block_height: 0 };
+        const ticker = nativeL1Exchange.computeTicker24h(safeDepth, trades);
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
-        res.end(JSON.stringify({ ok: true, pair: depth.market, symbol: depth.symbol, blockHeight: depth.block_height, ...ticker }));
+        res.end(JSON.stringify({ ok: true, pair: safeDepth.market, symbol: safeDepth.symbol, blockHeight: safeDepth.block_height, ...ticker }));
       })
       .catch((err) => {
         res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -2373,7 +2374,7 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/l1-exchange/trades' && req.method === 'GET') {
     const pair = parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market') || 'xpx_usdt';
     const limit = Math.min(200, Math.max(1, parseInt(parsedUrl.searchParams.get('limit') || '100', 10) || 100));
-    const forceRefresh = parsedUrl.searchParams.get('refresh') === '1';
+    const forceRefresh = parsedUrl.searchParams.get('refresh') === '1' || parsedUrl.searchParams.get('refresh') === 'true';
     nativeL1Exchange
       .getL1RecentTrades(pair, { limit, forceRefresh })
       .then((trades) => {
@@ -2391,7 +2392,7 @@ const server = http.createServer((req, res) => {
     const pair = parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market') || 'xpx_usdt';
     const intervalParam = String(parsedUrl.searchParams.get('interval') || '1m').toLowerCase();
     const intervalMap = { '1m': 60, '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400 };
-    const intervalSec = intervalMap[intervalParam] || Math.max(60, parseInt(intervalParam, 10) || 60);
+    const intervalSec = intervalMap[intervalParam] || Math.min(86400, Math.max(60, parseInt(intervalParam, 10) || 60));
     const limit = Math.min(500, Math.max(1, parseInt(parsedUrl.searchParams.get('limit') || '200', 10) || 200));
     nativeL1Exchange
       .getL1RecentTrades(pair, { limit: 200 })

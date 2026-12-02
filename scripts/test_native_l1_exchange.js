@@ -1256,5 +1256,46 @@ async function testAsync(name, fn) {
     assert.strictEqual(resInf.message, null);
   });
 
+  await test('Round-2 Audit: malformed non-hex payload & unknown Catapult txType rejected', () => {
+    assert.throws(() => l1.computeCanonicalCatapultTxHash('ZZZZ_NOT_HEX'), /Malformed non-hex/);
+    assert.throws(() => l1.computeCanonicalCatapultTxHash('ABC'), /Malformed non-hex/);
+    const unknownBuf = Buffer.alloc(140, 0);
+    unknownBuf.writeUInt32LE(140, 0);
+    unknownBuf.writeUInt16LE(0x9999, 104); // Unknown txType
+    assert.strictEqual(l1.verifyCatapultPayloadOuterSignature(unknownBuf.toString('hex')), false);
+  });
+
+  await test('Round-2 Audit: 2-Hop BUY BNB identifies XPX/USDT ask bottleneck accurately', () => {
+    const usdtCfg2 = l1.getPairConfig('xpx_usdt');
+    const bnbCfg2 = l1.getPairConfig('xpx_bnb');
+    const tinyUsdtAsk = l1.normalizeRawL1Offer({
+      owner: MAKER_A,
+      amount: '400',
+      initialAmount: '400',
+      initialCost: '4000000', // Only 4 XPX on XPX/USDT asks (cannot buy 1 micro-BNB!)
+      deadline: 99999999,
+    }, l1.EXCHANGE_OFFER_TYPE.BUY_OFFER, usdtCfg2, 100);
+    const deepBnbBid = l1.normalizeRawL1Offer({
+      owner: MAKER_C,
+      amount: '100000',
+      initialAmount: '100000',
+      initialCost: '600000000000', // 600,000 XPX (6 XPX per micro-BNB)
+      deadline: 99999999,
+    }, l1.EXCHANGE_OFFER_TYPE.SELL_OFFER, bnbCfg2, 100);
+    const uDepth = l1.aggregateOffersToDepth([], [tinyUsdtAsk], usdtCfg2, 100);
+    const bDepth = l1.aggregateOffersToDepth([deepBnbBid], [], bnbCfg2, 100);
+    const res = l1.compute2HopSweepPlan({
+      xpxUsdtDepth: uDepth,
+      xpxBnbDepth: bDepth,
+      side: 'BUY',
+      orderType: 'MARKET',
+      baseAmountAtomic: 1000n,
+      takerPublicKey: TAKER,
+    });
+    assert.strictEqual(res.ok, false);
+    assert.strictEqual(res.code, 'NO_LIQUIDITY');
+    assert.ok(res.error.includes('XPX/USDT ask liquidity'), `Expected XPX/USDT bottleneck msg, got: ${res.error}`);
+  });
+
   console.log(`\n🎉 Native Sirius L1 Exchange Suite: ${passed} tests passed.\n`);
 })();

@@ -133,6 +133,12 @@ function attachClobWebSocketHub(httpServer, { clusterDir, clobApi, nativeL1Excha
         nativeL1Exchange.getL1RecentTrades(market, { limit: 100 }),
       ])
         .then(([depth, trades]) => {
+          if (!lastL1DepthPayload[market] && depth) {
+            lastL1DepthPayload[market] = JSON.stringify(depth);
+          }
+          if (!lastL1TradesPayload[market] && Array.isArray(trades)) {
+            lastL1TradesPayload[market] = JSON.stringify(trades);
+          }
           safeSend(ws, {
             type: 'l1_snapshot',
             mode: 'l1',
