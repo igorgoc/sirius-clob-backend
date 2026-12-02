@@ -326,81 +326,10 @@ async function getBalances(address) {
   };
 
   // =========================================================================
-  // STEP 5: Place Market Orders (XPX/USDT SELL, XPX/BNB BUY, 2-Hop BNB/USDT BUY)
+  // STEP 5: Cancel Orders (Partially-Filled XPX/USDT SELL + Resting XPX/BNB BUY)
+  //         Run BEFORE 2-Hop Market Buy so we cancel the exact partially-filled 12 XPX Ask!
   // =========================================================================
-  console.log('--- STEP 5: Place Market Orders (XPX/USDT SELL, XPX/BNB BUY, 2-Hop BNB/USDT BUY) ---');
-  // 5A. Market SELL 5 XPX on XPX/USDT
-  const { data: qMktSellUsdt } = await apiJson('POST', '/api/l1-exchange/quote', {
-    pair: 'xpx_usdt',
-    side: 'SELL',
-    orderType: 'MARKET',
-    baseAmount: 5,
-    takerPublicKey: walletB.publicKey,
-  });
-  assert.strictEqual(qMktSellUsdt.ok, true, `Market SELL XPX/USDT quote failed: ${JSON.stringify(qMktSellUsdt)}`);
-  const signedMktSell = buildAndSignL1TxPlan(walletB, qMktSellUsdt.txPlan);
-  const { data: annMktSell } = await apiJson('POST', '/api/l1-exchange/announce', {
-    payload: signedMktSell.payload,
-    hash: signedMktSell.hash,
-    pair: 'xpx_usdt',
-  });
-  assert.strictEqual(annMktSell.ok, true);
-
-  // 5B. Market BUY 10 XPX on XPX/BNB
-  const { data: qMktBuyBnb } = await apiJson('POST', '/api/l1-exchange/quote', {
-    pair: 'xpx_bnb',
-    side: 'BUY',
-    orderType: 'MARKET',
-    baseAmount: 10,
-    takerPublicKey: walletB.publicKey,
-  });
-  assert.strictEqual(qMktBuyBnb.ok, true, `Market BUY XPX/BNB quote failed: ${JSON.stringify(qMktBuyBnb)}`);
-  const signedMktBuyBnb = buildAndSignL1TxPlan(walletB, qMktBuyBnb.txPlan);
-  const { data: annMktBuyBnb } = await apiJson('POST', '/api/l1-exchange/announce', {
-    payload: signedMktBuyBnb.payload,
-    hash: signedMktBuyBnb.hash,
-    pair: 'xpx_bnb',
-  });
-  assert.strictEqual(annMktBuyBnb.ok, true);
-
-  // 5C. 2-Hop Atomic Market BUY 0.000020 BNB on BNB/USDT (USDT -> XPX -> BNB in 1 block!)
-  const { data: q2Hop } = await apiJson('POST', '/api/l1-exchange/quote', {
-    pair: 'bnb_usdt',
-    side: 'BUY',
-    orderType: 'MARKET',
-    baseAmount: 0.00002,
-    takerPublicKey: walletB.publicKey,
-  });
-  assert.strictEqual(q2Hop.ok, true, `2-Hop Market BUY BNB/USDT quote failed: ${JSON.stringify(q2Hop)}`);
-  const signed2Hop = buildAndSignL1TxPlan(walletB, q2Hop.txPlan);
-  const { data: ann2Hop } = await apiJson('POST', '/api/l1-exchange/announce', {
-    payload: signed2Hop.payload,
-    hash: signed2Hop.hash,
-    pair: 'bnb_usdt',
-  });
-  assert.strictEqual(ann2Hop.ok, true);
-
-  const [confMktSell, confMktBuyBnb, conf2Hop] = await Promise.all([
-    waitConfirmed(signedMktSell.hash, 'Market SELL XPX/USDT', 'xpx_usdt'),
-    waitConfirmed(signedMktBuyBnb.hash, 'Market BUY XPX/BNB', 'xpx_bnb'),
-    waitConfirmed(signed2Hop.hash, '2-Hop Market BUY BNB/USDT', 'bnb_usdt'),
-  ]);
-  console.log(`  ✅ Market SELL 5 XPX (XPX/USDT) confirmed (blk ${confMktSell.height}, ${annMktSell.broadcastLatencyMs}ms)`);
-  console.log(`  ✅ Market BUY 10 XPX (XPX/BNB)  confirmed (blk ${confMktBuyBnb.height}, ${annMktBuyBnb.broadcastLatencyMs}ms)`);
-  console.log(`  ✅ 2-Hop Market BUY 0.00002 BNB (BNB/USDT) confirmed in 1 block (blk ${conf2Hop.height}, ${ann2Hop.broadcastLatencyMs}ms)\n`);
-  report.marketOrders = {
-    xpxUsdtSellHash: signedMktSell.hash,
-    xpxUsdtSellBlock: confMktSell.height,
-    xpxBnbBuyHash: signedMktBuyBnb.hash,
-    xpxBnbBuyBlock: confMktBuyBnb.height,
-    bnbUsdt2HopHash: signed2Hop.hash,
-    bnbUsdt2HopBlock: conf2Hop.height,
-  };
-
-  // =========================================================================
-  // STEP 6: Cancel Orders (Partially-Filled XPX/USDT SELL + Resting XPX/BNB BUY)
-  // =========================================================================
-  console.log('--- STEP 6: Cancel Orders & Verify On-Chain Refund (Wallet A) ---');
+  console.log('--- STEP 5: Cancel Orders & Verify On-Chain Refund (Wallet A) ---');
   const balABeforeCancel = await getBalances(walletA.address.plain());
 
   const { data: cPlanUsdt } = await apiJson('POST', '/api/l1-exchange/cancel-plan', {
@@ -452,6 +381,78 @@ async function getBalances(address) {
     cancelBnbBlock: confCancelBnb.height,
     xpxUnlockedNetOfGas: xpxRefunded,
     remainingOpenOffers: offersAfterCancel.offers.length,
+  };
+
+  // =========================================================================
+  // STEP 6: Place Market Orders (XPX/USDT SELL, XPX/BNB BUY, 2-Hop BNB/USDT BUY)
+  // =========================================================================
+  console.log('--- STEP 6: Place Market Orders (XPX/USDT SELL, XPX/BNB BUY, 2-Hop BNB/USDT BUY) ---');
+  // 6A. Market SELL 5 XPX on XPX/USDT
+  const { data: qMktSellUsdt } = await apiJson('POST', '/api/l1-exchange/quote', {
+    pair: 'xpx_usdt',
+    side: 'SELL',
+    orderType: 'MARKET',
+    baseAmount: 5,
+    takerPublicKey: walletB.publicKey,
+  });
+  assert.strictEqual(qMktSellUsdt.ok, true, `Market SELL XPX/USDT quote failed: ${JSON.stringify(qMktSellUsdt)}`);
+  const signedMktSell = buildAndSignL1TxPlan(walletB, qMktSellUsdt.txPlan);
+  const { data: annMktSell } = await apiJson('POST', '/api/l1-exchange/announce', {
+    payload: signedMktSell.payload,
+    hash: signedMktSell.hash,
+    pair: 'xpx_usdt',
+  });
+  assert.strictEqual(annMktSell.ok, true);
+
+  // 6B. Market BUY 10 XPX on XPX/BNB
+  const { data: qMktBuyBnb } = await apiJson('POST', '/api/l1-exchange/quote', {
+    pair: 'xpx_bnb',
+    side: 'BUY',
+    orderType: 'MARKET',
+    baseAmount: 10,
+    takerPublicKey: walletB.publicKey,
+  });
+  assert.strictEqual(qMktBuyBnb.ok, true, `Market BUY XPX/BNB quote failed: ${JSON.stringify(qMktBuyBnb)}`);
+  const signedMktBuyBnb = buildAndSignL1TxPlan(walletB, qMktBuyBnb.txPlan);
+  const { data: annMktBuyBnb } = await apiJson('POST', '/api/l1-exchange/announce', {
+    payload: signedMktBuyBnb.payload,
+    hash: signedMktBuyBnb.hash,
+    pair: 'xpx_bnb',
+  });
+  assert.strictEqual(annMktBuyBnb.ok, true);
+
+  // 6C. 2-Hop Atomic Market BUY 0.000020 BNB on BNB/USDT (USDT -> XPX -> BNB in 1 block!)
+  const { data: q2Hop } = await apiJson('POST', '/api/l1-exchange/quote', {
+    pair: 'bnb_usdt',
+    side: 'BUY',
+    orderType: 'MARKET',
+    baseAmount: 0.00002,
+    takerPublicKey: walletB.publicKey,
+  });
+  assert.strictEqual(q2Hop.ok, true, `2-Hop Market BUY BNB/USDT quote failed: ${JSON.stringify(q2Hop)}`);
+  const signed2Hop = buildAndSignL1TxPlan(walletB, q2Hop.txPlan);
+  const { data: ann2Hop } = await apiJson('POST', '/api/l1-exchange/announce', {
+    payload: signed2Hop.payload,
+    hash: signed2Hop.hash,
+    pair: 'bnb_usdt',
+  });
+  assert.strictEqual(ann2Hop.ok, true);
+
+  const [confMktSell, confMktBuyBnb, conf2Hop] = await Promise.all([
+    waitConfirmed(signedMktSell.hash, 'Market SELL XPX/USDT', 'xpx_usdt'),
+    waitConfirmed(signedMktBuyBnb.hash, 'Market BUY XPX/BNB', 'xpx_bnb'),
+    waitConfirmed(signed2Hop.hash, '2-Hop Market BUY BNB/USDT', 'bnb_usdt'),
+  ]);
+  console.log(`  ✅ Market SELL 5 XPX (XPX/USDT) confirmed (blk ${confMktSell.height}, ${annMktSell.broadcastLatencyMs}ms)`);
+  console.log(`  ✅ Market BUY 10 XPX (XPX/BNB)  confirmed (blk ${confMktBuyBnb.height}, ${annMktBuyBnb.broadcastLatencyMs}ms)`);
+  console.log(`  ✅ 2-Hop Market BUY 0.00002 BNB (BNB/USDT) confirmed in 1 block (blk ${conf2Hop.height}, ${ann2Hop.broadcastLatencyMs}ms)\n`);
+  report.marketOrders = {
+    xpxUsdtSellHash: signedMktSell.hash,
+    xpxUsdtSellBlock: confMktSell.height,
+    xpxBnbBuyHash: signedMktBuyBnb.hash,
+    xpxBnbBuyBlock: confMktBuyBnb.height,
+    bnbUsdt2HopHash: signed2Hop.hash,
+    bnbUsdt2HopBlock: conf2Hop.height,
   };
 
   console.log('====================================================================');
