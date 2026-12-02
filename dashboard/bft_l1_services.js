@@ -1163,6 +1163,7 @@ async function submitGaslessSponsoredTrade({
     broadcastLatencyMs: announceRes.broadcastLatencyMs,
     overlayLatencyMs: announceRes.overlayLatencyMs,
     nodesAttempted: announceRes.nodesAttempted,
+    chainTiming: announceRes.chainTiming || null,
     message: announceRes.message,
   };
 }

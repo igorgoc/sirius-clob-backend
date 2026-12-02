@@ -847,5 +847,45 @@ async function testAsync(name, fn) {
     assert.strictEqual(restPlan.remainderOffer.costXpxAtomic, '16000000');
   });
 
+  test('25. Sirius L1 Block Timing & Countdown estimator computes accurate ETA from live block cadence', () => {
+    const baseTs = 336736000000;
+    const blocks = [
+      { height: 9588890, blockTimestampMs: baseTs },
+      { height: 9588891, blockTimestampMs: baseTs + 15000 },
+      { height: 9588892, blockTimestampMs: baseTs + 30000 },
+      { height: 9588893, blockTimestampMs: baseTs + 45000 },
+    ];
+
+    // 6.2s after latest block -> ~9s remaining until block #9588894
+    const midBlock = l1.computeBlockTimingEstimate({
+      blocks,
+      nodeNowMs: baseTs + 45000 + 6200,
+      wallNowMs: 1700000000000,
+      source: 'rest',
+    });
+    assert.strictEqual(midBlock.chainHeight, 9588893);
+    assert.strictEqual(midBlock.nextBlockHeight, 9588894);
+    assert.strictEqual(midBlock.avgBlockTimeSec, 15);
+    assert.strictEqual(midBlock.overtime, false);
+    assert.strictEqual(midBlock.nextBlockInSec, 9);
+    assert.strictEqual(midBlock.estimatedConfirmAtMs, 1700000000000 + 8800);
+
+    // 18s after latest block (overtime block) -> clamps cleanly to positive 2s finalizing floor
+    const overtimeEst = l1.computeBlockTimingEstimate({
+      blocks,
+      nodeNowMs: baseTs + 45000 + 18000,
+      wallNowMs: 1700000000000,
+      source: 'rest',
+    });
+    assert.strictEqual(overtimeEst.overtime, true);
+    assert.strictEqual(overtimeEst.nextBlockInSec, 2);
+
+    // Empty block list -> safe 15s fallback
+    const fallbackEst = l1.computeBlockTimingEstimate({ blocks: [], wallNowMs: 1700000000000 });
+    assert.strictEqual(fallbackEst.source, 'fallback');
+    assert.strictEqual(fallbackEst.avgBlockTimeSec, 15);
+    assert.strictEqual(fallbackEst.nextBlockInSec, 15);
+  });
+
   console.log(`\n🎉 Native Sirius L1 Exchange Suite: ${passed} tests passed.\n`);
 })();

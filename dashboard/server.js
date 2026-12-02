@@ -2433,6 +2433,21 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (pathname === '/api/l1-exchange/chain-timing' && req.method === 'GET') {
+    const forceRefresh = parsedUrl.searchParams.get('refresh') === '1';
+    nativeL1Exchange
+      .getL1ChainTiming({ forceRefresh })
+      .then((result) => {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(result));
+      })
+      .catch((err) => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
   if (pathname === '/api/l1-exchange/tx-status' && req.method === 'GET') {
     const hash = parsedUrl.searchParams.get('hash');
     const pair = parsedUrl.searchParams.get('pair') || null;

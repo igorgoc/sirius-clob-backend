@@ -1393,6 +1393,12 @@ const tradesCache = new Map();         // market -> { ts, trades }
 const tradesInFlight = new Map();      // market -> Promise
 const blockTimestampCache = new Map(); // height -> unixMs
 const mempoolTxMap = new Map();        // txHash -> { txHash, createdAtMs, expiresAtMs, pair, actions: [...] }
+const recentWsBlocks = [];             // ring buffer of recent Sirius WS blocks for exact real-time block cadence
+let chainTimingCache = null;           // { ts, data }
+let chainTimingInFlight = null;
+
+const DEFAULT_BLOCK_TIME_MS = 15000;
+const CHAIN_TIMING_CACHE_TTL_MS = 3000;
 
 let pollTimer = null;
 let onUpdateCallback = null;
@@ -2319,6 +2325,15 @@ async function announceSignedL1Payload({ payload, hash = null, pair = null }) {
     }
   }
 
+  // Attach real Sirius L1 block timing (non-blocking race so announce latency stays minimal)
+  let chainTiming = null;
+  try {
+    chainTiming = await Promise.race([
+      getL1ChainTiming(),
+      new Promise((resolve) => setTimeout(() => resolve(null), 900)),
+    ]);
+  } catch (_) {}
+
   return {
     ok: true,
     hash: cleanHash,
@@ -2329,11 +2344,205 @@ async function announceSignedL1Payload({ payload, hash = null, pair = null }) {
     broadcastLatencyMs,
     overlayLatencyMs,
     mempoolActionsRegistered: reg.actionsCount || 0,
+    chainTiming,
   };
 }
 
 /**
- * Query live transaction confirmation status on Sirius L1 (/transactionStatus/{hash}).
+ * Pure block-cadence & next-block countdown calculator from recent Sirius L1 block headers.
+ * Uses Sirius node's own clock (/node/time) or live WS block arrival time to avoid clock skew.
+ */
+function computeBlockTimingEstimate({
+  blocks = [],
+  nodeNowMs = 0,
+  wallNowMs = Date.now(),
+  source = 'rest',
+} = {}) {
+  const byHeight = new Map();
+  for (const b of blocks) {
+    const h = Number(b && b.height);
+    const t = Number(b && b.blockTimestampMs);
+    if (Number.isFinite(h) && h > 0 && Number.isFinite(t) && t >= 0) {
+      byHeight.set(h, { height: h, blockTimestampMs: t, receivedAtMs: Number(b.receivedAtMs || 0) });
+    }
+  }
+  const sorted = Array.from(byHeight.values()).sort((a, b) => a.height - b.height);
+  if (sorted.length === 0) {
+    return {
+      ok: true,
+      chainHeight: Number(metrics.lastWsBlockHeight || 0),
+      nextBlockHeight: Number(metrics.lastWsBlockHeight || 0) + 1,
+      avgBlockTimeMs: DEFAULT_BLOCK_TIME_MS,
+      avgBlockTimeSec: Number((DEFAULT_BLOCK_TIME_MS / 1000).toFixed(1)),
+      lastBlockAgeMs: 0,
+      lastBlockAgeSec: 0,
+      nextBlockInMs: DEFAULT_BLOCK_TIME_MS,
+      nextBlockInSec: Math.ceil(DEFAULT_BLOCK_TIME_MS / 1000),
+      overtime: false,
+      estimatedConfirmAtMs: wallNowMs + DEFAULT_BLOCK_TIME_MS,
+      measuredBlocksCount: 0,
+      source: 'fallback',
+      measuredAtMs: wallNowMs,
+    };
+  }
+
+  const diffs = [];
+  for (let i = 1; i < sorted.length; i++) {
+    const dh = sorted[i].height - sorted[i - 1].height;
+    const dt = sorted[i].blockTimestampMs - sorted[i - 1].blockTimestampMs;
+    if (dh >= 1 && dh <= 5 && dt > 0 && dt <= 180000) {
+      diffs.push(dt / dh);
+    }
+  }
+  const rawAvg = diffs.length > 0
+    ? diffs.reduce((acc, v) => acc + v, 0) / diffs.length
+    : DEFAULT_BLOCK_TIME_MS;
+  const avgBlockTimeMs = Math.min(35000, Math.max(8000, Math.round(rawAvg)));
+
+  const latest = sorted[sorted.length - 1];
+  let lastBlockAgeMs = 0;
+  if (nodeNowMs > 0 && nodeNowMs >= latest.blockTimestampMs) {
+    lastBlockAgeMs = nodeNowMs - latest.blockTimestampMs;
+  } else if (latest.receivedAtMs > 0 && wallNowMs >= latest.receivedAtMs) {
+    lastBlockAgeMs = wallNowMs - latest.receivedAtMs;
+  }
+  lastBlockAgeMs = Math.min(120000, Math.max(0, Math.round(lastBlockAgeMs)));
+
+  const rawRemainingMs = avgBlockTimeMs - lastBlockAgeMs;
+  const overtime = rawRemainingMs <= 0;
+  const nextBlockInMs = overtime ? 2000 : Math.max(1000, Math.round(rawRemainingMs));
+  const nextBlockInSec = Math.max(1, Math.ceil(nextBlockInMs / 1000));
+
+  return {
+    ok: true,
+    chainHeight: latest.height,
+    nextBlockHeight: latest.height + 1,
+    avgBlockTimeMs,
+    avgBlockTimeSec: Number((avgBlockTimeMs / 1000).toFixed(1)),
+    lastBlockAgeMs,
+    lastBlockAgeSec: Number((lastBlockAgeMs / 1000).toFixed(1)),
+    nextBlockInMs,
+    nextBlockInSec,
+    overtime,
+    estimatedConfirmAtMs: wallNowMs + nextBlockInMs,
+    measuredBlocksCount: sorted.length,
+    source,
+    measuredAtMs: wallNowMs,
+  };
+}
+
+function recordWsBlockTiming(height, blockTimestampMs, receivedAtMs = Date.now()) {
+  const h = Number(height);
+  const t = Number(blockTimestampMs);
+  if (!Number.isFinite(h) || h <= 0 || !Number.isFinite(t) || t < 0) return;
+  const existingIdx = recentWsBlocks.findIndex((b) => b.height === h);
+  if (existingIdx >= 0) {
+    recentWsBlocks[existingIdx] = { height: h, blockTimestampMs: t, receivedAtMs };
+  } else {
+    recentWsBlocks.push({ height: h, blockTimestampMs: t, receivedAtMs });
+    if (recentWsBlocks.length > 15) {
+      recentWsBlocks.splice(0, recentWsBlocks.length - 15);
+    }
+  }
+  // Immediately refresh timing cache on every real Sirius L1 block push!
+  const computed = computeBlockTimingEstimate({
+    blocks: recentWsBlocks,
+    nodeNowMs: 0,
+    wallNowMs: receivedAtMs,
+    source: 'ws',
+  });
+  chainTimingCache = { ts: receivedAtMs, data: computed };
+}
+
+function advanceCachedTiming(cachedData, nowMs = Date.now()) {
+  const elapsed = Math.max(0, nowMs - Number(cachedData.measuredAtMs || nowMs));
+  const lastBlockAgeMs = Math.min(120000, Number(cachedData.lastBlockAgeMs || 0) + elapsed);
+  const avgBlockTimeMs = Number(cachedData.avgBlockTimeMs || DEFAULT_BLOCK_TIME_MS);
+  const rawRemainingMs = avgBlockTimeMs - lastBlockAgeMs;
+  const overtime = rawRemainingMs <= 0;
+  const nextBlockInMs = overtime ? 2000 : Math.max(1000, Math.round(rawRemainingMs));
+  return {
+    ...cachedData,
+    lastBlockAgeMs: Math.round(lastBlockAgeMs),
+    lastBlockAgeSec: Number((lastBlockAgeMs / 1000).toFixed(1)),
+    nextBlockInMs,
+    nextBlockInSec: Math.max(1, Math.ceil(nextBlockInMs / 1000)),
+    overtime,
+    estimatedConfirmAtMs: nowMs + nextBlockInMs,
+    measuredAtMs: nowMs,
+  };
+}
+
+/**
+ * Live Sirius L1 block timing & next-block inclusion ETA.
+ * Uses real-time WS block stream when warm, or REST /node/time + /blocks/{h-9}/limit/12.
+ */
+async function getL1ChainTiming({ forceRefresh = false } = {}) {
+  const now = Date.now();
+  if (!forceRefresh && chainTimingCache && now - chainTimingCache.ts < CHAIN_TIMING_CACHE_TTL_MS) {
+    return advanceCachedTiming(chainTimingCache.data, now);
+  }
+
+  // Zero-RPC fast path when Sirius WS block stream is actively receiving blocks
+  if (!forceRefresh && recentWsBlocks.length >= 2) {
+    const latestWs = recentWsBlocks[recentWsBlocks.length - 1];
+    if (now - latestWs.receivedAtMs < 25000) {
+      const est = computeBlockTimingEstimate({
+        blocks: recentWsBlocks,
+        nodeNowMs: 0,
+        wallNowMs: now,
+        source: 'ws',
+      });
+      chainTimingCache = { ts: now, data: est };
+      return est;
+    }
+  }
+
+  if (chainTimingInFlight) return chainTimingInFlight;
+
+  chainTimingInFlight = (async () => {
+    try {
+      const fetched = await l1Client.withNodeFailover(async (_, nodeUrl) => {
+        const [timeDto, heightDto] = await Promise.all([
+          l1Client.fetchJson(`${nodeUrl}/node/time`, 3500),
+          l1Client.fetchJson(`${nodeUrl}/chain/height`, 3500),
+        ]);
+        const chainHeight = Number(u64DtoToBigInt(heightDto && heightDto.height));
+        const recvTs = timeDto && timeDto.communicationTimestamps && timeDto.communicationTimestamps.receiveTimestamp;
+        const nodeNowMs = recvTs ? Number(u64DtoToBigInt(recvTs)) : 0;
+        const startHeight = Math.max(1, chainHeight - 10);
+        const blocksDto = await l1Client.fetchJson(`${nodeUrl}/blocks/${startHeight}/limit/12`, 3500);
+        const blocks = (Array.isArray(blocksDto) ? blocksDto : []).map((item) => ({
+          height: Number(u64DtoToBigInt(item && item.block && item.block.height)),
+          blockTimestampMs: Number(u64DtoToBigInt(item && item.block && item.block.timestamp)),
+        }));
+        return { blocks, nodeNowMs };
+      });
+
+      const est = computeBlockTimingEstimate({
+        blocks: fetched.blocks,
+        nodeNowMs: fetched.nodeNowMs,
+        wallNowMs: Date.now(),
+        source: 'rest',
+      });
+      chainTimingCache = { ts: Date.now(), data: est };
+      return est;
+    } catch (_) {
+      if (chainTimingCache && chainTimingCache.data) {
+        return advanceCachedTiming(chainTimingCache.data, Date.now());
+      }
+      return computeBlockTimingEstimate({ blocks: [], wallNowMs: Date.now(), source: 'fallback' });
+    } finally {
+      chainTimingInFlight = null;
+    }
+  })();
+
+  return chainTimingInFlight;
+}
+
+/**
+ * Query live transaction confirmation status on Sirius L1 (/transactionStatus/{hash})
+ * enriched with real-time Sirius L1 block timing & estimated seconds until inclusion.
  */
 async function getL1TransactionStatus(txHashRaw, pair = null) {
   const txHash = String(txHashRaw || '').trim().toUpperCase();
@@ -2341,18 +2550,24 @@ async function getL1TransactionStatus(txHashRaw, pair = null) {
     throw new Error('Invalid 64-hex transaction hash');
   }
 
-  const statusObj = await l1Client.withNodeFailover(async (_, nodeUrl) => {
-    try {
-      return await l1Client.fetchJson(`${nodeUrl}/transactionStatus/${txHash}`, 4000);
-    } catch (e) {
-      if (e && e.status === 404) {
-        return { group: 'not_found', status: 'NotFound', hash: txHash };
+  const [statusObj, chainTiming] = await Promise.all([
+    l1Client.withNodeFailover(async (_, nodeUrl) => {
+      try {
+        return await l1Client.fetchJson(`${nodeUrl}/transactionStatus/${txHash}`, 4000);
+      } catch (e) {
+        if (e && e.status === 404) {
+          return { group: 'not_found', status: 'NotFound', hash: txHash };
+        }
+        throw e;
       }
-      throw e;
-    }
-  });
+    }),
+    getL1ChainTiming().catch(() => computeBlockTimingEstimate({ blocks: [], wallNowMs: Date.now(), source: 'fallback' })),
+  ]);
 
-  if (statusObj && (statusObj.group === 'confirmed' || statusObj.group === 'failed')) {
+  const group = (statusObj && statusObj.group) || 'unknown';
+  const confirmedHeight = statusObj && statusObj.height ? Number(u64DtoToBigInt(statusObj.height)) : null;
+
+  if (group === 'confirmed' || group === 'failed') {
     clearPendingMempoolTx(txHash);
     if (pair) {
       const p = sanitizePair(pair);
@@ -2370,12 +2585,30 @@ async function getL1TransactionStatus(txHashRaw, pair = null) {
     }
   }
 
+  const isFinal = group === 'confirmed' || group === 'failed';
+  const stage =
+    group === 'confirmed'
+      ? 'confirmed'
+      : group === 'failed'
+        ? 'failed'
+        : group === 'unconfirmed'
+          ? 'unconfirmed'
+          : 'broadcasting';
+
   return {
     ok: true,
     hash: txHash,
-    group: statusObj.group || 'unknown',
-    status: statusObj.status || 'Unknown',
-    height: statusObj.height ? Number(u64DtoToBigInt(statusObj.height)) : null,
+    group,
+    stage,
+    status: (statusObj && statusObj.status) || 'Unknown',
+    height: confirmedHeight,
+    chainHeight: chainTiming.chainHeight,
+    targetBlockHeight: isFinal ? confirmedHeight : chainTiming.nextBlockHeight,
+    avgBlockTimeSec: chainTiming.avgBlockTimeSec,
+    estimatedSecondsRemaining: isFinal ? 0 : chainTiming.nextBlockInSec,
+    estimatedConfirmAtMs: isFinal ? null : chainTiming.estimatedConfirmAtMs,
+    overtime: isFinal ? false : Boolean(chainTiming.overtime),
+    chainTiming,
   };
 }
 
@@ -2439,9 +2672,14 @@ function startSiriusL1WsListener() {
         }
         if (msg && msg.block) {
           const blkHeight = Number(u64DtoToBigInt(msg.block.height));
+          const blkTs = msg.block.timestamp ? Number(u64DtoToBigInt(msg.block.timestamp)) : 0;
+          const nowMs = Date.now();
           metrics.wsBlockEventsCount += 1;
           metrics.lastWsBlockHeight = blkHeight;
-          metrics.lastWsBlockReceivedAt = Date.now();
+          metrics.lastWsBlockReceivedAt = nowMs;
+          if (blkTs > 0) {
+            recordWsBlockTiming(blkHeight, blkTs, nowMs);
+          }
 
           // Immediately reconcile any pending mempool txs and push fresh confirmed depth to all WS clients!
           await reconcilePendingMempoolTxsOnBlock();
@@ -2636,6 +2874,9 @@ module.exports = {
   buildReplacePlan,
   buildCancelPlan,
   announceSignedL1Payload,
+  computeBlockTimingEstimate,
+  recordWsBlockTiming,
+  getL1ChainTiming,
   getL1TransactionStatus,
   getMetrics,
   getInfo,
