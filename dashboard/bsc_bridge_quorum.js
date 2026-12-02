@@ -699,12 +699,33 @@ async function verifyAndIndexBscVaultDeposit(bscTxHash, { overrideProvider = nul
   return await withBscRpcFailover(runWithProvider, cfg);
 }
 
+const inFlightWithdrawals = new Map(); // siriusTxHash -> Promise
+
 /**
  * Verifies a confirmed Sirius L1 withdrawal transfer sent to siriusBridgeAddress,
  * validates the BSC:0x... memo, and generates the 2-of-3 EIP-712 Withdraw proof bundle.
+ * Deduplicates concurrent calls per siriusTxHash to eliminate parallel signing races.
  */
 async function processSiriusWithdrawalTx(
   siriusTxHash,
+  opts = {}
+) {
+  const cleanHash = String(siriusTxHash || '').trim().toUpperCase();
+  if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
+    return { ok: false, code: 'INVALID_SIRIUS_TX_HASH', error: 'Expected 64-hex Sirius transaction hash' };
+  }
+  if (inFlightWithdrawals.has(cleanHash)) {
+    return await inFlightWithdrawals.get(cleanHash);
+  }
+  const job = _processSiriusWithdrawalTxInner(cleanHash, opts).finally(() => {
+    inFlightWithdrawals.delete(cleanHash);
+  });
+  inFlightWithdrawals.set(cleanHash, job);
+  return await job;
+}
+
+async function _processSiriusWithdrawalTxInner(
+  cleanHash,
   { overrideSiriusTx = null, overrideChainHeight = null, overrideWallets = null, overrideConfig = null, customDb = null } = {}
 ) {
   if (bridgeCircuitBreaker.tripped) {
@@ -715,12 +736,7 @@ async function processSiriusWithdrawalTx(
     return { ok: false, code: 'MAINNET_BRIDGE_DISABLED', error: 'BSC Mainnet bridge is not enabled yet.' };
   }
 
-  const cleanHash = String(siriusTxHash || '').trim().toUpperCase();
-  if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
-    return { ok: false, code: 'INVALID_SIRIUS_TX_HASH', error: 'Expected 64-hex Sirius transaction hash' };
-  }
-
-  // Return cached proof immediately if already processed, still fresh, and matches direction/network
+  // Return cached proof immediately if already processed, still fresh, and matches hash/vault/network
   const existing = clobDb.getBridgeTransferBySourceTx(cleanHash, customDb);
   if (
     existing &&
@@ -733,8 +749,12 @@ async function processSiriusWithdrawalTx(
     try { proof = JSON.parse(existing.proof_json); } catch (_) {}
     const nowSec = Math.floor(Date.now() / 1000);
     const proofDeadline = Number(proof?.value?.deadline || 0);
-    // If COMPLETED, always return cached record; if QUORUM_SIGNED and unexpired (>60s left), return cached proof!
-    if (existing.status === 'COMPLETED' || (proof && proofDeadline > nowSec + 60)) {
+    const expectedHash32 = `0x${cleanHash.toLowerCase()}`;
+    const proofMatches =
+      proof &&
+      String(proof.value?.siriusTxHash || '').toLowerCase() === expectedHash32 &&
+      (!cfg.vaultAddress || String(proof.vaultAddress || '').toLowerCase() === cfg.vaultAddress.toLowerCase());
+    if (existing.status === 'COMPLETED' || (proofMatches && proofDeadline > nowSec + 60)) {
       return { ok: true, idempotent: true, transfer: existing, proof };
     }
     // Otherwise (QUORUM_SIGNED with expired deadline), fall through to re-sign fresh deadline for the already-burned tx!

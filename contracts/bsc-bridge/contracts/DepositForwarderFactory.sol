@@ -24,6 +24,7 @@ contract SiriusDepositForwarder {
     string public siriusAddress;
 
     error NothingToSweep();
+    error InvalidToken();
 
     constructor(address _vault, string memory _siriusAddress) {
         vault = _vault;
@@ -42,7 +43,7 @@ contract SiriusDepositForwarder {
 
     /// @notice Permissionless sweep of an allowlisted BEP-20 token (e.g., USDT) into SiriusBridgeVault.
     function sweepToken(address token) external returns (uint256 depositId) {
-        if (token == address(0)) revert NothingToSweep();
+        if (token == address(0)) revert InvalidToken();
         uint256 bal = IERC20(token).balanceOf(address(this));
         if (bal == 0) revert NothingToSweep();
         IERC20(token).forceApprove(vault, bal);

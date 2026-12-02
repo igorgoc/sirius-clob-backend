@@ -46,23 +46,42 @@ const NETWORK_DEFAULTS = {
 async function main() {
   const [deployer] = await ethers.getSigners();
   const netName = network.name;
-  const preset = NETWORK_DEFAULTS[netName] || NETWORK_DEFAULTS.bscTestnet;
-  const isMainnet = netName === "bscMainnet" || Number((await ethers.provider.getNetwork()).chainId) === 56;
+  const chainIdNumber = Number((await ethers.provider.getNetwork()).chainId);
 
-  const admin = process.env.BSC_BRIDGE_ADMIN_ADDRESS || (isMainnet ? "" : deployer.address);
-  const guardian = process.env.BSC_BRIDGE_GUARDIAN_ADDRESS || (isMainnet ? "" : deployer.address);
+  if (chainIdNumber !== 97 && chainIdNumber !== 56) {
+    throw new Error(`FAIL-CLOSED: unsupported BSC chainId ${chainIdNumber}. Expected 97 (Testnet) or 56 (Mainnet).`);
+  }
+
+  const isMainnet = chainIdNumber === 56;
+  const expectedNetName = isMainnet ? "bscMainnet" : "bscTestnet";
+  if ((netName === "bscMainnet" && !isMainnet) || (netName === "bscTestnet" && isMainnet)) {
+    throw new Error(`FAIL-CLOSED: Hardhat network "${netName}" conflicts with RPC chainId ${chainIdNumber} (expected "${expectedNetName}").`);
+  }
+  const preset = isMainnet ? NETWORK_DEFAULTS.bscMainnet : NETWORK_DEFAULTS.bscTestnet;
+
+  const admin = String(process.env.BSC_BRIDGE_ADMIN_ADDRESS || (isMainnet ? "" : deployer.address)).trim();
+  const guardian = String(process.env.BSC_BRIDGE_GUARDIAN_ADDRESS || (isMainnet ? "" : deployer.address)).trim();
   const rawValidators = String(process.env.BSC_BRIDGE_VALIDATORS || "")
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
   const threshold = Number(process.env.BSC_BRIDGE_THRESHOLD || 2);
 
-  if (isMainnet) {
-    if (!ethers.isAddress(admin) || !ethers.isAddress(guardian)) {
-      throw new Error("FAIL-CLOSED ON MAINNET: BSC_BRIDGE_ADMIN_ADDRESS (Gnosis Safe/Timelock) and BSC_BRIDGE_GUARDIAN_ADDRESS are required");
+  if (!ethers.isAddress(admin) || !ethers.isAddress(guardian)) {
+    throw new Error("FAIL-CLOSED: admin and guardian must be valid EVM addresses");
+  }
+  for (const v of rawValidators) {
+    if (!ethers.isAddress(v)) {
+      throw new Error(`FAIL-CLOSED: invalid validator address "${v}" in BSC_BRIDGE_VALIDATORS`);
     }
-    if (rawValidators.length < 3 || threshold < 2) {
-      throw new Error("FAIL-CLOSED ON MAINNET: at least 3 distinct BSC_BRIDGE_VALIDATORS and BSC_BRIDGE_THRESHOLD >= 2 are required");
+  }
+  if (!ethers.isAddress(preset.usdtAddress)) {
+    throw new Error(`FAIL-CLOSED: invalid USDT contract address "${preset.usdtAddress}"`);
+  }
+
+  if (isMainnet) {
+    if (rawValidators.length < 3 || threshold < 2 || threshold > rawValidators.length) {
+      throw new Error("FAIL-CLOSED ON MAINNET: at least 3 distinct BSC_BRIDGE_VALIDATORS and valid BSC_BRIDGE_THRESHOLD >= 2 are required");
     }
     if (admin.toLowerCase() === deployer.address.toLowerCase()) {
       throw new Error("FAIL-CLOSED ON MAINNET: admin must be a Gnosis Safe / Timelock, not the hot deployer EOA");

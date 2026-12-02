@@ -15,28 +15,38 @@ const clobDb = require('./clob_db');
 const bridgeQuorum = require('./bsc_bridge_quorum');
 
 const WATCHTOWER_INTERVAL_MS = Number(process.env.BRIDGE_WATCHTOWER_INTERVAL_MS || 60_000);
+const MAINNET_MISSING_TELEMETRY_PAUSE_STREAK = 3;
 let watchtowerTimer = null;
 let lastReport = null;
+let consecutiveMissingStreak = 0;
 
 function u64DtoToBigInt(dto) {
-  if (typeof dto === 'bigint') return dto;
-  if (typeof dto === 'number') return BigInt(Math.trunc(dto));
-  if (typeof dto === 'string') return BigInt(dto);
+  if (dto === undefined || dto === null) return null;
+  if (typeof dto === 'bigint') return dto >= 0n ? dto : null;
+  if (typeof dto === 'number') return Number.isSafeInteger(dto) && dto >= 0 ? BigInt(dto) : null;
+  if (typeof dto === 'string') return /^\d+$/.test(dto.trim()) ? BigInt(dto.trim()) : null;
   if (Array.isArray(dto) && dto.length === 2) {
-    return (BigInt(dto[1] >>> 0) << 32n) | BigInt(dto[0] >>> 0);
+    const lo = Number(dto[0]);
+    const hi = Number(dto[1]);
+    if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || lo < 0 || hi < 0) return null;
+    return (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
   }
-  return 0n;
+  return null;
 }
 
-async function fetchSiriusMosaicSupplyAtomic(mosaicIdHex) {
+async function fetchSiriusMosaicSupplyAtomic(mosaicIdHex, overrideResponse = null) {
   const cleanId = String(mosaicIdHex || '').replace(/^0x/i, '').trim().toUpperCase();
   if (!/^[0-9A-F]{16}$/.test(cleanId)) return null;
   try {
-    const resp = await l1Client.withNodeFailover(async (_, nodeUrl) => {
-      return await l1Client.fetchJson(`${nodeUrl}/mosaic/${cleanId}`, 5000);
-    });
-    const supply = u64DtoToBigInt(resp?.mosaic?.supply);
-    return supply;
+    const resp =
+      overrideResponse !== null
+        ? overrideResponse
+        : await l1Client.withNodeFailover(async (_, nodeUrl) => {
+            return await l1Client.fetchJson(`${nodeUrl}/mosaic/${cleanId}`, 5000);
+          });
+    const rawSupply = resp && resp.mosaic ? resp.mosaic.supply : undefined;
+    if (rawSupply === undefined || rawSupply === null) return null;
+    return u64DtoToBigInt(rawSupply);
   } catch (_) {
     return null;
   }
@@ -144,18 +154,25 @@ async function runReservesAudit({
 
   const anyDataMissing = Object.values(assets).some((a) => a.solvent === null);
   const confirmedSolvent = bscVaultReachable && !anyDataMissing && allSolvent;
+  if (bscVaultReachable && anyDataMissing) {
+    consecutiveMissingStreak += 1;
+  } else {
+    consecutiveMissingStreak = 0;
+  }
 
   let autoPauseTxHash = null;
   if (bscVaultReachable && (!allSolvent || (cfg.isMainnet && anyDataMissing)) && autoPauseOnDeficit) {
     const reason = !allSolvent
       ? `Proof-of-Reserves deficit detected on ${cfg.networkEnv} — halting bridge`
-      : `Proof-of-Reserves supply telemetry unavailable on ${cfg.networkEnv} — fail-closed halt`;
+      : `Proof-of-Reserves supply telemetry unavailable on ${cfg.networkEnv} (streak=${consecutiveMissingStreak}) — fail-closed halt`;
     bridgeQuorum.setBridgeCircuitBreaker(true, reason);
     console.error(`[Watchtower] 🚨 ${reason}`);
 
-    // Only call on-chain pause() automatically on confirmed deficit (not transient RPC glitch), unless Mainnet deficit
+    // Broadcast on-chain vault.pause() immediately on confirmed deficit, OR after 3 consecutive blind Mainnet cycles
+    const shouldPauseOnChain =
+      !allSolvent || (cfg.isMainnet && anyDataMissing && consecutiveMissingStreak >= MAINNET_MISSING_TELEMETRY_PAUSE_STREAK);
     const guardianPk = String(process.env.BSC_BRIDGE_GUARDIAN_PK || '').trim();
-    if (!allSolvent && guardianPk && !anyPausedOnBsc && ethers.isAddress(cfg.vaultAddress)) {
+    if (shouldPauseOnChain && guardianPk && !anyPausedOnBsc && ethers.isAddress(cfg.vaultAddress)) {
       try {
         const provider =
           overrideBscProvider ||
@@ -187,6 +204,7 @@ async function runReservesAudit({
     siriusExplorerUrl: cfg.siriusBridgeAddress ? `${cfg.siriusExplorerBase}/account/${cfg.siriusBridgeAddress}` : null,
     contractsDeployed: cfg.contractsDeployed,
     bscVaultReachable,
+    confirmedSolvent,
     allSolvent: bscVaultReachable && !anyDataMissing ? allSolvent : null,
     pausedOnBsc: anyPausedOnBsc,
     circuitBreaker: bridgeQuorum.getBridgeCircuitBreakerStatus(),
@@ -234,6 +252,8 @@ function stopWatchtower() {
 }
 
 module.exports = {
+  u64DtoToBigInt,
+  fetchSiriusMosaicSupplyAtomic,
   evaluateSolvency,
   runReservesAudit,
   getPublicReservesReport,

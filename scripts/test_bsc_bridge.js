@@ -313,5 +313,37 @@ function createTempDb() {
     assert.strictEqual(m.defTx.mosaicProperties.duration.compact(), 0);
   });
 
+  await test('8. Post-audit hardening: Watchtower fails closed on missing supply (never 0n) & dedups concurrent withdrawals', async () => {
+    // Missing/malformed mosaic.supply must return null (NEVER 0n!)
+    assert.strictEqual(watchtower.u64DtoToBigInt(undefined), null);
+    assert.strictEqual(watchtower.u64DtoToBigInt(null), null);
+    assert.strictEqual(watchtower.u64DtoToBigInt('not-a-num'), null);
+    assert.strictEqual(await watchtower.fetchSiriusMosaicSupplyAtomic('4430AEFEF7E15D0C', { mosaic: {} }), null);
+    assert.strictEqual(await watchtower.fetchSiriusMosaicSupplyAtomic('4430AEFEF7E15D0C', { mosaic: { supply: [1000, 0] } }), 1000n);
+
+    // Concurrent calls for the same siriusTxHash coalesce cleanly and return identical proof
+    const db = createTempDb();
+    const senderAcc = sdk.Account.generateNewAccount(168);
+    const dupHash = 'E1F2A3B4'.repeat(8);
+    const mockTx = {
+      meta: { height: [9590010, 0], hash: dupHash },
+      transaction: {
+        type: 16724,
+        signer: senderAcc.publicKey,
+        recipient: baseCfg.siriusBridgeAddress,
+        mosaics: [{ id: baseCfg.tokens.USDT.siriusMosaicId, amount: '50000000' }],
+        message: { type: 0, payload: Buffer.from(`BSC:${SAMPLE_BSC_USER}`, 'utf8').toString('hex') },
+      },
+    };
+    const [r1, r2] = await Promise.all([
+      bridge.processSiriusWithdrawalTx(dupHash, { overrideSiriusTx: mockTx, overrideChainHeight: 9590020, overrideConfig: baseCfg, customDb: db }),
+      bridge.processSiriusWithdrawalTx(dupHash, { overrideSiriusTx: mockTx, overrideChainHeight: 9590020, overrideConfig: baseCfg, customDb: db }),
+    ]);
+    assert.strictEqual(r1.ok, true);
+    assert.strictEqual(r2.ok, true);
+    assert.strictEqual(r1.proof.value.deadline, r2.proof.value.deadline);
+    db.close();
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();

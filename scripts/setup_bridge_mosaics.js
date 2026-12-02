@@ -95,6 +95,9 @@ async function main() {
   console.log(`Generation Hash: ${config.GENERATION_HASH}`);
   console.log(`Mode:            ${broadcast ? 'LIVE BROADCAST' : 'DRY-RUN (safe preview)'}`);
 
+  if (args['confirm-mainnet'] && !isMainnet) {
+    throw new Error(`Safety guard: --confirm-mainnet was passed, but active config is ${config.NETWORK_ENV} (networkType=${config.NETWORK_TYPE}). Set SIRIUS_NETWORK=mainnet.`);
+  }
   if (broadcast && isMainnet && !args['confirm-mainnet']) {
     throw new Error('Safety guard: Mainnet broadcast requires --confirm-mainnet flag');
   }
@@ -102,9 +105,18 @@ async function main() {
   let issuerPubAcc = null;
   let signerAccount = null;
 
-  if (args['issuer-pubkey']) {
-    issuerPubAcc = PublicAccount.createFromPublicKey(String(args['issuer-pubkey']).trim(), config.NETWORK_TYPE);
+  if (args['issuer-pubkey'] === true) {
+    throw new Error('--issuer-pubkey requires a 64-character hex public key');
+  } else if (args['issuer-pubkey']) {
+    const cleanPk = String(args['issuer-pubkey']).trim();
+    if (!/^[0-9a-fA-F]{64}$/.test(cleanPk)) {
+      throw new Error('--issuer-pubkey must be a valid 64-character hex public key');
+    }
+    issuerPubAcc = PublicAccount.createFromPublicKey(cleanPk, config.NETWORK_TYPE);
   } else if (process.env.SIRIUS_BRIDGE_ISSUER_PK) {
+    if (broadcast && isMainnet && !args['allow-single-key-canary']) {
+      throw new Error('Safety guard: Mainnet broadcast via single SIRIUS_BRIDGE_ISSUER_PK is blocked. Use a 2-of-3 Multisig Issuer (or pass --allow-single-key-canary explicitly).');
+    }
     signerAccount = Account.createFromPrivateKey(process.env.SIRIUS_BRIDGE_ISSUER_PK.trim(), config.NETWORK_TYPE, 1);
     issuerPubAcc = signerAccount.publicAccount;
   } else {
