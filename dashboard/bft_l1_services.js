@@ -79,11 +79,11 @@ const ORACLE_MAX_NODE_SPREAD_PCT = 2.0; // Max disagreement between 2 consenting
 const FAT_FINGER_WARN_PCT = 5.0;
 const FAT_FINGER_BLOCK_PCT = 15.0;
 
-// Gasless Fee Sponsor constants
-const SPONSOR_REPAY_XPX_ATOMIC = 250_000n;       // 0.25 XPX repaid by user from bought XPX
-const SPONSOR_OUTER_MAX_FEE_ATOMIC = 200_000n;   // 0.20 XPX max Catapult fee paid by Sponsor
-const SPONSOR_HARD_MAX_FEE_ATOMIC = 300_000n;    // Hard BFT validator ceiling on outer fee
-const SPONSOR_MIN_BOUGHT_XPX_ATOMIC = 1_000_000n; // User must buy at least 1.0 XPX (easily covers 0.25 XPX repay)
+// Gasless Fee Sponsor constants (whole integer XPX — 1 XPX repaid from bought XPX)
+const SPONSOR_REPAY_XPX_ATOMIC = 1_000_000n;       // 1 XPX whole integer repaid by user from bought XPX
+const SPONSOR_OUTER_MAX_FEE_ATOMIC = 400_000n;     // 0.40 XPX max Catapult fee paid by Sponsor (guaranteed next-block inclusion)
+const SPONSOR_HARD_MAX_FEE_ATOMIC = 600_000n;      // Hard BFT validator ceiling on outer fee
+const SPONSOR_MIN_BOUGHT_XPX_ATOMIC = 2_000_000n;  // User must buy at least 2 XPX (covers 1 XPX sponsor fee + >= 1 XPX net)
 const SPONSOR_DAILY_LIMIT_PER_ACCOUNT = Number(process.env.SIRIUS_GASLESS_DAILY_LIMIT || 5);
 const SPONSOR_MAX_ELIGIBLE_XPX_FLOAT = Number(process.env.SIRIUS_GASLESS_MAX_USER_XPX || 1.0);
 const GASLESS_PENDING_TTL_MS = 5 * 60 * 1000;    // 5 min cosign window

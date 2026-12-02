@@ -40,7 +40,28 @@ const MAX_OFFER_DURATION_BLOCKS = 57600; // ~10 days at 15s/block on Mainnet & T
 const DEFAULT_OFFER_DURATION_BLOCKS = 57600;
 const MAX_MATCHED_OFFERS_PER_TX = 255; // uint8_t OfferCount in Catapult C++
 const BASE_DECIMALS = 6; // XPX has 6 decimals (1 XPX = 1,000,000 micro-XPX)
+const ONE_XPX_ATOMIC = 1_000_000n;
 const PRICE_TICK_SCALE = 1e8; // Compatible with existing CLOB depth ladder price_tick (10^8 scale)
+
+/**
+ * Round an XPX atomic amount UP to whole integer XPX (e.g. 1.60 XPX -> 2 XPX, 0.25 XPX -> 1 XPX).
+ */
+function roundUpWholeXpxAtomic(atomicBi) {
+  const bi = BigInt(atomicBi || 0n);
+  if (bi <= 0n) return 0n;
+  return ((bi + ONE_XPX_ATOMIC - 1n) / ONE_XPX_ATOMIC) * ONE_XPX_ATOMIC;
+}
+
+/**
+ * Round an XPX atomic amount to nearest whole integer XPX (drops sub-0.5 XPX dust when allowZero=true).
+ */
+function roundWholeXpxAtomic(atomicBi, { allowZero = false } = {}) {
+  const bi = BigInt(atomicBi || 0n);
+  if (bi <= 0n) return 0n;
+  const whole = ((bi + ONE_XPX_ATOMIC / 2n) / ONE_XPX_ATOMIC) * ONE_XPX_ATOMIC;
+  if (whole <= 0n) return allowZero ? 0n : ONE_XPX_ATOMIC;
+  return whole;
+}
 
 // Sirius / Catapult Nemesis epoch offset (1459468800s = 2016-04-01T00:00:00.000Z)
 const NEMESIS_EPOCH_MS = 1459468800 * 1000;
@@ -538,14 +559,18 @@ function computeSweepPlan({
   }
 
   // Decide whether to post resting remainder as AddExchangeOffer (or atomically Replace existing offer!)
+  // Always round resting XPX offer sizes to whole integer XPX (no fractional XPX dust offers on-chain!)
   let remainderOffer = null;
   let existingOfferConflict = false;
   let willReplaceExisting = false;
-  if ((normType === 'LIMIT' || normType === 'POST_ONLY') && remainingXpx > 0n) {
+  const roundedRemainderXpx = (normType === 'LIMIT' || normType === 'POST_ONLY') && remainingXpx > 0n
+    ? roundWholeXpxAtomic(remainingXpx, { allowZero: legs.length > 0 })
+    : 0n;
+  if ((normType === 'LIMIT' || normType === 'POST_ONLY') && roundedRemainderXpx > 0n) {
     const baseScale = Math.pow(10, pairCfg.baseDecimals);
     const quoteScale = Math.pow(10, pairCfg.quoteDecimals);
     const remainderQuoteAtomic = BigInt(
-      Math.max(1, Math.round((Number(remainingXpx) / baseScale) * limitPrice * quoteScale))
+      Math.max(1, Math.round((Number(roundedRemainderXpx) / baseScale) * limitPrice * quoteScale))
     );
     // BUY XPX => SELL_OFFER (0) on QuoteMosaic (Maker sells Quote to get XPX)
     // SELL XPX => BUY_OFFER (1) on QuoteMosaic (Maker buys Quote by locking XPX)
@@ -568,7 +593,7 @@ function computeSweepPlan({
       dexSide: normSide,
       mosaicId: pairCfg.quoteMosaicId,
       mosaicAmountAtomic: remainderQuoteAtomic.toString(),
-      costXpxAtomic: remainingXpx.toString(),
+      costXpxAtomic: roundedRemainderXpx.toString(),
       durationBlocks: safeDuration,
       limitPriceQuotePerXpx: limitPrice,
     };
@@ -643,11 +668,12 @@ function computeSweepPlan({
     });
   }
 
-  // Optional transparent UI/Router fee (only if explicitly > 0 bps and feeCollectorAddress configured)
+  // Optional transparent UI/Router fee (always rounded UP to whole integer XPX, e.g. 1.60 XPX -> 2 XPX)
   const safeFeeBps = Math.min(100, Math.max(0, Math.floor(Number(uiFeeBps) || 0)));
   let uiFeeDescriptor = null;
   if (safeFeeBps > 0 && totalFilledXpx > 0n && feeCollectorAddress) {
-    const feeXpxAtomic = (totalFilledXpx * BigInt(safeFeeBps)) / 10000n;
+    const rawFeeXpxAtomic = (totalFilledXpx * BigInt(safeFeeBps)) / 10000n;
+    const feeXpxAtomic = roundUpWholeXpxAtomic(rawFeeXpxAtomic);
     if (feeXpxAtomic > 0n) {
       uiFeeDescriptor = {
         kind: 'TRANSFER_UI_FEE',
@@ -655,6 +681,7 @@ function computeSweepPlan({
         recipientAddress: feeCollectorAddress,
         mosaicId: pairCfg.baseMosaicId,
         amountAtomic: feeXpxAtomic.toString(),
+        amountWholeXpx: Number(feeXpxAtomic / ONE_XPX_ATOMIC),
         feeBps: safeFeeBps,
         message: `SiriusDEX:L1_ROUTER_FEE:${pairCfg.symbol}`,
       };
@@ -707,6 +734,7 @@ function computeSweepPlan({
       priceImpactPct: Number(priceImpactPct.toFixed(4)),
       estimatedMaxFeeAtomic: estimatedMaxFeeAtomic.toString(),
       estimatedMaxFeeXpx: Number(estimatedMaxFeeAtomic) / baseScale,
+      estimatedMaxFeeWholeXpx: Math.ceil(Number(estimatedMaxFeeAtomic) / baseScale),
     },
     legs,
     remainderOffer,
@@ -1185,11 +1213,12 @@ function compute2HopSweepPlan({
     },
   ];
 
-  // Optional transparent UI fee (paid in XPX from bridge or wallet if configured)
+  // Optional transparent UI fee (always rounded UP to whole integer XPX, e.g. 1.60 XPX -> 2 XPX)
   const safeFeeBps = Math.min(100, Math.max(0, Math.floor(Number(uiFeeBps) || 0)));
   let uiFeeDescriptor = null;
   if (safeFeeBps > 0 && hop1XpxReceived > 0n && feeCollectorAddress) {
-    const feeXpxAtomic = (hop1XpxReceived * BigInt(safeFeeBps)) / 10000n;
+    const rawFeeXpxAtomic = (hop1XpxReceived * BigInt(safeFeeBps)) / 10000n;
+    const feeXpxAtomic = roundUpWholeXpxAtomic(rawFeeXpxAtomic);
     if (feeXpxAtomic > 0n) {
       uiFeeDescriptor = {
         kind: 'TRANSFER_UI_FEE',
@@ -1197,6 +1226,7 @@ function compute2HopSweepPlan({
         recipientAddress: feeCollectorAddress,
         mosaicId: pairCfg.bridgeMosaicId,
         amountAtomic: feeXpxAtomic.toString(),
+        amountWholeXpx: Number(feeXpxAtomic / ONE_XPX_ATOMIC),
         feeBps: safeFeeBps,
         message: `SiriusDEX:L1_2HOP_FEE:${pairCfg.symbol}`,
       };
@@ -1249,6 +1279,7 @@ function compute2HopSweepPlan({
       priceImpactPct: 0,
       estimatedMaxFeeAtomic: estimatedMaxFeeAtomic.toString(),
       estimatedMaxFeeXpx: Number(estimatedMaxFeeAtomic) / 1e6,
+      estimatedMaxFeeWholeXpx: Math.ceil(Number(estimatedMaxFeeAtomic) / 1e6),
     },
     legs: [...hop1Legs, ...hop2Legs],
     hop1Legs,
@@ -1981,7 +2012,12 @@ async function buildOrderQuote(params = {}) {
     if (!(f > 0) || !Number.isFinite(f)) {
       throw new Error('baseAmount must be a positive number');
     }
-    baseAmountAtomic = BigInt(Math.round(f * Math.pow(10, pairCfg.baseDecimals)));
+    // Enforce whole integer XPX on direct XPX pairs (XPX/USDT, XPX/BNB); keep decimals for BNB/USDT
+    if (!pairCfg.is2Hop && pairCfg.baseSymbol === 'XPX') {
+      baseAmountAtomic = BigInt(Math.max(1, Math.round(f))) * ONE_XPX_ATOMIC;
+    } else {
+      baseAmountAtomic = BigInt(Math.round(f * Math.pow(10, pairCfg.baseDecimals)));
+    }
   }
 
   const limitPriceFloat =
@@ -2575,6 +2611,8 @@ module.exports = {
   getPairConfig,
   u64DtoToBigInt,
   u64DtoToHex,
+  roundWholeXpxAtomic,
+  roundUpWholeXpxAtomic,
   computeSellOfferCost,
   computeBuyOfferCost,
   solveMatchMosaicForTargetXpx,

@@ -233,7 +233,7 @@ async function testAsync(name, fn) {
     assert.strictEqual(conflict.txPlan.transactions.length, 0);
   });
 
-  test('9. Transparent UI fee embeds TRANSFER_UI_FEE inside AGGREGATE_COMPLETE when uiFeeBps > 0', () => {
+  test('9. Transparent UI fee embeds TRANSFER_UI_FEE inside AGGREGATE_COMPLETE rounded UP to whole XPX', () => {
     const plan = l1.computeSweepPlan({
       depthSnapshot: depth,
       pairCfg,
@@ -241,14 +241,15 @@ async function testAsync(name, fn) {
       orderType: 'MARKET',
       baseAmountAtomic: 10_000_000n,
       takerPublicKey: TAKER,
-      uiFeeBps: 15, // 0.15%
+      uiFeeBps: 15, // 0.15% of 10 XPX = 0.015 XPX -> rounded UP to 1 XPX (1_000_000 atomic)
       feeCollectorAddress: 'VC6KLHP44DWYCD76TRTWTESAVVPC64SNPB7ADL57',
     });
     assert.strictEqual(plan.ok, true);
     assert.strictEqual(plan.txPlan.bundleType, 'AGGREGATE_COMPLETE');
     assert.strictEqual(plan.txPlan.transactions.length, 2);
     assert.strictEqual(plan.txPlan.transactions[1].kind, 'TRANSFER_UI_FEE');
-    assert.strictEqual(plan.txPlan.transactions[1].amountAtomic, '15000'); // 0.15% of 10_000_000
+    assert.strictEqual(plan.txPlan.transactions[1].amountAtomic, '1000000'); // 0.015 XPX -> ceil -> 1 XPX
+    assert.strictEqual(plan.txPlan.transactions[1].amountWholeXpx, 1);
   });
 
   test('10. Candles & 24h Ticker computed cleanly from L1 trade history', () => {
@@ -610,7 +611,7 @@ async function testAsync(name, fn) {
     const attacker = sdk.Account.generateNewAccount(config.NETWORK_TYPE);
     const dl = sdk.Deadline.create();
 
-    const makeBundle = ({ anchorMosaics = [], repayRecipient = sponsor.address, repayXpx = 250_000, offerType = sdk.ExchangeOfferType.BUY_OFFER, boughtXpx = 10_000_000, outerFee = 200_000 }) => {
+    const makeBundle = ({ anchorMosaics = [], repayRecipient = sponsor.address, repayXpx = 1_000_000, offerType = sdk.ExchangeOfferType.BUY_OFFER, boughtXpx = 10_000_000, outerFee = 400_000 }) => {
       const t0 = sdk.TransferTransaction.create(dl, user.address, anchorMosaics, sdk.PlainMessage.create('SiriusDEX:GASLESS_SPONSOR'), config.NETWORK_TYPE, sdk.UInt64.fromUint(0));
       const t1 = sdk.ExchangeOfferTransaction.create(
         dl,
@@ -645,7 +646,7 @@ async function testAsync(name, fn) {
     });
     assert.strictEqual(validRes.approved, true);
     assert.strictEqual(validRes.quorumCount, 3);
-    assert.strictEqual(validRes.netSponsorSurplusAtomic, '50000');
+    assert.strictEqual(validRes.netSponsorSurplusAtomic, '600000');
 
     // Attack A: Draining Sponsor via anchor Transfer mosaics -> REJECTED!
     const drainRes = bft.verifyGaslessSponsorPolicy({
@@ -787,6 +788,51 @@ async function testAsync(name, fn) {
     });
     assert.strictEqual(drainReject.approved, false);
     assert.strictEqual(drainReject.code, 'FORBIDDEN_TX_TYPE');
+  });
+
+  test('24. Whole-integer XPX rounding: fees ceil (1.60 XPX -> 2 XPX), resting remainders round cleanly & dust skipped', () => {
+    assert.strictEqual(l1.roundUpWholeXpxAtomic(1_600_000n), 2_000_000n); // 1.60 XPX -> 2 XPX
+    assert.strictEqual(l1.roundUpWholeXpxAtomic(250_000n), 1_000_000n);   // 0.25 XPX -> 1 XPX
+    assert.strictEqual(l1.roundUpWholeXpxAtomic(2_000_000n), 2_000_000n); // 2.00 XPX -> 2 XPX
+    assert.strictEqual(l1.roundWholeXpxAtomic(12_400_000n), 12_000_000n);
+    assert.strictEqual(l1.roundWholeXpxAtomic(12_600_000n), 13_000_000n);
+    assert.strictEqual(l1.roundWholeXpxAtomic(300_000n, { allowZero: true }), 0n);
+
+    // Hybrid sweep with 1.60 XPX UI fee (100 bps on 160 XPX) -> rounds UP to 2 XPX!
+    const largeAsk = l1.normalizeRawL1Offer(
+      { owner: MAKER_A, amount: '800000', initialAmount: '800000', initialCost: '160000000', deadline: '99999999' },
+      l1.EXCHANGE_OFFER_TYPE.BUY_OFFER,
+      pairCfg,
+      100
+    );
+    const largeDepth = l1.aggregateOffersToDepth([], [largeAsk], pairCfg, 100);
+    const feePlan = l1.computeSweepPlan({
+      depthSnapshot: largeDepth,
+      pairCfg,
+      side: 'BUY',
+      orderType: 'MARKET',
+      baseAmountAtomic: 160_000_000n,
+      takerPublicKey: TAKER,
+      uiFeeBps: 100, // 1.00% of 160 XPX = 1.60 XPX -> must round UP to 2 XPX!
+      feeCollectorAddress: 'VC6KLHP44DWYCD76TRTWTESAVVPC64SNPB7ADL57',
+    });
+    assert.strictEqual(feePlan.ok, true);
+    assert.strictEqual(feePlan.uiFee.amountWholeXpx, 2);
+    assert.strictEqual(feePlan.uiFee.amountAtomic, '2000000');
+    assert.strictEqual(feePlan.summary.estimatedMaxFeeWholeXpx, 1);
+
+    // Resting Limit with fractional 15.6 XPX remainder rounds cleanly to 16 XPX (16_000_000n)
+    const restPlan = l1.computeSweepPlan({
+      depthSnapshot: depth,
+      pairCfg,
+      side: 'BUY',
+      orderType: 'LIMIT',
+      baseAmountAtomic: 15_600_000n,
+      limitPriceFloat: 0.0045,
+      takerPublicKey: TAKER,
+    });
+    assert.strictEqual(restPlan.ok, true);
+    assert.strictEqual(restPlan.remainderOffer.costXpxAtomic, '16000000');
   });
 
   console.log(`\n🎉 Native Sirius L1 Exchange Suite: ${passed} tests passed.\n`);
