@@ -454,30 +454,59 @@ async function getVerifiedBftOraclePrice(rawPair = 'xpx_usdt', options = {}) {
 }
 
 /**
- * Fat-Finger Guard: checks if a user's Limit price is dangerously worse than BFT Fair Price.
- * - BUY order worse = limitPrice ABOVE fairPrice (overpaying!)
- * - SELL order worse = limitPrice BELOW fairPrice (underselling!)
+ * Fat-Finger Guard: checks if a user's Limit price is dangerously worse than BOTH the live
+ * Sirius L1 Order Book Midpoint (when available) AND the 2-of-3 BFT Fair Price.
+ * - BUY order worse = limitPrice ABOVE reference price (overpaying!)
+ * - SELL order worse = limitPrice BELOW reference price (underselling!)
+ * Comparing against both avoids false alarms when Sirius L1 trades at a spread to external DEXes
+ * while still catching genuine typos (wrong decimals, 10x / 0.1x prices).
  */
 function checkFatFingerDeviation({ pair, side, limitPrice, bftOracle }) {
   const normSide = String(side || '').trim().toUpperCase();
   const lp = Number(limitPrice);
   const fair = Number(bftOracle?.markPrice || bftOracle?.fairPrice || 0);
-  if (!(lp > 0) || !(fair > 0) || (normSide !== 'BUY' && normSide !== 'SELL')) {
+  const l1Mid = Number(bftOracle?.l1MidPrice || 0);
+  if (!(lp > 0) || (!(fair > 0) && !(l1Mid > 0)) || (normSide !== 'BUY' && normSide !== 'SELL')) {
     return {
       isFatFinger: false,
       severity: 'none',
       deviationPct: 0,
       worsePct: 0,
-      fairPrice: fair || null,
+      fairPrice: l1Mid || fair || null,
+      referenceLabel: l1Mid > 0 ? 'Order Book Mid' : 'Fair Price',
       message: null,
     };
   }
 
-  const rawDiffPct = ((lp - fair) / fair) * 100;
-  // Positive `worsePct` means user is getting a WORSE execution than fair price
-  const worsePct = normSide === 'BUY' ? rawDiffPct : -rawDiffPct;
+  const calcWorse = (ref) => {
+    const raw = ((lp - ref) / ref) * 100;
+    return { raw, worse: normSide === 'BUY' ? raw : -raw };
+  };
+
+  let chosenRef = fair;
+  let chosenLabel = '2-of-3 BFT Fair Price';
+  let chosen = fair > 0 ? calcWorse(fair) : calcWorse(l1Mid);
+  if (l1Mid > 0 && fair > 0) {
+    const vsL1 = calcWorse(l1Mid);
+    const vsFair = calcWorse(fair);
+    if (vsL1.worse <= vsFair.worse) {
+      chosen = vsL1;
+      chosenRef = l1Mid;
+      chosenLabel = 'Sirius L1 Order Book Mid';
+    } else {
+      chosen = vsFair;
+      chosenRef = fair;
+      chosenLabel = '2-of-3 BFT Fair Price';
+    }
+  } else if (l1Mid > 0) {
+    chosen = calcWorse(l1Mid);
+    chosenRef = l1Mid;
+    chosenLabel = 'Sirius L1 Order Book Mid';
+  }
+
+  const worsePct = chosen.worse;
   const roundedWorse = Number(worsePct.toFixed(2));
-  const roundedAbs = Number(Math.abs(rawDiffPct).toFixed(2));
+  const roundedAbs = Number(Math.abs(chosen.raw).toFixed(2));
 
   if (worsePct >= FAT_FINGER_BLOCK_PCT) {
     bftMetrics.fatFingerWarningsIssued += 1;
@@ -486,9 +515,10 @@ function checkFatFingerDeviation({ pair, side, limitPrice, bftOracle }) {
       severity: 'block',
       deviationPct: roundedAbs,
       worsePct: roundedWorse,
-      fairPrice: fair,
+      fairPrice: chosenRef,
+      referenceLabel: chosenLabel,
       pair: nativeL1.sanitizePair(pair),
-      message: `EXTREME FAT-FINGER ALERT: Your ${normSide} price is ${roundedWorse}% worse than the 2-of-3 BFT Fair Price (${fair}). Please double-check your decimals before overriding.`,
+      message: `EXTREME FAT-FINGER ALERT: Your ${normSide} price is ${roundedWorse}% worse than the ${chosenLabel} (${chosenRef}). Please double-check your decimals before overriding.`,
     };
   }
   if (worsePct >= FAT_FINGER_WARN_PCT) {
@@ -498,9 +528,10 @@ function checkFatFingerDeviation({ pair, side, limitPrice, bftOracle }) {
       severity: 'warn',
       deviationPct: roundedAbs,
       worsePct: roundedWorse,
-      fairPrice: fair,
+      fairPrice: chosenRef,
+      referenceLabel: chosenLabel,
       pair: nativeL1.sanitizePair(pair),
-      message: `Fat-Finger Protection: Your ${normSide} price is ${roundedWorse}% worse than the 2-of-3 BFT Fair Price (${fair}).`,
+      message: `Fat-Finger Protection: Your ${normSide} price is ${roundedWorse}% worse than the ${chosenLabel} (${chosenRef}).`,
     };
   }
 
@@ -509,7 +540,8 @@ function checkFatFingerDeviation({ pair, side, limitPrice, bftOracle }) {
     severity: 'none',
     deviationPct: roundedAbs,
     worsePct: roundedWorse,
-    fairPrice: fair,
+    fairPrice: chosenRef,
+    referenceLabel: chosenLabel,
     message: null,
   };
 }
@@ -530,7 +562,7 @@ function getFeeSponsorAccount(overrideAccount = null) {
     return cachedSponsorAccount;
   }
 
-  // Fallback on Testnet 2: dedicated fee_collector_account.json (1-of-1 hot fee float)
+  // Fallback on Testnet 2: dedicated fee_collector_account.json or treasury account
   const candidates = [config.FEE_COLLECTOR_FILE, config.TREASURY_KEY_FILE].filter(Boolean);
   for (const filePath of candidates) {
     try {
@@ -540,6 +572,18 @@ function getFeeSponsorAccount(overrideAccount = null) {
           cachedSponsorAccount = Account.createFromPrivateKey(parsed.privateKey, config.NETWORK_TYPE, 1);
           return cachedSponsorAccount;
         }
+      }
+    } catch (_) {}
+  }
+
+  // Cloud / Render Testnet 2 fallback: use env-configured Testnet 2 treasury account
+  if (config.NETWORK_TYPE === 168) {
+    try {
+      const l1Client = require('./testnet2_client');
+      const tr = l1Client.getOrInitTreasuryAccount && l1Client.getOrInitTreasuryAccount();
+      if (tr && tr.privateKey) {
+        cachedSponsorAccount = tr;
+        return cachedSponsorAccount;
       }
     } catch (_) {}
   }

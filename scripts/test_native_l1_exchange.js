@@ -601,6 +601,18 @@ async function testAsync(name, fn) {
     // Buying 20% BELOW fair price is a great deal (passive resting bid), NOT a fat-finger!
     const cheapBid = bft.checkFatFingerDeviation({ pair: 'xpx_usdt', side: 'BUY', limitPrice: 0.000060, bftOracle: oracle });
     assert.strictEqual(cheapBid.isFatFinger, false);
+
+    // When external PancakeSwap Fair Price (0.000091) diverges from live Sirius L1 Order Book Mid (0.000076),
+    // selling at the live L1 Book Mid (0.000076) must NOT trigger a false-positive Fat-Finger warning!
+    const divergedOracle = { markPrice: 0.000091, l1MidPrice: 0.000076 };
+    const bookPriceSell = bft.checkFatFingerDeviation({ pair: 'xpx_usdt', side: 'SELL', limitPrice: 0.000076, bftOracle: divergedOracle });
+    assert.strictEqual(bookPriceSell.isFatFinger, false);
+    assert.strictEqual(bookPriceSell.severity, 'none');
+
+    // Genuine decimal typo (0.0000076 = 90% below L1 Book Mid AND 91.6% below PancakeSwap) MUST still block!
+    const typoSell = bft.checkFatFingerDeviation({ pair: 'xpx_usdt', side: 'SELL', limitPrice: 0.0000076, bftOracle: divergedOracle });
+    assert.strictEqual(typoSell.isFatFinger, true);
+    assert.strictEqual(typoSell.severity, 'block');
   });
 
   test('21. Pillar 3: Gasless 0-XPX Fee Sponsor BFT policy approves valid 3-tx bundle & rejects attacks', () => {
