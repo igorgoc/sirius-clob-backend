@@ -1,0 +1,317 @@
+#!/usr/bin/env node
+/**
+ * Comprehensive Automated Security & Integration Test Suite for the
+ * World-Class BSC <-> Sirius L1 Bridge (BNB & USDT).
+ */
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const Database = require('better-sqlite3');
+const { ethers } = require('ethers');
+
+const clobDb = require('../dashboard/clob_db');
+const bridge = require('../dashboard/bsc_bridge_quorum');
+const watchtower = require('../dashboard/bridge_watchtower');
+const { buildPermanentWrappedMosaicTx } = require('./setup_bridge_mosaics');
+const sdk = require('tsjs-xpx-chain-sdk');
+
+let passed = 0;
+async function test(name, fn) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  ✅ ${name}`);
+  } catch (err) {
+    console.error(`  ❌ ${name}`);
+    console.error(err);
+    process.exit(1);
+  }
+}
+
+function createTempDb() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-bridge-test-'));
+  const dbPath = path.join(dir, 'bridge_test.db');
+  return clobDb.getDb(dbPath);
+}
+
+(async () => {
+  console.log('\n🌉 Running World-Class BSC <-> Sirius Bridge Test Suite...\n');
+
+  const VALID_TESTNET_SIRIUS = 'VB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F5WLG4XE';
+  const VALID_MAINNET_SIRIUS = 'XB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F537V4JZ';
+  const SAMPLE_VAULT = '0x1111111111111111111111111111111111111111';
+  const SAMPLE_FACTORY = '0x2222222222222222222222222222222222222222';
+  const SAMPLE_BSC_USER = ethers.getAddress('0x71c8363837918a02b9131939994522411a8373b0');
+
+  const baseCfg = {
+    ...bridge.getActiveBridgeConfig(),
+    vaultAddress: SAMPLE_VAULT,
+    factoryAddress: SAMPLE_FACTORY,
+    contractsDeployed: true,
+    ready: true,
+  };
+
+  await test('1. Address & memo validation enforces strict network prefix & EVM checksum', () => {
+    assert.strictEqual(bridge.validateSiriusAddress(VALID_TESTNET_SIRIUS, 168).valid, true);
+    assert.strictEqual(bridge.validateSiriusAddress(VALID_MAINNET_SIRIUS, 168).valid, false);
+    assert.strictEqual(bridge.validateSiriusAddress(VALID_MAINNET_SIRIUS, 184).valid, true);
+    assert.strictEqual(bridge.validateSiriusAddress('VB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F5WLG4XX', 168).valid, false, 'Bad checksum must fail');
+
+    assert.strictEqual(bridge.parseBscWithdrawMemo(`BSC:${SAMPLE_BSC_USER}`).valid, true);
+    assert.strictEqual(bridge.parseBscWithdrawMemo('BSC:0x0000000000000000000000000000000000000000').valid, false);
+    assert.strictEqual(bridge.parseBscWithdrawMemo('hello world').valid, false);
+  });
+
+  await test('2. Keyless CREATE2 personal deposit address is deterministic and network-isolated', () => {
+    const a1 = bridge.computePersonalDepositAddress(VALID_TESTNET_SIRIUS, baseCfg);
+    const a2 = bridge.computePersonalDepositAddress(VALID_TESTNET_SIRIUS, baseCfg);
+    assert.strictEqual(a1.mode, 'create2_keyless_forwarder');
+    assert.ok(ethers.isAddress(a1.depositAddress));
+    assert.strictEqual(a1.depositAddress, a2.depositAddress);
+    assert.throws(() => bridge.computePersonalDepositAddress(VALID_MAINNET_SIRIUS, baseCfg));
+  });
+
+  await test('3. Withdrawal fee quoting enforces minFee, 0.15% bps ceiling & single-tx caps', () => {
+    // 100 USDT: 0.15% = 0.15 USDT < $1.00 min => fee = $1.00, net = $99.00
+    const q1 = bridge.quoteWithdrawal({ token: 'USDT', amount: '100', overrideConfig: baseCfg });
+    assert.strictEqual(q1.ok, true);
+    assert.strictEqual(q1.feeFloat, 1);
+    assert.strictEqual(q1.netFloat, 99);
+    assert.strictEqual(BigInt(q1.grossWei) % bridge.BSC_TO_SIRIUS_SCALE, 0n);
+
+    // 1000 USDT: 0.15% = $1.50 > $1.00 min => fee = $1.50, net = $998.50
+    const q2 = bridge.quoteWithdrawal({ token: 'USDT', amount: '1000', overrideConfig: baseCfg });
+    assert.strictEqual(q2.ok, true);
+    assert.strictEqual(q2.feeFloat, 1.5);
+    assert.strictEqual(q2.netFloat, 998.5);
+
+    // 0.5 BNB: 0.15% = 0.00075 < 0.002 min => fee = 0.002 BNB, net = 0.498 BNB
+    const q3 = bridge.quoteWithdrawal({ token: 'BNB', amount: '0.5', overrideConfig: baseCfg });
+    assert.strictEqual(q3.ok, true);
+    assert.strictEqual(q3.feeFloat, 0.002);
+    assert.strictEqual(q3.netFloat, 0.498);
+
+    // Below minimum rejected
+    const qLow = bridge.quoteWithdrawal({ token: 'USDT', amount: '2', overrideConfig: baseCfg });
+    assert.strictEqual(qLow.ok, false);
+    assert.strictEqual(qLow.code, 'BELOW_MIN_WITHDRAW');
+
+    // Above single cap rejected
+    const qHigh = bridge.quoteWithdrawal({ token: 'USDT', amount: '5000', overrideConfig: baseCfg });
+    assert.strictEqual(qHigh.ok, false);
+    assert.strictEqual(qHigh.code, 'EXCEEDS_SINGLE_CAP');
+  });
+
+  await test('4. 2-of-3 EVM Validator EIP-712 quorum produces ascending-sorted verified signatures', async () => {
+    const siriusHash = 'A'.repeat(64);
+    const quorum = await bridge.signWithdrawalQuorum(
+      {
+        siriusTxHash: siriusHash,
+        token: 'USDT',
+        recipient: SAMPLE_BSC_USER,
+        amountWei: ethers.parseEther('100').toString(),
+        feeWei: ethers.parseEther('1').toString(),
+      },
+      { overrideConfig: baseCfg }
+    );
+    assert.strictEqual(quorum.ok, true);
+    assert.strictEqual(quorum.quorumCount, 3);
+    assert.strictEqual(quorum.threshold, 2);
+    // Verify strictly ascending signer order (required by SiriusBridgeVault.sol)
+    for (let i = 1; i < quorum.signers.length; i++) {
+      assert.ok(
+        quorum.signers[i - 1].address.toLowerCase() < quorum.signers[i].address.toLowerCase(),
+        'Validator signatures must be strictly sorted ascending'
+      );
+    }
+    // Re-verify each signature against EIP-712 domain
+    const typedValue = {
+      siriusTxHash: quorum.value.siriusTxHash,
+      token: quorum.value.token,
+      recipient: quorum.value.recipient,
+      amountWei: BigInt(quorum.value.amountWei),
+      feeWei: BigInt(quorum.value.feeWei),
+      deadline: BigInt(quorum.value.deadline),
+    };
+    for (let i = 0; i < quorum.signatures.length; i++) {
+      const rec = ethers.verifyTypedData(quorum.domain, bridge.WITHDRAW_EIP712_TYPES, typedValue, quorum.signatures[i]);
+      assert.strictEqual(rec.toLowerCase(), quorum.signers[i].address.toLowerCase());
+    }
+  });
+
+  await test('5. Full Sirius burn -> SQLite forward-only state machine -> 2-of-3 EIP-712 self-claim proof', async () => {
+    const db = createTempDb();
+    const senderAcc = sdk.Account.generateNewAccount(168);
+    const fakeSiriusTxHash = 'B1C2D3E4'.repeat(8);
+    const usdtId = baseCfg.tokens.USDT.siriusMosaicId;
+    const mockSiriusTx = {
+      meta: { height: [9590000, 0], hash: fakeSiriusTxHash },
+      transaction: {
+        type: 16724,
+        signer: senderAcc.publicKey,
+        recipient: baseCfg.siriusBridgeAddress,
+        mosaics: [{ id: usdtId, amount: '250000000' }], // 250 wUSDT
+        message: { type: 0, payload: Buffer.from(`BSC:${SAMPLE_BSC_USER}`, 'utf8').toString('hex') },
+      },
+    };
+
+    // (a) Before 2 confirmations -> CONFIRMING, no proof yet
+    const early = await bridge.processSiriusWithdrawalTx(fakeSiriusTxHash, {
+      overrideSiriusTx: mockSiriusTx,
+      overrideChainHeight: 9590000, // 1 confirmation (< 2)
+      overrideConfig: baseCfg,
+      customDb: db,
+    });
+    assert.strictEqual(early.ok, true);
+    assert.strictEqual(early.finalConfirmed, false);
+    assert.strictEqual(early.transfer.status, 'CONFIRMING');
+    assert.strictEqual(early.proof, null);
+
+    // (b) After >=2 confirmations -> BURNED -> QUORUM_SIGNED with self-claimable proof!
+    const ready = await bridge.processSiriusWithdrawalTx(fakeSiriusTxHash, {
+      overrideSiriusTx: mockSiriusTx,
+      overrideChainHeight: 9590005, // 6 confirmations
+      overrideConfig: baseCfg,
+      customDb: db,
+    });
+    assert.strictEqual(ready.ok, true);
+    assert.strictEqual(ready.finalConfirmed, true);
+    assert.strictEqual(ready.transfer.status, 'QUORUM_SIGNED');
+    assert.strictEqual(ready.proof.quorumCount, 3);
+
+    // (c) Self-claim proof lookup works cleanly
+    const claim = bridge.getWithdrawalClaimProof(fakeSiriusTxHash, db);
+    assert.strictEqual(claim.ok, true);
+    assert.strictEqual(claim.canSelfClaim, true);
+    assert.strictEqual(claim.proof.netPayoutWei, ethers.parseEther('249').toString());
+
+    // (d) Mark COMPLETED and verify backward transition is strictly rejected!
+    clobDb.upsertBridgeTransfer(
+      {
+        transferId: `OUT:${fakeSiriusTxHash}`,
+        direction: 'SIRIUS_TO_BSC',
+        networkEnv: 'testnet2',
+        token: 'USDT',
+        amountAtomic: '250000000',
+        amountWei: ethers.parseEther('250').toString(),
+        feeWei: ethers.parseEther('1').toString(),
+        netPayoutWei: ethers.parseEther('249').toString(),
+        sourceTxHash: fakeSiriusTxHash,
+        destAddress: SAMPLE_BSC_USER,
+        destTxHash: '0x' + 'f'.repeat(64),
+        status: 'COMPLETED',
+      },
+      db
+    );
+    assert.throws(() => {
+      clobDb.upsertBridgeTransfer(
+        {
+          transferId: `OUT:${fakeSiriusTxHash}`,
+          direction: 'SIRIUS_TO_BSC',
+          networkEnv: 'testnet2',
+          token: 'USDT',
+          amountAtomic: '250000000',
+          amountWei: ethers.parseEther('250').toString(),
+          feeWei: ethers.parseEther('1').toString(),
+          netPayoutWei: ethers.parseEther('249').toString(),
+          sourceTxHash: fakeSiriusTxHash,
+          destAddress: SAMPLE_BSC_USER,
+          status: 'CONFIRMING',
+        },
+        db
+      );
+    }, /Cannot mutate COMPLETED/);
+    db.close();
+  });
+
+  await test('6. Proof-of-Reserves Watchtower detects 1 micro-unit deficit and halts validator quorum', async () => {
+    bridge.setBridgeCircuitBreaker(false);
+    const okEval = watchtower.evaluateSolvency({ bscReserveAtomic: 500_000_000n, siriusCirculatingAtomic: 500_000_000n });
+    assert.strictEqual(okEval.solvent, true);
+    assert.strictEqual(okEval.coveragePct, 100);
+
+    // 1 micro-unit deficit (499.999999 vs 500.000000) MUST flag insolvent!
+    const badEval = watchtower.evaluateSolvency({ bscReserveAtomic: 499_999_999n, siriusCirculatingAtomic: 500_000_000n });
+    assert.strictEqual(badEval.solvent, false);
+    assert.strictEqual(badEval.surplusAtomic, '-1');
+
+    // Simulate deficit via Watchtower and confirm bridgeCircuitBreaker trips immediately
+    const db = createTempDb();
+    const fakeVaultProvider = {
+      call: async () => {
+        const iface = new ethers.Interface(bridge.BRIDGE_ABI.vaultAbi);
+        // Return 100 USDT reserve while Sirius has 101 USDT supply!
+        return iface.encodeFunctionResult('getReserveSnapshot', [
+          ethers.parseEther('100'),
+          0n,
+          ethers.parseEther('100'),
+          100_000_000n,
+          ethers.parseEther('5000'),
+          false,
+        ]);
+      },
+    };
+    const report = await watchtower.runReservesAudit({
+      overrideConfig: baseCfg,
+      overrideBscProvider: fakeVaultProvider,
+      overrideSiriusSupply: { USDT: 101_000_000n, BNB: 100_000_000n },
+      autoPauseOnDeficit: true,
+      customDb: db,
+    });
+    assert.strictEqual(report.allSolvent, false);
+    assert.strictEqual(bridge.getBridgeCircuitBreakerStatus().tripped, true);
+
+    // While circuit breaker is tripped, signWithdrawalQuorum MUST refuse to sign!
+    const halted = await bridge.signWithdrawalQuorum(
+      {
+        siriusTxHash: 'C'.repeat(64),
+        token: 'USDT',
+        recipient: SAMPLE_BSC_USER,
+        amountWei: ethers.parseEther('50').toString(),
+        feeWei: ethers.parseEther('1').toString(),
+      },
+      { overrideConfig: baseCfg }
+    );
+    assert.strictEqual(halted.ok, false);
+    assert.strictEqual(halted.code, 'CIRCUIT_BREAKER_TRIPPED');
+
+    // Reset circuit breaker for clean exit
+    bridge.setBridgeCircuitBreaker(false);
+    db.close();
+  });
+
+  await test('7. Mainnet fail-closed guard blocks bridge & setup_bridge_mosaics creates permanent 6-dec mosaics', () => {
+    const fakeMainnetCfg = {
+      ...baseCfg,
+      isMainnet: true,
+      networkEnv: 'mainnet',
+      bscChainId: 56,
+      siriusNetworkType: 184,
+      siriusPrefix: 'X',
+      ready: false,
+    };
+    const blocked = bridge.buildSiriusWithdrawInstruction({
+      token: 'USDT',
+      amount: '50',
+      bscRecipient: SAMPLE_BSC_USER,
+      overrideConfig: fakeMainnetCfg,
+    });
+    assert.strictEqual(blocked.ok, false);
+    assert.strictEqual(blocked.code, 'MAINNET_BRIDGE_DISABLED');
+
+    const issuer = sdk.Account.generateNewAccount(184);
+    const m = buildPermanentWrappedMosaicTx({
+      issuerPublicAccount: issuer.publicAccount,
+      networkType: 184,
+      label: 'wUSDT',
+    });
+    assert.ok(/^[0-9A-F]{16}$/.test(m.mosaicIdHex));
+    assert.strictEqual(m.defTx.mosaicProperties.divisibility, 6);
+    assert.strictEqual(m.defTx.mosaicProperties.supplyMutable, true);
+    assert.strictEqual(m.defTx.mosaicProperties.transferable, true);
+    assert.strictEqual(m.defTx.mosaicProperties.duration.compact(), 0);
+  });
+
+  console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
+})();

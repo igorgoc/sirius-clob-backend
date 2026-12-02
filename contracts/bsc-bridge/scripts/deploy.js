@@ -1,0 +1,152 @@
+const fs = require("fs");
+const path = require("path");
+const { ethers, network } = require("hardhat");
+
+const NETWORK_DEFAULTS = {
+  bscTestnet: {
+    chainId: 97,
+    siriusPrefix: "V",
+    usdtAddress: process.env.BSC_TESTNET_USDT_CONTRACT || "0x337610d27c682E347C9cD60BD4b3b107C9d34dDd",
+    bnb: {
+      minDepositWei: ethers.parseEther("0.01"),
+      maxSingleWithdrawWei: ethers.parseEther("10"),
+      maxDailyWithdrawWei: ethers.parseEther("50"),
+      minFeeWei: ethers.parseEther("0.002"),
+      feeBps: 15, // 0.15%
+    },
+    usdt: {
+      minDepositWei: ethers.parseEther("10"),
+      maxSingleWithdrawWei: ethers.parseEther("1000"),
+      maxDailyWithdrawWei: ethers.parseEther("5000"),
+      minFeeWei: ethers.parseEther("1"),
+      feeBps: 15, // 0.15%
+    },
+  },
+  bscMainnet: {
+    chainId: 56,
+    siriusPrefix: "X",
+    usdtAddress: process.env.BSC_MAINNET_USDT_CONTRACT || "0x55d398326f99059fF775485246999027B3197955",
+    bnb: {
+      minDepositWei: ethers.parseEther("0.01"),
+      maxSingleWithdrawWei: ethers.parseEther("1"),     // Conservative canary cap
+      maxDailyWithdrawWei: ethers.parseEther("5"),      // Conservative canary cap
+      minFeeWei: ethers.parseEther("0.002"),
+      feeBps: 15,
+    },
+    usdt: {
+      minDepositWei: ethers.parseEther("10"),
+      maxSingleWithdrawWei: ethers.parseEther("500"),   // Conservative canary cap
+      maxDailyWithdrawWei: ethers.parseEther("2000"),   // Conservative canary cap
+      minFeeWei: ethers.parseEther("1"),
+      feeBps: 15,
+    },
+  },
+};
+
+async function main() {
+  const [deployer] = await ethers.getSigners();
+  const netName = network.name;
+  const preset = NETWORK_DEFAULTS[netName] || NETWORK_DEFAULTS.bscTestnet;
+  const isMainnet = netName === "bscMainnet" || Number((await ethers.provider.getNetwork()).chainId) === 56;
+
+  const admin = process.env.BSC_BRIDGE_ADMIN_ADDRESS || (isMainnet ? "" : deployer.address);
+  const guardian = process.env.BSC_BRIDGE_GUARDIAN_ADDRESS || (isMainnet ? "" : deployer.address);
+  const rawValidators = String(process.env.BSC_BRIDGE_VALIDATORS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const threshold = Number(process.env.BSC_BRIDGE_THRESHOLD || 2);
+
+  if (isMainnet) {
+    if (!ethers.isAddress(admin) || !ethers.isAddress(guardian)) {
+      throw new Error("FAIL-CLOSED ON MAINNET: BSC_BRIDGE_ADMIN_ADDRESS (Gnosis Safe/Timelock) and BSC_BRIDGE_GUARDIAN_ADDRESS are required");
+    }
+    if (rawValidators.length < 3 || threshold < 2) {
+      throw new Error("FAIL-CLOSED ON MAINNET: at least 3 distinct BSC_BRIDGE_VALIDATORS and BSC_BRIDGE_THRESHOLD >= 2 are required");
+    }
+    if (admin.toLowerCase() === deployer.address.toLowerCase()) {
+      throw new Error("FAIL-CLOSED ON MAINNET: admin must be a Gnosis Safe / Timelock, not the hot deployer EOA");
+    }
+  }
+
+  const validators = rawValidators.length > 0 ? rawValidators : [deployer.address];
+  const activeThreshold = rawValidators.length > 0 ? threshold : 1;
+  const prefixByte = ethers.toUtf8Bytes(preset.siriusPrefix);
+
+  console.log(`\n🚀 Deploying SiriusBridgeVault + DepositForwarderFactory on ${netName} (chainId=${preset.chainId})...`);
+  console.log(`   Deployer:   ${deployer.address}`);
+  console.log(`   Admin:      ${admin}`);
+  console.log(`   Guardian:   ${guardian}`);
+  console.log(`   Prefix:     ${preset.siriusPrefix}`);
+  console.log(`   Validators: ${validators.join(", ")} (threshold ${activeThreshold}/${validators.length})`);
+
+  const Vault = await ethers.getContractFactory("SiriusBridgeVault");
+  // Deploy with deployer temporarily as admin ONLY if we need to call configureToken before handing off
+  const deployAdmin = isMainnet ? deployer.address : admin;
+  const vault = await Vault.deploy(deployAdmin, guardian, prefixByte, validators, activeThreshold);
+  await vault.waitForDeployment();
+  const vaultAddr = await vault.getAddress();
+
+  const Factory = await ethers.getContractFactory("DepositForwarderFactory");
+  const factory = await Factory.deploy(vaultAddr);
+  await factory.waitForDeployment();
+  const factoryAddr = await factory.getAddress();
+
+  // Configure native BNB (address(0)) & BEP-20 USDT
+  const tx1 = await vault.configureToken(
+    ethers.ZeroAddress,
+    true,
+    preset.bnb.minDepositWei,
+    preset.bnb.maxSingleWithdrawWei,
+    preset.bnb.maxDailyWithdrawWei,
+    preset.bnb.minFeeWei,
+    preset.bnb.feeBps
+  );
+  await tx1.wait();
+
+  const tx2 = await vault.configureToken(
+    preset.usdtAddress,
+    true,
+    preset.usdt.minDepositWei,
+    preset.usdt.maxSingleWithdrawWei,
+    preset.usdt.maxDailyWithdrawWei,
+    preset.usdt.minFeeWei,
+    preset.usdt.feeBps
+  );
+  await tx2.wait();
+
+  // On Mainnet, hand off DEFAULT_ADMIN_ROLE to Gnosis Safe / Timelock and renounce hot deployer admin
+  if (isMainnet) {
+    const ADMIN_ROLE = await vault.DEFAULT_ADMIN_ROLE();
+    const GUARDIAN_ROLE = await vault.GUARDIAN_ROLE();
+    await (await vault.grantRole(ADMIN_ROLE, admin)).wait();
+    await (await vault.grantRole(GUARDIAN_ROLE, admin)).wait();
+    await (await vault.renounceRole(GUARDIAN_ROLE, deployer.address)).wait();
+    await (await vault.renounceRole(ADMIN_ROLE, deployer.address)).wait();
+    console.log(`   🔐 Admin handed off to ${admin} and renounced from deployer!`);
+  }
+
+  const outDir = path.join(__dirname, "..", "deployments");
+  fs.mkdirSync(outDir, { recursive: true });
+  const manifest = {
+    network: netName,
+    chainId: preset.chainId,
+    siriusAddressPrefix: preset.siriusPrefix,
+    vaultAddress: vaultAddr,
+    factoryAddress: factoryAddr,
+    usdtAddress: preset.usdtAddress,
+    admin,
+    guardian,
+    validators,
+    threshold: activeThreshold,
+    deployedAt: new Date().toISOString(),
+  };
+  const outPath = path.join(outDir, `${netName}.json`);
+  fs.writeFileSync(outPath, JSON.stringify(manifest, null, 2));
+  console.log(`\n✅ Deployed!\n   Vault:   ${vaultAddr}\n   Factory: ${factoryAddr}\n   Saved:   ${outPath}\n`);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

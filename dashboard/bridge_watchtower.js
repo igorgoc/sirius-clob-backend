@@ -1,0 +1,242 @@
+/**
+ * Continuous Proof-of-Reserves Watchtower & Auto-Pause Guardian
+ *
+ * Audits the 1:1 solvency invariant every 60 seconds:
+ *   BSC Vault Backing Reserve (BNB & USDT) >= Sirius L1 Circulating Supply (wBNB & wUSDT)
+ *
+ * If undercollateralized by even 1 micro-unit (0.000001):
+ *   1. Immediately trips local bridge circuit breaker (halts all validator signing).
+ *   2. If BSC_BRIDGE_GUARDIAN_PK is configured and vault is unpaused, broadcasts vault.pause() on BSC.
+ *   3. Persists audit trail in SQLite (`bridge_reserves_log`).
+ */
+const { ethers } = require('ethers');
+const l1Client = require('./testnet2_client');
+const clobDb = require('./clob_db');
+const bridgeQuorum = require('./bsc_bridge_quorum');
+
+const WATCHTOWER_INTERVAL_MS = Number(process.env.BRIDGE_WATCHTOWER_INTERVAL_MS || 60_000);
+let watchtowerTimer = null;
+let lastReport = null;
+
+function u64DtoToBigInt(dto) {
+  if (typeof dto === 'bigint') return dto;
+  if (typeof dto === 'number') return BigInt(Math.trunc(dto));
+  if (typeof dto === 'string') return BigInt(dto);
+  if (Array.isArray(dto) && dto.length === 2) {
+    return (BigInt(dto[1] >>> 0) << 32n) | BigInt(dto[0] >>> 0);
+  }
+  return 0n;
+}
+
+async function fetchSiriusMosaicSupplyAtomic(mosaicIdHex) {
+  const cleanId = String(mosaicIdHex || '').replace(/^0x/i, '').trim().toUpperCase();
+  if (!/^[0-9A-F]{16}$/.test(cleanId)) return null;
+  try {
+    const resp = await l1Client.withNodeFailover(async (_, nodeUrl) => {
+      return await l1Client.fetchJson(`${nodeUrl}/mosaic/${cleanId}`, 5000);
+    });
+    const supply = u64DtoToBigInt(resp?.mosaic?.supply);
+    return supply;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function fetchBscVaultReserveAtomic(cfg, tokenAddress, overrideProvider = null) {
+  if (!ethers.isAddress(cfg.vaultAddress)) return null;
+  const run = async (provider) => {
+    const vault = new ethers.Contract(cfg.vaultAddress, bridgeQuorum.BRIDGE_ABI.vaultAbi, provider);
+    const snap = await vault.getReserveSnapshot(tokenAddress);
+    return {
+      totalBalanceWei: BigInt(snap.totalBalanceWei ?? snap[0]),
+      accruedFeesWei: BigInt(snap.accruedFeesWei ?? snap[1]),
+      backingReserveWei: BigInt(snap.backingReserveWei ?? snap[2]),
+      backingReserveSiriusAtomic: BigInt(snap.backingReserveSiriusAtomic ?? snap[3]),
+      remainingDailyCapWei: BigInt(snap.remainingDailyCapWei ?? snap[4]),
+      isPaused: Boolean(snap.isPaused ?? snap[5]),
+    };
+  };
+  if (overrideProvider) return await run(overrideProvider);
+  for (const url of cfg.bscRpcUrls) {
+    try {
+      const provider = new ethers.JsonRpcProvider(url, cfg.bscChainId, { staticNetwork: true });
+      return await run(provider);
+    } catch (_) {}
+  }
+  return null;
+}
+
+/**
+ * Pure solvency evaluator (unit-testable without network calls).
+ */
+function evaluateSolvency({ bscReserveAtomic, siriusCirculatingAtomic }) {
+  const bsc = BigInt(bscReserveAtomic);
+  const sir = BigInt(siriusCirculatingAtomic);
+  const surplusAtomic = bsc - sir;
+  const solvent = surplusAtomic >= 0n;
+  const coverageRatio =
+    sir === 0n ? (bsc >= 0n ? 1.0 : 0.0) : Number((bsc * 10_000n) / sir) / 10_000;
+  return {
+    solvent,
+    bscReserveAtomic: bsc.toString(),
+    siriusCirculatingAtomic: sir.toString(),
+    surplusAtomic: surplusAtomic.toString(),
+    bscReserveFloat: Number(bsc) / 1e6,
+    siriusCirculatingFloat: Number(sir) / 1e6,
+    surplusFloat: Number(surplusAtomic) / 1e6,
+    coveragePct: Number((coverageRatio * 100).toFixed(2)),
+  };
+}
+
+async function runReservesAudit({
+  overrideConfig = null,
+  overrideBscProvider = null,
+  overrideSiriusSupply = null,
+  autoPauseOnDeficit = true,
+  customDb = null,
+} = {}) {
+  const cfg = overrideConfig || bridgeQuorum.getActiveBridgeConfig();
+  const checkedAt = Date.now();
+  const assets = {};
+  let allSolvent = true;
+  let anyPausedOnBsc = false;
+  let bscVaultReachable = false;
+
+  for (const sym of ['USDT', 'BNB']) {
+    const tok = cfg.tokens[sym];
+    const [siriusSupply, bscSnap] = await Promise.all([
+      overrideSiriusSupply && overrideSiriusSupply[sym] !== undefined
+        ? Promise.resolve(BigInt(overrideSiriusSupply[sym]))
+        : fetchSiriusMosaicSupplyAtomic(tok.siriusMosaicId),
+      fetchBscVaultReserveAtomic(cfg, tok.bscTokenAddress, overrideBscProvider),
+    ]);
+
+    if (bscSnap) {
+      bscVaultReachable = true;
+      if (bscSnap.isPaused) anyPausedOnBsc = true;
+    }
+
+    if (bscSnap && siriusSupply !== null) {
+      const ev = evaluateSolvency({
+        bscReserveAtomic: bscSnap.backingReserveSiriusAtomic,
+        siriusCirculatingAtomic: siriusSupply,
+      });
+      if (!ev.solvent) allSolvent = false;
+      assets[sym] = {
+        ...ev,
+        status: ev.solvent ? 'BACKED_1_TO_1' : 'DEFICIT_ALERT',
+        remainingDailyCapFloat: Number(bscSnap.remainingDailyCapWei / bridgeQuorum.BSC_TO_SIRIUS_SCALE) / 1e6,
+        bscPaused: bscSnap.isPaused,
+        bscTokenAddress: tok.bscTokenAddress,
+        siriusMosaicId: tok.siriusMosaicId,
+      };
+    } else {
+      assets[sym] = {
+        solvent: null,
+        status: !cfg.contractsDeployed ? 'AWAITING_VAULT_DEPLOYMENT' : 'RPC_UNAVAILABLE',
+        bscReserveFloat: bscSnap ? Number(bscSnap.backingReserveSiriusAtomic) / 1e6 : null,
+        siriusCirculatingFloat: siriusSupply !== null ? Number(siriusSupply) / 1e6 : null,
+        bscTokenAddress: tok.bscTokenAddress,
+        siriusMosaicId: tok.siriusMosaicId,
+      };
+    }
+  }
+
+  const anyDataMissing = Object.values(assets).some((a) => a.solvent === null);
+  const confirmedSolvent = bscVaultReachable && !anyDataMissing && allSolvent;
+
+  let autoPauseTxHash = null;
+  if (bscVaultReachable && (!allSolvent || (cfg.isMainnet && anyDataMissing)) && autoPauseOnDeficit) {
+    const reason = !allSolvent
+      ? `Proof-of-Reserves deficit detected on ${cfg.networkEnv} — halting bridge`
+      : `Proof-of-Reserves supply telemetry unavailable on ${cfg.networkEnv} — fail-closed halt`;
+    bridgeQuorum.setBridgeCircuitBreaker(true, reason);
+    console.error(`[Watchtower] 🚨 ${reason}`);
+
+    // Only call on-chain pause() automatically on confirmed deficit (not transient RPC glitch), unless Mainnet deficit
+    const guardianPk = String(process.env.BSC_BRIDGE_GUARDIAN_PK || '').trim();
+    if (!allSolvent && guardianPk && !anyPausedOnBsc && ethers.isAddress(cfg.vaultAddress)) {
+      try {
+        const provider =
+          overrideBscProvider ||
+          new ethers.JsonRpcProvider(cfg.bscRpcUrls[0], cfg.bscChainId, { staticNetwork: true });
+        const wallet = new ethers.Wallet(guardianPk.startsWith('0x') ? guardianPk : `0x${guardianPk}`, provider);
+        const vault = new ethers.Contract(cfg.vaultAddress, bridgeQuorum.BRIDGE_ABI.vaultAbi, wallet);
+        const tx = await vault.pause();
+        const rec = await tx.wait();
+        autoPauseTxHash = rec.hash;
+        anyPausedOnBsc = true;
+        console.error(`[Watchtower] 🛑 On-chain vault.pause() confirmed: ${autoPauseTxHash}`);
+      } catch (err) {
+        console.error('[Watchtower] Failed to broadcast on-chain pause():', err.message);
+      }
+    }
+  }
+
+  const report = {
+    ok: true,
+    checkedAt,
+    checkedAtIso: new Date(checkedAt).toISOString(),
+    networkEnv: cfg.networkEnv,
+    bscChainId: cfg.bscChainId,
+    bscNetworkName: cfg.bscNetworkName,
+    vaultAddress: cfg.vaultAddress || null,
+    factoryAddress: cfg.factoryAddress || null,
+    siriusBridgeAddress: cfg.siriusBridgeAddress || null,
+    bscExplorerUrl: cfg.vaultAddress ? `${cfg.bscExplorerBase}/address/${cfg.vaultAddress}` : null,
+    siriusExplorerUrl: cfg.siriusBridgeAddress ? `${cfg.siriusExplorerBase}/account/${cfg.siriusBridgeAddress}` : null,
+    contractsDeployed: cfg.contractsDeployed,
+    bscVaultReachable,
+    allSolvent: bscVaultReachable && !anyDataMissing ? allSolvent : null,
+    pausedOnBsc: anyPausedOnBsc,
+    circuitBreaker: bridgeQuorum.getBridgeCircuitBreakerStatus(),
+    autoPauseTxHash,
+    assets,
+  };
+
+  lastReport = report;
+  try {
+    clobDb.recordBridgeReserveSnapshot(
+      {
+        networkEnv: cfg.networkEnv,
+        solvent: confirmedSolvent,
+        pausedOnBsc: anyPausedOnBsc,
+        snapshot: report,
+      },
+      customDb
+    );
+  } catch (_) {}
+
+  return report;
+}
+
+async function getPublicReservesReport({ forceRefresh = false } = {}) {
+  if (!forceRefresh && lastReport && Date.now() - lastReport.checkedAt < 30_000) {
+    return lastReport;
+  }
+  return await runReservesAudit({ autoPauseOnDeficit: false });
+}
+
+function startWatchtower() {
+  if (watchtowerTimer) return;
+  runReservesAudit({ autoPauseOnDeficit: true }).catch(() => {});
+  watchtowerTimer = setInterval(() => {
+    runReservesAudit({ autoPauseOnDeficit: true }).catch(() => {});
+  }, WATCHTOWER_INTERVAL_MS);
+  if (typeof watchtowerTimer.unref === 'function') watchtowerTimer.unref();
+}
+
+function stopWatchtower() {
+  if (watchtowerTimer) {
+    clearInterval(watchtowerTimer);
+    watchtowerTimer = null;
+  }
+}
+
+module.exports = {
+  evaluateSolvency,
+  runReservesAudit,
+  getPublicReservesReport,
+  startWatchtower,
+  stopWatchtower,
+};

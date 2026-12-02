@@ -1,0 +1,1023 @@
+/**
+ * World-Class Two-Way BSC <-> Sirius L1 Bridge Engine (BNB & USDT)
+ *
+ * Supports seamless 1-switch operation between:
+ *  - Testnet: BSC Testnet (chainId 97) <-> Sirius Testnet 2 (networkType 168, V... addresses)
+ *  - Mainnet: BSC Mainnet (chainId 56) <-> Sirius Mainnet   (networkType 184, X... addresses)
+ *
+ * Security invariants:
+ *  1. Strict network isolation & Mainnet fail-closed guard (never falls back to Testnet contracts/keys).
+ *  2. Exact BigInt 18 <-> 6 decimal quantization (1e12 wei = 1 Sirius atomic unit).
+ *  3. Keyless CREATE2 personal deposit address derivation matching DepositForwarderFactory.sol bit-for-bit.
+ *  4. 2-of-3 (or M-of-N) independent EVM validator EIP-712 signature quorum sorted strictly ascending.
+ *  5. Crash-safe SQLite forward-only state machine (`bridge_transfers`) preventing double-mint or double-release.
+ *  6. Censorship-resistant withdrawal self-claim proof export (user can submit proof directly on BSC).
+ */
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { ethers } = require('ethers');
+const config = require('./testnet2_config');
+const l1Client = require('./testnet2_client');
+const clobDb = require('./clob_db');
+
+const BRIDGE_ABI_PATH = path.join(__dirname, 'bridge_abi.json');
+let BRIDGE_ABI = { vaultAbi: [], factoryAbi: [], forwarderAbi: [], forwarderCreationBytecode: '' };
+try {
+  BRIDGE_ABI = JSON.parse(fs.readFileSync(BRIDGE_ABI_PATH, 'utf8'));
+} catch (err) {
+  console.warn('[BridgeQuorum] bridge_abi.json not found:', err.message);
+}
+
+const BSC_TO_SIRIUS_SCALE = 1_000_000_000_000n; // 10^(18 - 6)
+const MAX_FEE_BPS = 500;
+const WITHDRAW_PROOF_TTL_SEC = 3600; // 1 hour EIP-712 validity window (re-signable if expired)
+
+const WITHDRAW_EIP712_TYPES = {
+  Withdraw: [
+    { name: 'siriusTxHash', type: 'bytes32' },
+    { name: 'token', type: 'address' },
+    { name: 'recipient', type: 'address' },
+    { name: 'amountWei', type: 'uint256' },
+    { name: 'feeWei', type: 'uint256' },
+    { name: 'deadline', type: 'uint256' },
+  ],
+};
+
+function loadDeploymentManifest(networkKey) {
+  const file = path.join(__dirname, '..', 'contracts', 'bsc-bridge', 'deployments', `${networkKey}.json`);
+  try {
+    if (fs.existsSync(file)) {
+      return JSON.parse(fs.readFileSync(file, 'utf8'));
+    }
+  } catch (_) {}
+  return null;
+}
+
+function getActiveBridgeConfig() {
+  const isMainnet =
+    config.NETWORK_TYPE === 184 ||
+    String(config.NETWORK_ENV || '').toLowerCase() === 'mainnet' ||
+    String(process.env.SIRIUS_NETWORK || '').toLowerCase() === 'mainnet';
+
+  const manifest = loadDeploymentManifest(isMainnet ? 'bscMainnet' : 'bscTestnet') || {};
+
+  const bscChainId = isMainnet ? 56 : 97;
+  const bscNetworkName = isMainnet ? 'BSC Mainnet' : 'BSC Testnet';
+  const bscExplorerBase = isMainnet ? 'https://bscscan.com' : 'https://testnet.bscscan.com';
+  const siriusPrefix = isMainnet ? 'X' : 'V';
+
+  const rpcEnv = isMainnet
+    ? String(process.env.BSC_MAINNET_RPC_URLS || process.env.BSC_MAINNET_RPC_URL || '')
+    : String(process.env.BSC_TESTNET_RPC_URLS || process.env.BSC_TESTNET_RPC_URL || '');
+  const bscRpcUrls = rpcEnv
+    ? rpcEnv.split(',').map((s) => s.trim()).filter((s) => s.startsWith('http'))
+    : isMainnet
+      ? [] // Mainnet MUST explicitly provide paid/independent HTTPS RPC URLs
+      : [
+          'https://data-seed-prebsc-1-s1.binance.org:8545/',
+          'https://data-seed-prebsc-2-s1.binance.org:8545/',
+          'https://data-seed-prebsc-1-s2.binance.org:8545/',
+        ];
+
+  const vaultAddress = String(
+    (isMainnet ? process.env.BSC_MAINNET_VAULT_ADDRESS : process.env.BSC_TESTNET_VAULT_ADDRESS) ||
+      manifest.vaultAddress ||
+      ''
+  ).trim();
+
+  const factoryAddress = String(
+    (isMainnet ? process.env.BSC_MAINNET_FACTORY_ADDRESS : process.env.BSC_TESTNET_FACTORY_ADDRESS) ||
+      manifest.factoryAddress ||
+      ''
+  ).trim();
+
+  const usdtContract = String(
+    (isMainnet ? process.env.BSC_MAINNET_USDT_CONTRACT : process.env.BSC_TESTNET_USDT_CONTRACT) ||
+      manifest.usdtAddress ||
+      (isMainnet ? '0x55d398326f99059fF775485246999027B3197955' : '0x337610d27c682E347C9cD60BD4b3b107C9d34dDd')
+  ).trim();
+
+  const siriusBridgeAddress = String(
+    (isMainnet ? process.env.SIRIUS_MAINNET_BRIDGE_ADDRESS : process.env.SIRIUS_TESTNET_BRIDGE_ADDRESS) ||
+      config.TREASURY_ADDRESS ||
+      ''
+  )
+    .replace(/[- ]/g, '')
+    .trim()
+    .toUpperCase();
+
+  const threshold = Math.max(2, Number(process.env.BSC_BRIDGE_THRESHOLD || manifest.threshold || 2));
+
+  const tokens = {
+    USDT: {
+      symbol: 'USDT',
+      name: 'Tether USD (BEP-20)',
+      bscTokenAddress: usdtContract,
+      siriusMosaicId: config.USDT_MOSAIC_ID,
+      bscDecimals: 18,
+      siriusDecimals: 6,
+      minDepositFloat: 10,
+      minDepositAtomic: 10_000_000n,
+      minWithdrawFloat: 5,
+      minWithdrawAtomic: 5_000_000n,
+      maxSingleWithdrawAtomic: isMainnet ? 500_000_000n : 1_000_000_000n,
+      maxDailyWithdrawAtomic: isMainnet ? 2_000_000_000n : 5_000_000_000n,
+      minFeeAtomic: 1_000_000n, // $1.00 USDT
+      feeBps: 15, // 0.15%
+    },
+    BNB: {
+      symbol: 'BNB',
+      name: isMainnet ? 'BNB (Native BSC)' : 'tBNB (BSC Testnet)',
+      bscTokenAddress: ethers.ZeroAddress,
+      siriusMosaicId: config.BNB_MOSAIC_ID,
+      bscDecimals: 18,
+      siriusDecimals: 6,
+      minDepositFloat: 0.01,
+      minDepositAtomic: 10_000n,
+      minWithdrawFloat: 0.01,
+      minWithdrawAtomic: 10_000n,
+      maxSingleWithdrawAtomic: isMainnet ? 1_000_000n : 10_000_000n,
+      maxDailyWithdrawAtomic: isMainnet ? 5_000_000n : 50_000_000n,
+      minFeeAtomic: 2_000n, // 0.002 BNB
+      feeBps: 15, // 0.15%
+    },
+  };
+
+  const mainnetExplicitEnabled = process.env.BSC_MAINNET_BRIDGE_ENABLED === 'true';
+  const contractsDeployed = ethers.isAddress(vaultAddress) && ethers.isAddress(factoryAddress);
+  const ready = isMainnet
+    ? Boolean(
+        mainnetExplicitEnabled &&
+          contractsDeployed &&
+          ethers.isAddress(usdtContract) &&
+          bscRpcUrls.length >= 1 &&
+          siriusBridgeAddress.startsWith('X')
+      )
+    : Boolean(siriusBridgeAddress.startsWith('V') && bscRpcUrls.length >= 1);
+
+  return {
+    isMainnet,
+    networkEnv: isMainnet ? 'mainnet' : 'testnet2',
+    bscChainId,
+    bscNetworkName,
+    bscExplorerBase,
+    siriusNetworkType: config.NETWORK_TYPE,
+    siriusPrefix,
+    siriusExplorerBase: config.EXPLORER_BASE_URL,
+    siriusBridgeAddress,
+    vaultAddress: ethers.isAddress(vaultAddress) ? ethers.getAddress(vaultAddress) : '',
+    factoryAddress: ethers.isAddress(factoryAddress) ? ethers.getAddress(factoryAddress) : '',
+    usdtContract: ethers.isAddress(usdtContract) ? ethers.getAddress(usdtContract) : '',
+    bscRpcUrls,
+    minBscConfirmations: Number(process.env.BSC_BRIDGE_MIN_CONFIRMATIONS || (isMainnet ? 20 : 15)),
+    minSiriusConfirmations: Number(process.env.SIRIUS_BRIDGE_MIN_CONFIRMATIONS || (isMainnet ? 4 : 2)),
+    threshold,
+    contractsDeployed,
+    ready,
+    tokens,
+  };
+}
+
+// ============================================================================
+// Address & Memo Validation (Strict Checksum + Network Isolation)
+// ============================================================================
+
+function validateSiriusAddress(rawAddr, expectedNetworkType = config.NETWORK_TYPE) {
+  const clean = String(rawAddr || '').replace(/[- ]/g, '').trim().toUpperCase();
+  const expectedPrefix = Number(expectedNetworkType) === 184 ? 'X' : 'V';
+  if (!clean.startsWith(expectedPrefix) || !/^[VX][A-Z2-7]{39}$/.test(clean)) {
+    return { valid: false, address: null, error: `Expected 40-char Sirius ${expectedPrefix}... address` };
+  }
+  try {
+    const { Address, RawAddress } = require('tsjs-xpx-chain-sdk');
+    if (RawAddress && typeof RawAddress.isValidAddress === 'function') {
+      if (!RawAddress.isValidAddress(RawAddress.stringToAddress(clean))) {
+        return { valid: false, address: null, error: 'Sirius address checksum failed' };
+      }
+    }
+    const parsed = Address.createFromRawAddress(clean);
+    if (parsed.networkType !== Number(expectedNetworkType)) {
+      return { valid: false, address: null, error: `Sirius address belongs to wrong network (${parsed.networkType})` };
+    }
+    return { valid: true, address: parsed.plain(), error: null };
+  } catch (err) {
+    return { valid: false, address: null, error: err.message || 'Invalid Sirius address' };
+  }
+}
+
+function validateEvmAddress(rawAddr) {
+  const s = String(rawAddr || '').trim();
+  if (!/^0x[0-9a-fA-F]{40}$/.test(s)) {
+    return { valid: false, address: null, error: 'Expected 42-char 0x BSC address' };
+  }
+  try {
+    const checksummed = ethers.getAddress(s);
+    if (checksummed === ethers.ZeroAddress) {
+      return { valid: false, address: null, error: 'Zero address not allowed' };
+    }
+    return { valid: true, address: checksummed, error: null };
+  } catch (_) {
+    return { valid: false, address: null, error: 'Invalid EVM address checksum' };
+  }
+}
+
+function parseBscWithdrawMemo(memo) {
+  const txt = String(memo || '').trim();
+  const m = txt.match(/^(?:BSC:|WITHDRAW:)?\s*(0x[0-9a-fA-F]{40})\s*$/i);
+  if (!m) return { valid: false, address: null, error: 'Expected memo format BSC:0x<40-hex>' };
+  return validateEvmAddress(m[1]);
+}
+
+function formatBscWithdrawMemo(bscAddress) {
+  const v = validateEvmAddress(bscAddress);
+  if (!v.valid) throw new Error(v.error);
+  return `BSC:${v.address}`;
+}
+
+// ============================================================================
+// Exact Off-Chain CREATE2 Personal Deposit Address Computation
+// ============================================================================
+
+function computePersonalDepositAddress(siriusAddress, overrideConfig = null) {
+  const cfg = overrideConfig || getActiveBridgeConfig();
+  const v = validateSiriusAddress(siriusAddress, cfg.siriusNetworkType);
+  if (!v.valid) {
+    throw new Error(`Invalid Sirius address: ${v.error}`);
+  }
+  if (!ethers.isAddress(cfg.factoryAddress) || !ethers.isAddress(cfg.vaultAddress)) {
+    return {
+      mode: 'pending_contract_deployment',
+      siriusAddress: v.address,
+      depositAddress: null,
+      salt: ethers.keccak256(ethers.toUtf8Bytes(v.address)),
+      factoryAddress: cfg.factoryAddress || null,
+      vaultAddress: cfg.vaultAddress || null,
+    };
+  }
+  if (!BRIDGE_ABI.forwarderCreationBytecode || !BRIDGE_ABI.forwarderCreationBytecode.startsWith('0x')) {
+    throw new Error('Compiled SiriusDepositForwarder bytecode unavailable in bridge_abi.json');
+  }
+
+  const coder = ethers.AbiCoder.defaultAbiCoder();
+  const constructorArgs = coder.encode(['address', 'string'], [cfg.vaultAddress, v.address]);
+  const initCode = ethers.concat([BRIDGE_ABI.forwarderCreationBytecode, constructorArgs]);
+  const initCodeHash = ethers.keccak256(initCode);
+  const salt = ethers.keccak256(ethers.toUtf8Bytes(v.address));
+  const depositAddress = ethers.getCreate2Address(cfg.factoryAddress, salt, initCodeHash);
+
+  return {
+    mode: 'create2_keyless_forwarder',
+    siriusAddress: v.address,
+    depositAddress,
+    salt,
+    initCodeHash,
+    factoryAddress: cfg.factoryAddress,
+    vaultAddress: cfg.vaultAddress,
+    bscChainId: cfg.bscChainId,
+    bscNetworkName: cfg.bscNetworkName,
+  };
+}
+
+// ============================================================================
+// Exact BigInt Quantization & Withdrawal Fee Quoting
+// ============================================================================
+
+function parseDecimalToSiriusAtomic(amountInput) {
+  const s = String(amountInput ?? '').trim();
+  if (!/^\d+(?:\.\d+)?$/.test(s)) return 0n;
+  const [intPart, fracPart = ''] = s.split('.');
+  const paddedFrac = (fracPart + '000000').slice(0, 6);
+  return BigInt(intPart) * 1_000_000n + BigInt(paddedFrac);
+}
+
+function quoteWithdrawal({ token, amount, overrideConfig = null }) {
+  const cfg = overrideConfig || getActiveBridgeConfig();
+  const sym = String(token || '').trim().toUpperCase();
+  const tok = cfg.tokens[sym];
+  if (!tok) {
+    return { ok: false, error: `Unsupported bridge token: ${token}` };
+  }
+
+  const grossAtomic = typeof amount === 'bigint' ? amount : parseDecimalToSiriusAtomic(amount);
+  if (grossAtomic <= 0n) {
+    return { ok: false, error: 'Withdrawal amount must be greater than zero' };
+  }
+
+  const pctFeeAtomic = (grossAtomic * BigInt(tok.feeBps) + 9999n) / 10_000n; // ceil to atomic unit
+  const feeAtomic = pctFeeAtomic > tok.minFeeAtomic ? pctFeeAtomic : tok.minFeeAtomic;
+  const netAtomic = grossAtomic > feeAtomic ? grossAtomic - feeAtomic : 0n;
+
+  const grossWei = grossAtomic * BSC_TO_SIRIUS_SCALE;
+  const feeWei = feeAtomic * BSC_TO_SIRIUS_SCALE;
+  const netWei = netAtomic * BSC_TO_SIRIUS_SCALE;
+
+  if (grossAtomic < tok.minWithdrawAtomic) {
+    return {
+      ok: false,
+      code: 'BELOW_MIN_WITHDRAW',
+      error: `Minimum withdrawal is ${tok.minWithdrawFloat} ${sym}`,
+      minWithdrawFloat: tok.minWithdrawFloat,
+    };
+  }
+  if (netAtomic <= 0n) {
+    return {
+      ok: false,
+      code: 'AMOUNT_BELOW_FEE',
+      error: `Amount must exceed bridge withdrawal fee (${Number(feeAtomic) / 1e6} ${sym})`,
+    };
+  }
+  if (grossAtomic > tok.maxSingleWithdrawAtomic) {
+    return {
+      ok: false,
+      code: 'EXCEEDS_SINGLE_CAP',
+      error: `Maximum single withdrawal is ${Number(tok.maxSingleWithdrawAtomic) / 1e6} ${sym}`,
+      maxSingleWithdrawFloat: Number(tok.maxSingleWithdrawAtomic) / 1e6,
+    };
+  }
+
+  return {
+    ok: true,
+    token: sym,
+    bscTokenAddress: tok.bscTokenAddress,
+    siriusMosaicId: tok.siriusMosaicId,
+    grossAtomic: grossAtomic.toString(),
+    feeAtomic: feeAtomic.toString(),
+    netAtomic: netAtomic.toString(),
+    grossWei: grossWei.toString(),
+    feeWei: feeWei.toString(),
+    netWei: netWei.toString(),
+    grossFloat: Number(grossAtomic) / 1e6,
+    feeFloat: Number(feeAtomic) / 1e6,
+    netFloat: Number(netAtomic) / 1e6,
+    feeBps: tok.feeBps,
+    minFeeFloat: Number(tok.minFeeAtomic) / 1e6,
+    siriusBridgeAddress: cfg.siriusBridgeAddress,
+    bscChainId: cfg.bscChainId,
+    vaultAddress: cfg.vaultAddress,
+  };
+}
+
+/**
+ * Builds the exact unsigned Sirius L1 transfer instruction for 1-click withdrawal from Web Wallet.
+ */
+function buildSiriusWithdrawInstruction({ token, amount, bscRecipient, overrideConfig = null }) {
+  const cfg = overrideConfig || getActiveBridgeConfig();
+  if (cfg.isMainnet && !cfg.ready) {
+    return { ok: false, code: 'MAINNET_BRIDGE_DISABLED', error: 'BSC Mainnet bridge is not enabled yet.' };
+  }
+  const evmCheck = validateEvmAddress(bscRecipient);
+  if (!evmCheck.valid) {
+    return { ok: false, code: 'INVALID_BSC_ADDRESS', error: evmCheck.error };
+  }
+  const quote = quoteWithdrawal({ token, amount, overrideConfig: cfg });
+  if (!quote.ok) return quote;
+
+  if (!cfg.siriusBridgeAddress) {
+    return { ok: false, code: 'BRIDGE_ADDRESS_MISSING', error: 'Sirius bridge burn address is not configured' };
+  }
+
+  return {
+    ok: true,
+    quote,
+    siriusTransfer: {
+      recipientAddress: cfg.siriusBridgeAddress,
+      mosaicId: quote.siriusMosaicId,
+      amountAtomic: quote.grossAtomic,
+      message: formatBscWithdrawMemo(evmCheck.address),
+      networkType: cfg.siriusNetworkType,
+      generationHash: config.GENERATION_HASH,
+    },
+    bscRecipient: evmCheck.address,
+    estimatedTimeSec: 90,
+  };
+}
+
+// ============================================================================
+// 2-of-3 EVM Validator EIP-712 Quorum Signing & Verification
+// ============================================================================
+
+let bridgeCircuitBreaker = { tripped: false, reason: null, trippedAt: null };
+let cachedEvmValidators = null;
+let cachedEvmValidatorsKey = '';
+
+function setBridgeCircuitBreaker(tripped, reason = null) {
+  bridgeCircuitBreaker = {
+    tripped: Boolean(tripped),
+    reason: tripped ? String(reason || 'Watchtower solvency guard tripped') : null,
+    trippedAt: tripped ? Date.now() : null,
+  };
+}
+
+function getBridgeCircuitBreakerStatus() {
+  return { ...bridgeCircuitBreaker };
+}
+
+function getEvmValidatorWallets(overrideWallets = null, overrideConfig = null) {
+  if (Array.isArray(overrideWallets) && overrideWallets.length > 0) {
+    return overrideWallets;
+  }
+
+  const cfg = overrideConfig || getActiveBridgeConfig();
+  const envKeys = [
+    process.env.BSC_BRIDGE_VALIDATOR_1_PK,
+    process.env.BSC_BRIDGE_VALIDATOR_2_PK,
+    process.env.BSC_BRIDGE_VALIDATOR_3_PK,
+  ]
+    .map((k) => String(k || '').trim())
+    .filter(Boolean);
+
+  const cacheKey = `${cfg.bscChainId}:${cfg.isMainnet ? 'main' : 'test'}:${envKeys.length}`;
+  if (cachedEvmValidators && cachedEvmValidatorsKey === cacheKey) return cachedEvmValidators;
+
+  if (envKeys.length > 0) {
+    cachedEvmValidators = envKeys.map((pk, idx) => {
+      const normalized = pk.startsWith('0x') ? pk : `0x${pk}`;
+      const w = new ethers.Wallet(normalized);
+      return { nodeName: `node${idx + 1}`, address: w.address, wallet: w };
+    });
+    cachedEvmValidatorsKey = cacheKey;
+    return cachedEvmValidators;
+  }
+
+  if (cfg.isMainnet) {
+    throw new Error('FAIL-CLOSED ON MAINNET: BSC_BRIDGE_VALIDATOR_*_PK / encrypted HSM validator signers are required');
+  }
+
+  // Deterministic Testnet-only EVM validator keys (NEVER used on Mainnet!)
+  cachedEvmValidators = ['node1', 'node2', 'node3'].map((name) => {
+    const seed = crypto
+      .createHash('sha256')
+      .update(`sirius-bsc-bridge-testnet-evm-validator:${cfg.bscChainId}:${name}`)
+      .digest('hex');
+    const w = new ethers.Wallet(`0x${seed}`);
+    return { nodeName: name, address: w.address, wallet: w };
+  });
+  cachedEvmValidatorsKey = cacheKey;
+  return cachedEvmValidators;
+}
+
+/**
+ * Independent 2-of-3 EVM validator policy verification + EIP-712 signature generation
+ * matching SiriusBridgeVault.sol `_verifyValidatorSignatures` bit-for-bit.
+ */
+async function signWithdrawalQuorum(
+  { siriusTxHash, token, recipient, amountWei, feeWei, deadline = null },
+  { overrideWallets = null, overrideConfig = null } = {}
+) {
+  if (bridgeCircuitBreaker.tripped) {
+    return { ok: false, code: 'CIRCUIT_BREAKER_TRIPPED', error: bridgeCircuitBreaker.reason };
+  }
+
+  const cfg = overrideConfig || getActiveBridgeConfig();
+  if (!ethers.isAddress(cfg.vaultAddress)) {
+    return { ok: false, code: 'VAULT_NOT_CONFIGURED', error: 'BSC bridge vaultAddress is not configured' };
+  }
+
+  const cleanHash = String(siriusTxHash || '').replace(/^0x/i, '').trim().toUpperCase();
+  if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
+    return { ok: false, code: 'INVALID_SIRIUS_TX_HASH', error: 'Expected 64-hex Sirius transaction hash' };
+  }
+  const siriusTxHashBytes32 = `0x${cleanHash.toLowerCase()}`;
+
+  const sym = String(token || '').trim().toUpperCase();
+  const tok = cfg.tokens[sym];
+  if (!tok) {
+    return { ok: false, code: 'UNSUPPORTED_TOKEN', error: `Unsupported token ${token}` };
+  }
+
+  const evmCheck = validateEvmAddress(recipient);
+  if (!evmCheck.valid) {
+    return { ok: false, code: 'INVALID_RECIPIENT', error: evmCheck.error };
+  }
+
+  const amtWeiBi = BigInt(amountWei);
+  const feeWeiBi = BigInt(feeWei);
+  if (amtWeiBi <= 0n || amtWeiBi % BSC_TO_SIRIUS_SCALE !== 0n) {
+    return { ok: false, code: 'UNQUANTIZED_AMOUNT', error: 'amountWei must be positive multiple of 1e12' };
+  }
+  if (feeWeiBi < 0n || feeWeiBi >= amtWeiBi || feeWeiBi % BSC_TO_SIRIUS_SCALE !== 0n) {
+    return { ok: false, code: 'INVALID_FEE', error: 'feeWei must be < amountWei and multiple of 1e12' };
+  }
+  const amtAtomic = amtWeiBi / BSC_TO_SIRIUS_SCALE;
+  if (amtAtomic > tok.maxSingleWithdrawAtomic) {
+    return { ok: false, code: 'EXCEEDS_SINGLE_CAP', error: `Amount exceeds single cap for ${sym}` };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const finalDeadline = deadline ? Number(deadline) : nowSec + WITHDRAW_PROOF_TTL_SEC;
+  if (!Number.isFinite(finalDeadline) || finalDeadline <= nowSec) {
+    return { ok: false, code: 'EXPIRED_DEADLINE', error: 'Withdrawal signature deadline is in the past' };
+  }
+
+  const domain = {
+    name: 'SiriusBridgeVault',
+    version: '1',
+    chainId: cfg.bscChainId,
+    verifyingContract: cfg.vaultAddress,
+  };
+  const value = {
+    siriusTxHash: siriusTxHashBytes32,
+    token: tok.bscTokenAddress,
+    recipient: evmCheck.address,
+    amountWei: amtWeiBi,
+    feeWei: feeWeiBi,
+    deadline: BigInt(finalDeadline),
+  };
+
+  const validators = getEvmValidatorWallets(overrideWallets, cfg);
+  // Sort strictly ascending by address as required by SiriusBridgeVault._verifyValidatorSignatures
+  const sorted = [...validators].sort((a, b) =>
+    a.address.toLowerCase() < b.address.toLowerCase() ? -1 : 1
+  );
+
+  const signatures = [];
+  const signers = [];
+  const seenAddresses = new Set();
+  for (const v of sorted) {
+    const addrLower = v.address.toLowerCase();
+    if (seenAddresses.has(addrLower)) continue;
+    const sig = await v.wallet.signTypedData(domain, WITHDRAW_EIP712_TYPES, value);
+    // Self-verify every signature locally before accepting (fail closed on malformed signer!)
+    const recovered = ethers.verifyTypedData(domain, WITHDRAW_EIP712_TYPES, value, sig);
+    if (recovered.toLowerCase() !== addrLower) {
+      return {
+        ok: false,
+        code: 'SIGNATURE_VERIFICATION_FAILED',
+        error: `Validator ${v.nodeName} (${v.address}) produced invalid EIP-712 signature`,
+      };
+    }
+    seenAddresses.add(addrLower);
+    signatures.push(sig);
+    signers.push({ nodeName: v.nodeName, address: v.address });
+  }
+
+  if (signatures.length < cfg.threshold) {
+    return {
+      ok: false,
+      code: 'INSUFFICIENT_QUORUM',
+      error: `Only ${signatures.length}/${cfg.threshold} validator signatures produced`,
+    };
+  }
+
+  return {
+    ok: true,
+    quorumCount: signatures.length,
+    threshold: cfg.threshold,
+    domain,
+    types: WITHDRAW_EIP712_TYPES,
+    value: {
+      siriusTxHash: siriusTxHashBytes32,
+      token: tok.bscTokenAddress,
+      recipient: evmCheck.address,
+      amountWei: amtWeiBi.toString(),
+      feeWei: feeWeiBi.toString(),
+      deadline: String(finalDeadline),
+    },
+    signatures,
+    signers,
+    vaultAddress: cfg.vaultAddress,
+    bscChainId: cfg.bscChainId,
+    netPayoutWei: (amtWeiBi - feeWeiBi).toString(),
+  };
+}
+
+// ============================================================================
+// Multi-RPC BSC Provider & On-Chain Vault Event Verification
+// ============================================================================
+
+async function withBscRpcFailover(fn, overrideConfig = null) {
+  const cfg = overrideConfig || getActiveBridgeConfig();
+  if (!cfg.bscRpcUrls.length) {
+    throw new Error(`No BSC RPC URLs configured for ${cfg.bscNetworkName}`);
+  }
+  let lastErr = null;
+  for (const url of cfg.bscRpcUrls) {
+    try {
+      const provider = new ethers.JsonRpcProvider(url, cfg.bscChainId, { staticNetwork: true });
+      return await fn(provider, url);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error('All BSC RPC endpoints failed');
+}
+
+/**
+ * Verifies a BSC Vault Deposited(...) event from tx receipt and persists state in bridge_transfers.
+ */
+async function verifyAndIndexBscVaultDeposit(bscTxHash, { overrideProvider = null, overrideConfig = null, customDb = null } = {}) {
+  const cfg = overrideConfig || getActiveBridgeConfig();
+  const cleanHash = String(bscTxHash || '').trim().toLowerCase();
+  if (!/^0x[0-9a-f]{64}$/.test(cleanHash)) {
+    return { ok: false, code: 'INVALID_TX_HASH', error: 'Expected 0x-prefixed 64-hex BSC txHash' };
+  }
+  if (!ethers.isAddress(cfg.vaultAddress)) {
+    return { ok: false, code: 'VAULT_NOT_CONFIGURED', error: 'BSC Vault contract address not configured' };
+  }
+
+  const runWithProvider = async (provider) => {
+    const [receipt, latestBlock] = await Promise.all([
+      provider.getTransactionReceipt(cleanHash),
+      provider.getBlockNumber(),
+    ]);
+    if (!receipt) return { ok: false, code: 'TX_NOT_FOUND', error: 'BSC transaction not yet mined' };
+    if (receipt.status !== 1) return { ok: false, code: 'TX_REVERTED', error: 'BSC transaction reverted on-chain' };
+
+    const confirmations = Math.max(0, Number(latestBlock) - Number(receipt.blockNumber) + 1);
+    const iface = new ethers.Interface(BRIDGE_ABI.vaultAbi);
+
+    let matched = null;
+    for (const log of receipt.logs || []) {
+      if (String(log.address || '').toLowerCase() !== cfg.vaultAddress.toLowerCase()) continue;
+      try {
+        const parsed = iface.parseLog(log);
+        if (parsed && parsed.name === 'Deposited') {
+          matched = parsed.args;
+          break;
+        }
+      } catch (_) {}
+    }
+    if (!matched) {
+      return { ok: false, code: 'NO_DEPOSIT_EVENT', error: 'No Deposited event emitted by official SiriusBridgeVault' };
+    }
+
+    const depositId = matched.depositId.toString();
+    const tokenAddr = String(matched.token).toLowerCase();
+    const tokenSym =
+      tokenAddr === ethers.ZeroAddress.toLowerCase()
+        ? 'BNB'
+        : tokenAddr === cfg.usdtContract.toLowerCase()
+          ? 'USDT'
+          : null;
+    if (!tokenSym) {
+      return { ok: false, code: 'UNRECOGNIZED_TOKEN', error: `Unsupported deposit token ${matched.token}` };
+    }
+
+    const siriusCheck = validateSiriusAddress(matched.siriusAddress, cfg.siriusNetworkType);
+    if (!siriusCheck.valid) {
+      return { ok: false, code: 'INVALID_SIRIUS_ADDRESS', error: siriusCheck.error };
+    }
+
+    const amountWei = BigInt(matched.amountWei);
+    const amountAtomic = BigInt(matched.siriusAtomic);
+    if (amountAtomic * BSC_TO_SIRIUS_SCALE !== amountWei || amountAtomic <= 0n) {
+      return { ok: false, code: 'QUANTIZATION_MISMATCH', error: 'Event amountWei / siriusAtomic invariant mismatch' };
+    }
+
+    const finalConfirmed = confirmations >= cfg.minBscConfirmations;
+    const saved = clobDb.upsertBridgeTransfer(
+      {
+        transferId: `IN:${cfg.bscChainId}:${depositId}`,
+        direction: 'BSC_TO_SIRIUS',
+        networkEnv: cfg.networkEnv,
+        token: tokenSym,
+        amountAtomic: amountAtomic.toString(),
+        amountWei: amountWei.toString(),
+        feeWei: '0',
+        netPayoutWei: amountWei.toString(),
+        sourceTxHash: cleanHash,
+        sourceBlock: Number(receipt.blockNumber),
+        confirmations,
+        sourceAddress: ethers.getAddress(matched.sender),
+        destAddress: siriusCheck.address,
+        status: finalConfirmed ? 'CONFIRMING' : 'DETECTED',
+      },
+      customDb
+    );
+
+    return {
+      ok: true,
+      finalConfirmed,
+      confirmations,
+      requiredConfirmations: cfg.minBscConfirmations,
+      transfer: saved,
+    };
+  };
+
+  if (overrideProvider) return await runWithProvider(overrideProvider);
+  return await withBscRpcFailover(runWithProvider, cfg);
+}
+
+/**
+ * Verifies a confirmed Sirius L1 withdrawal transfer sent to siriusBridgeAddress,
+ * validates the BSC:0x... memo, and generates the 2-of-3 EIP-712 Withdraw proof bundle.
+ */
+async function processSiriusWithdrawalTx(
+  siriusTxHash,
+  { overrideSiriusTx = null, overrideChainHeight = null, overrideWallets = null, overrideConfig = null, customDb = null } = {}
+) {
+  if (bridgeCircuitBreaker.tripped) {
+    return { ok: false, code: 'CIRCUIT_BREAKER_TRIPPED', error: bridgeCircuitBreaker.reason };
+  }
+  const cfg = overrideConfig || getActiveBridgeConfig();
+  if (cfg.isMainnet && !cfg.ready) {
+    return { ok: false, code: 'MAINNET_BRIDGE_DISABLED', error: 'BSC Mainnet bridge is not enabled yet.' };
+  }
+
+  const cleanHash = String(siriusTxHash || '').trim().toUpperCase();
+  if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
+    return { ok: false, code: 'INVALID_SIRIUS_TX_HASH', error: 'Expected 64-hex Sirius transaction hash' };
+  }
+
+  // Return cached proof immediately if already processed, still fresh, and matches direction/network
+  const existing = clobDb.getBridgeTransferBySourceTx(cleanHash, customDb);
+  if (
+    existing &&
+    existing.direction === 'SIRIUS_TO_BSC' &&
+    existing.network_env === cfg.networkEnv &&
+    (existing.status === 'QUORUM_SIGNED' || existing.status === 'COMPLETED') &&
+    existing.proof_json
+  ) {
+    let proof = null;
+    try { proof = JSON.parse(existing.proof_json); } catch (_) {}
+    const nowSec = Math.floor(Date.now() / 1000);
+    const proofDeadline = Number(proof?.value?.deadline || 0);
+    // If COMPLETED, always return cached record; if QUORUM_SIGNED and unexpired (>60s left), return cached proof!
+    if (existing.status === 'COMPLETED' || (proof && proofDeadline > nowSec + 60)) {
+      return { ok: true, idempotent: true, transfer: existing, proof };
+    }
+    // Otherwise (QUORUM_SIGNED with expired deadline), fall through to re-sign fresh deadline for the already-burned tx!
+  }
+
+  let txData = overrideSiriusTx;
+  let currentHeight = overrideChainHeight;
+  if (!txData) {
+    txData = await l1Client.withNodeFailover(async (_, nodeUrl) => {
+      return await l1Client.fetchJson(`${nodeUrl}/transaction/${cleanHash}`, 6000);
+    });
+  }
+  if (!currentHeight) {
+    const hResp = await l1Client.withNodeFailover(async (_, nodeUrl) => {
+      return await l1Client.fetchJson(`${nodeUrl}/chain/height`, 5000);
+    });
+    const lo = Number(hResp?.height?.[0] || 0);
+    const hi = Number(hResp?.height?.[1] || 0);
+    currentHeight = hi * 4294967296 + lo;
+  }
+
+  const tx = txData && txData.transaction;
+  const meta = txData && txData.meta;
+  if (!tx || !meta) {
+    return { ok: false, code: 'TX_NOT_FOUND', error: 'Sirius transaction not found on-chain' };
+  }
+  // Catapult TransferTransaction type = 16724 (0x4154)
+  if (Number(tx.type) !== 16724) {
+    return { ok: false, code: 'NOT_TRANSFER_TX', error: 'Expected confirmed Sirius TransferTransaction (16724)' };
+  }
+
+  const txHeight = Array.isArray(meta.height)
+    ? Number(meta.height[1] || 0) * 4294967296 + Number(meta.height[0] || 0)
+    : Number(meta.height || 0);
+  const confirmations = txHeight > 0 && currentHeight >= txHeight ? currentHeight - txHeight + 1 : 0;
+
+  // Decode recipient address (Catapult hex 50-char address or plain Base32)
+  let recipientPlain = String(tx.recipient || '').trim().toUpperCase();
+  if (/^[0-9A-F]{50}$/.test(recipientPlain)) {
+    const { Address } = require('tsjs-xpx-chain-sdk');
+    recipientPlain = Address.createFromEncoded(recipientPlain).plain();
+  }
+  if (recipientPlain !== cfg.siriusBridgeAddress) {
+    return {
+      ok: false,
+      code: 'WRONG_BRIDGE_RECIPIENT',
+      error: `Transfer recipient ${recipientPlain} does not match bridge address ${cfg.siriusBridgeAddress}`,
+    };
+  }
+
+  // Decode plain message payload (Catapult message.type === 0 -> hex payload)
+  const msgHex = String(tx.message?.payload || '');
+  const memoText = /^[0-9a-fA-F]+$/.test(msgHex) && msgHex.length % 2 === 0
+    ? Buffer.from(msgHex, 'hex').toString('utf8')
+    : msgHex;
+  const memoCheck = parseBscWithdrawMemo(memoText);
+  if (!memoCheck.valid) {
+    return { ok: false, code: 'INVALID_WITHDRAW_MEMO', error: memoCheck.error };
+  }
+
+  // Find bridged mosaic (wUSDT or wBNB) in tx.mosaics
+  let matchedSym = null;
+  let amountAtomic = 0n;
+  for (const m of tx.mosaics || []) {
+    const idHex = Array.isArray(m.id)
+      ? (((m.id[1] >>> 0).toString(16).padStart(8, '0')) + ((m.id[0] >>> 0).toString(16).padStart(8, '0'))).toUpperCase()
+      : String(m.id || '').replace(/^0x/i, '').toUpperCase();
+    const amtBi = Array.isArray(m.amount)
+      ? (BigInt(m.amount[1] >>> 0) << 32n) | BigInt(m.amount[0] >>> 0)
+      : BigInt(m.amount || 0);
+    if (idHex === cfg.tokens.USDT.siriusMosaicId) {
+      matchedSym = 'USDT';
+      amountAtomic += amtBi;
+    } else if (idHex === cfg.tokens.BNB.siriusMosaicId) {
+      matchedSym = 'BNB';
+      amountAtomic += amtBi;
+    }
+  }
+  if (!matchedSym || amountAtomic <= 0n) {
+    return { ok: false, code: 'NO_BRIDGED_MOSAIC', error: 'Transaction does not contain wUSDT or wBNB mosaic' };
+  }
+
+  const quote = quoteWithdrawal({ token: matchedSym, amount: amountAtomic, overrideConfig: cfg });
+  if (!quote.ok) return quote;
+
+  let senderPlain = '';
+  try {
+    const { Address } = require('tsjs-xpx-chain-sdk');
+    if (tx.signer && /^[0-9A-F]{64}$/i.test(tx.signer)) {
+      senderPlain = Address.createFromPublicKey(tx.signer, cfg.siriusNetworkType).plain();
+    }
+  } catch (_) {}
+
+  const transferId = `OUT:${cleanHash}`;
+  if (confirmations < cfg.minSiriusConfirmations) {
+    const saved = clobDb.upsertBridgeTransfer(
+      {
+        transferId,
+        direction: 'SIRIUS_TO_BSC',
+        networkEnv: cfg.networkEnv,
+        token: matchedSym,
+        amountAtomic: quote.grossAtomic,
+        amountWei: quote.grossWei,
+        feeWei: quote.feeWei,
+        netPayoutWei: quote.netWei,
+        sourceTxHash: cleanHash,
+        sourceBlock: txHeight,
+        confirmations,
+        sourceAddress: senderPlain,
+        destAddress: memoCheck.address,
+        status: 'CONFIRMING',
+      },
+      customDb
+    );
+    return {
+      ok: true,
+      finalConfirmed: false,
+      confirmations,
+      requiredConfirmations: cfg.minSiriusConfirmations,
+      transfer: saved,
+      proof: null,
+    };
+  }
+
+  // Record confirmed burn arrival BEFORE generating EIP-712 signatures
+  clobDb.upsertBridgeTransfer(
+    {
+      transferId,
+      direction: 'SIRIUS_TO_BSC',
+      networkEnv: cfg.networkEnv,
+      token: matchedSym,
+      amountAtomic: quote.grossAtomic,
+      amountWei: quote.grossWei,
+      feeWei: quote.feeWei,
+      netPayoutWei: quote.netWei,
+      sourceTxHash: cleanHash,
+      sourceBlock: txHeight,
+      confirmations,
+      sourceAddress: senderPlain,
+      destAddress: memoCheck.address,
+      siriusBurnTxHash: cleanHash,
+      status: 'BURNED',
+    },
+    customDb
+  );
+
+  // Produce 2-of-3 EIP-712 proof (usable by relayer OR directly by user via MetaMask self-claim!)
+  const quorum = await signWithdrawalQuorum(
+    {
+      siriusTxHash: cleanHash,
+      token: matchedSym,
+      recipient: memoCheck.address,
+      amountWei: quote.grossWei,
+      feeWei: quote.feeWei,
+    },
+    { overrideWallets, overrideConfig: cfg }
+  );
+  if (!quorum.ok) return quorum;
+
+  const saved = clobDb.upsertBridgeTransfer(
+    {
+      transferId,
+      direction: 'SIRIUS_TO_BSC',
+      networkEnv: cfg.networkEnv,
+      token: matchedSym,
+      amountAtomic: quote.grossAtomic,
+      amountWei: quote.grossWei,
+      feeWei: quote.feeWei,
+      netPayoutWei: quote.netWei,
+      sourceTxHash: cleanHash,
+      sourceBlock: txHeight,
+      confirmations,
+      sourceAddress: senderPlain,
+      destAddress: memoCheck.address,
+      siriusBurnTxHash: cleanHash,
+      proofJson: quorum,
+      status: 'QUORUM_SIGNED',
+    },
+    customDb
+  );
+
+  return {
+    ok: true,
+    finalConfirmed: true,
+    confirmations,
+    requiredConfirmations: cfg.minSiriusConfirmations,
+    transfer: saved,
+    proof: quorum,
+  };
+}
+
+function getWithdrawalClaimProof(siriusTxHash, customDb = null) {
+  const cleanHash = String(siriusTxHash || '').trim().toUpperCase();
+  const row = clobDb.getBridgeTransferBySourceTx(cleanHash, customDb);
+  if (!row || row.direction !== 'SIRIUS_TO_BSC') {
+    return { ok: false, code: 'NOT_FOUND', error: 'Withdrawal transfer not found' };
+  }
+  let proof = null;
+  if (row.proof_json) {
+    try { proof = JSON.parse(row.proof_json); } catch (_) {}
+  }
+  return {
+    ok: true,
+    transfer: row,
+    proof,
+    canSelfClaim: Boolean(proof && proof.ok && row.status === 'QUORUM_SIGNED'),
+  };
+}
+
+function getPublicBridgeInfo(overrideConfig = null) {
+  const cfg = overrideConfig || getActiveBridgeConfig();
+  let validatorAddresses = [];
+  try {
+    validatorAddresses = getEvmValidatorWallets(null, cfg).map((v) => ({
+      nodeName: v.nodeName,
+      address: v.address,
+    }));
+  } catch (_) {}
+
+  return {
+    ok: true,
+    networkEnv: cfg.networkEnv,
+    isMainnet: cfg.isMainnet,
+    ready: cfg.ready,
+    contractsDeployed: cfg.contractsDeployed,
+    paused: bridgeCircuitBreaker.tripped,
+    pauseReason: bridgeCircuitBreaker.reason,
+    bsc: {
+      chainId: cfg.bscChainId,
+      networkName: cfg.bscNetworkName,
+      explorerBase: cfg.bscExplorerBase,
+      vaultAddress: cfg.vaultAddress || null,
+      factoryAddress: cfg.factoryAddress || null,
+      minConfirmations: cfg.minBscConfirmations,
+    },
+    sirius: {
+      networkType: cfg.siriusNetworkType,
+      addressPrefix: cfg.siriusPrefix,
+      explorerBase: cfg.siriusExplorerBase,
+      bridgeAddress: cfg.siriusBridgeAddress || null,
+      minConfirmations: cfg.minSiriusConfirmations,
+    },
+    quorum: {
+      threshold: cfg.threshold,
+      validators: validatorAddresses,
+    },
+    tokens: Object.values(cfg.tokens).map((t) => ({
+      symbol: t.symbol,
+      name: t.name,
+      bscTokenAddress: t.bscTokenAddress,
+      siriusMosaicId: t.siriusMosaicId,
+      minDeposit: t.minDepositFloat,
+      minWithdraw: t.minWithdrawFloat,
+      maxSingleWithdraw: Number(t.maxSingleWithdrawAtomic) / 1e6,
+      maxDailyWithdraw: Number(t.maxDailyWithdrawAtomic) / 1e6,
+      minWithdrawFee: Number(t.minFeeAtomic) / 1e6,
+      withdrawFeeBps: t.feeBps,
+      depositFeeBps: 0,
+    })),
+    vaultAbi: BRIDGE_ABI.vaultAbi,
+    factoryAbi: BRIDGE_ABI.factoryAbi,
+  };
+}
+
+module.exports = {
+  BSC_TO_SIRIUS_SCALE,
+  WITHDRAW_EIP712_TYPES,
+  BRIDGE_ABI,
+  getActiveBridgeConfig,
+  validateSiriusAddress,
+  validateEvmAddress,
+  parseBscWithdrawMemo,
+  formatBscWithdrawMemo,
+  computePersonalDepositAddress,
+  parseDecimalToSiriusAtomic,
+  quoteWithdrawal,
+  buildSiriusWithdrawInstruction,
+  getEvmValidatorWallets,
+  signWithdrawalQuorum,
+  verifyAndIndexBscVaultDeposit,
+  processSiriusWithdrawalTx,
+  getWithdrawalClaimProof,
+  getPublicBridgeInfo,
+  setBridgeCircuitBreaker,
+  getBridgeCircuitBreakerStatus,
+};

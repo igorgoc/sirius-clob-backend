@@ -21,6 +21,8 @@ const testnet2Config = l1Config;
 const l1Client = require('./testnet2_client');
 const nativeL1Exchange = require('./native_l1_exchange');
 const bftL1Services = require('./bft_l1_services');
+const bscBridgeQuorum = require('./bsc_bridge_quorum');
+const bridgeWatchtower = require('./bridge_watchtower');
 const nativeL1MarketMaker = require('../scripts/native_l1_market_maker');
 const { attachClobWebSocketHub } = require('./ws_hub');
 let clobWsHub = null;
@@ -736,8 +738,8 @@ const server = http.createServer((req, res) => {
     }
   }
 
-  // 3. Cross-Chain Swap Gateway Operations: 60 requests per minute (60,000 ms)
-  if (pathname.startsWith('/api/swap/') && pathname !== '/api/swap/faucet') {
+  // 3. Cross-Chain Swap & BSC Bridge Gateway Operations: 60 requests per minute (60,000 ms)
+  if ((pathname.startsWith('/api/swap/') && pathname !== '/api/swap/faucet') || pathname.startsWith('/api/bridge/')) {
     const rate = apiRateLimiter.check(`swap:${clientIp}`, 60, 60000);
     if (!rate.allowed) {
       res.writeHead(429, {
@@ -2822,6 +2824,114 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // =========================================================================
+  // World-Class BSC <-> Sirius L1 Bridge API (/api/bridge/*)
+  // Supports both Testnet (97 <-> 168) and Mainnet (56 <-> 184) seamlessly.
+  // =========================================================================
+  if (pathname === '/api/bridge/info' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+    res.end(JSON.stringify(bscBridgeQuorum.getPublicBridgeInfo()));
+    return;
+  }
+
+  if (pathname === '/api/bridge/deposit-address' && req.method === 'GET') {
+    const siriusAddress = parsedUrl.searchParams.get('siriusAddress') || parsedUrl.searchParams.get('address') || '';
+    try {
+      const info = bscBridgeQuorum.computePersonalDepositAddress(siriusAddress);
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+      res.end(JSON.stringify({ ok: true, ...info }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: err.message }));
+    }
+    return;
+  }
+
+  if (pathname === '/api/bridge/reserves' && req.method === 'GET') {
+    const forceRefresh = parsedUrl.searchParams.get('refresh') === '1' || parsedUrl.searchParams.get('refresh') === 'true';
+    bridgeWatchtower
+      .getPublicReservesReport({ forceRefresh })
+      .then((report) => {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+        res.end(JSON.stringify(report));
+      })
+      .catch((err) => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  if (pathname === '/api/bridge/withdraw/quote' && req.method === 'POST') {
+    parseJsonBody(req)
+      .then((body) => {
+        const result = body.bscRecipient
+          ? bscBridgeQuorum.buildSiriusWithdrawInstruction({
+              token: body.token,
+              amount: body.amount,
+              bscRecipient: body.bscRecipient,
+            })
+          : bscBridgeQuorum.quoteWithdrawal({
+              token: body.token,
+              amount: body.amount,
+            });
+        res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      })
+      .catch((err) => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  if (pathname === '/api/bridge/deposit/verify' && req.method === 'POST') {
+    parseJsonBody(req)
+      .then(async (body) => {
+        const result = await bscBridgeQuorum.verifyAndIndexBscVaultDeposit(body.bscTxHash || body.txHash);
+        res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      })
+      .catch((err) => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  if (pathname === '/api/bridge/withdraw/verify' && req.method === 'POST') {
+    parseJsonBody(req)
+      .then(async (body) => {
+        const result = await bscBridgeQuorum.processSiriusWithdrawalTx(body.siriusTxHash || body.txHash);
+        res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      })
+      .catch((err) => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
+  if (pathname.startsWith('/api/bridge/withdraw/proof/') && req.method === 'GET') {
+    const siriusTxHash = pathname.replace('/api/bridge/withdraw/proof/', '').trim();
+    const result = bscBridgeQuorum.getWithdrawalClaimProof(siriusTxHash);
+    res.writeHead(result.ok ? 200 : 404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(result));
+    return;
+  }
+
+  if (pathname === '/api/bridge/transfers' && req.method === 'GET') {
+    const address = parsedUrl.searchParams.get('address') || null;
+    const direction = parsedUrl.searchParams.get('direction') || null;
+    const limit = Number(parsedUrl.searchParams.get('limit') || 50);
+    const cfg = bscBridgeQuorum.getActiveBridgeConfig();
+    const transfers = clobDb.listBridgeTransfers({ address, direction, networkEnv: cfg.networkEnv, limit });
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+    res.end(JSON.stringify({ ok: true, networkEnv: cfg.networkEnv, transfers }));
+    return;
+  }
+
   if (pathname === '/clob' || pathname === '/clob.html' || pathname === '/dex') {
     const redirectHost = req.headers.host && !req.headers.host.includes('8088') ? `//${req.headers.host}` : 'http://127.0.0.1:3030';
     res.writeHead(302, { Location: `${redirectHost}/#/clob-exchange` });
@@ -3929,8 +4039,9 @@ server.listen(PORT, HOST, () => {
     console.warn('[Native L1 Exchange] Poller init notice:', l1Err.message);
   }
 
-  // Start autonomous BSC <-> Sirius Cross-Chain Swap Relayer
+  // Start autonomous BSC <-> Sirius Cross-Chain Swap Relayer & Proof-of-Reserves Watchtower
   swapApi.startAutoRelayer();
+  bridgeWatchtower.startWatchtower();
 
   // Optional Pillar 2: Smart Deadband Native L1 Market Maker (0 gas when quiet, ±3% BFT collar)
   if (process.env.ENABLE_L1_MARKET_MAKER === 'true') {

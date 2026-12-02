@@ -104,6 +104,43 @@ function getDb(customPath = null) {
       created_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS bridge_transfers (
+      transfer_id TEXT PRIMARY KEY,
+      direction TEXT NOT NULL CHECK(direction IN ('BSC_TO_SIRIUS', 'SIRIUS_TO_BSC')),
+      network_env TEXT NOT NULL,
+      token TEXT NOT NULL,
+      amount_atomic TEXT NOT NULL,
+      amount_wei TEXT NOT NULL,
+      fee_wei TEXT NOT NULL DEFAULT '0',
+      net_payout_wei TEXT NOT NULL,
+      source_tx_hash TEXT UNIQUE NOT NULL,
+      source_block INTEGER,
+      confirmations INTEGER NOT NULL DEFAULT 0,
+      source_address TEXT,
+      dest_address TEXT NOT NULL,
+      sirius_burn_tx_hash TEXT,
+      dest_tx_hash TEXT,
+      proof_json TEXT,
+      status TEXT NOT NULL,
+      error_message TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_bridge_transfers_dest ON bridge_transfers(dest_address);
+    CREATE INDEX IF NOT EXISTS idx_bridge_transfers_src ON bridge_transfers(source_address);
+    CREATE INDEX IF NOT EXISTS idx_bridge_transfers_status ON bridge_transfers(status);
+    CREATE INDEX IF NOT EXISTS idx_bridge_transfers_created ON bridge_transfers(created_at);
+
+    CREATE TABLE IF NOT EXISTS bridge_reserves_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      network_env TEXT NOT NULL,
+      solvent INTEGER NOT NULL,
+      paused_on_bsc INTEGER NOT NULL DEFAULT 0,
+      snapshot_json TEXT NOT NULL,
+      checked_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_bridge_reserves_checked ON bridge_reserves_log(checked_at);
+
     CREATE TABLE IF NOT EXISTS collected_fees (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       fee_type TEXT NOT NULL,
@@ -785,6 +822,149 @@ function getBridgeRolling24hVolume(tokenSymbol, customDb = null) {
     total += parseFloat(r.amount) || 0;
   }
   return total;
+}
+
+const BRIDGE_TRANSFER_RANK = {
+  DETECTED: 1,
+  CONFIRMING: 2,
+  BURNED: 3,
+  QUORUM_SIGNED: 4,
+  COMPLETED: 5,
+  FAILED_PERMANENT: 6,
+};
+
+function upsertBridgeTransfer(record, customDb = null) {
+  const db = customDb || getDb();
+  const transferId = String(record.transferId || '').trim();
+  const sourceTxHash = String(record.sourceTxHash || '').trim().toLowerCase();
+  const direction = String(record.direction || '').trim().toUpperCase();
+  const nextStatus = String(record.status || 'DETECTED').trim().toUpperCase();
+  if (!transferId || !sourceTxHash) throw new Error('transferId and sourceTxHash are required');
+  if (direction !== 'BSC_TO_SIRIUS' && direction !== 'SIRIUS_TO_BSC') {
+    throw new Error(`Invalid bridge transfer direction: ${direction}`);
+  }
+  if (!BRIDGE_TRANSFER_RANK[nextStatus]) {
+    throw new Error(`Invalid bridge transfer status: ${nextStatus}`);
+  }
+  const now = Date.now();
+  const tx = db.transaction(() => {
+    const existing = db.prepare(
+      'SELECT status, transfer_id FROM bridge_transfers WHERE transfer_id = ? OR source_tx_hash = ?'
+    ).get(transferId, sourceTxHash);
+    if (existing) {
+      const prevStatus = String(existing.status || '').toUpperCase();
+      if (prevStatus === 'COMPLETED' && nextStatus !== 'COMPLETED') {
+        throw new Error(`Cannot mutate COMPLETED bridge transfer ${transferId} to ${nextStatus}`);
+      }
+      if ((BRIDGE_TRANSFER_RANK[prevStatus] || 0) > (BRIDGE_TRANSFER_RANK[nextStatus] || 0)) {
+        throw new Error(`Backward bridge transfer transition rejected for ${transferId}: ${prevStatus} -> ${nextStatus}`);
+      }
+    }
+    db.prepare(`
+      INSERT INTO bridge_transfers (
+        transfer_id, direction, network_env, token, amount_atomic, amount_wei, fee_wei, net_payout_wei,
+        source_tx_hash, source_block, confirmations, source_address, dest_address,
+        sirius_burn_tx_hash, dest_tx_hash, proof_json, status, error_message, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(source_tx_hash) DO UPDATE SET
+        confirmations = MAX(bridge_transfers.confirmations, excluded.confirmations),
+        source_block = COALESCE(excluded.source_block, bridge_transfers.source_block),
+        sirius_burn_tx_hash = COALESCE(excluded.sirius_burn_tx_hash, bridge_transfers.sirius_burn_tx_hash),
+        dest_tx_hash = COALESCE(excluded.dest_tx_hash, bridge_transfers.dest_tx_hash),
+        proof_json = COALESCE(excluded.proof_json, bridge_transfers.proof_json),
+        status = excluded.status,
+        error_message = COALESCE(excluded.error_message, bridge_transfers.error_message),
+        updated_at = excluded.updated_at
+    `).run(
+      existing ? existing.transfer_id : transferId,
+      direction,
+      String(record.networkEnv || 'testnet2'),
+      String(record.token || '').toUpperCase(),
+      String(record.amountAtomic || '0'),
+      String(record.amountWei || '0'),
+      String(record.feeWei || '0'),
+      String(record.netPayoutWei || record.amountWei || '0'),
+      sourceTxHash,
+      record.sourceBlock != null ? Number(record.sourceBlock) : null,
+      Number(record.confirmations || 0),
+      record.sourceAddress ? String(record.sourceAddress) : null,
+      String(record.destAddress || ''),
+      record.siriusBurnTxHash ? String(record.siriusBurnTxHash).toUpperCase() : null,
+      record.destTxHash ? String(record.destTxHash) : null,
+      record.proofJson ? (typeof record.proofJson === 'string' ? record.proofJson : JSON.stringify(record.proofJson)) : null,
+      nextStatus,
+      record.errorMessage ? String(record.errorMessage).slice(0, 400) : null,
+      record.createdAt || now,
+      now
+    );
+  });
+  tx();
+  return getBridgeTransferBySourceTx(sourceTxHash, db);
+}
+
+function getBridgeTransferBySourceTx(sourceTxHash, customDb = null) {
+  const db = customDb || getDb();
+  return db.prepare('SELECT * FROM bridge_transfers WHERE source_tx_hash = ?').get(String(sourceTxHash || '').trim().toLowerCase());
+}
+
+function getBridgeTransferById(transferId, customDb = null) {
+  const db = customDb || getDb();
+  return db.prepare('SELECT * FROM bridge_transfers WHERE transfer_id = ?').get(String(transferId || '').trim());
+}
+
+function listBridgeTransfers({ address = null, direction = null, networkEnv = null, limit = 50 } = {}, customDb = null) {
+  const db = customDb || getDb();
+  const safeLimit = Math.min(200, Math.max(1, Number(limit) || 50));
+  const clauses = [];
+  const params = [];
+  if (networkEnv) {
+    clauses.push('network_env = ?');
+    params.push(String(networkEnv));
+  }
+  if (direction) {
+    clauses.push('direction = ?');
+    params.push(String(direction).toUpperCase());
+  }
+  if (address) {
+    const clean = String(address).replace(/[- ]/g, '').trim();
+    clauses.push('(UPPER(dest_address) = UPPER(?) OR UPPER(source_address) = UPPER(?))');
+    params.push(clean, clean);
+  }
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  params.push(safeLimit);
+  return db.prepare(`SELECT * FROM bridge_transfers ${where} ORDER BY created_at DESC LIMIT ?`).all(...params);
+}
+
+function recordBridgeReserveSnapshot({ networkEnv, solvent, pausedOnBsc = false, snapshot }, customDb = null) {
+  const db = customDb || getDb();
+  const now = Date.now();
+  db.prepare(`
+    INSERT INTO bridge_reserves_log (network_env, solvent, paused_on_bsc, snapshot_json, checked_at)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(
+    String(networkEnv || 'testnet2'),
+    solvent ? 1 : 0,
+    pausedOnBsc ? 1 : 0,
+    typeof snapshot === 'string' ? snapshot : JSON.stringify(snapshot || {}),
+    now
+  );
+  // Keep latest 1000 snapshots bounded
+  db.prepare(`
+    DELETE FROM bridge_reserves_log WHERE id NOT IN (
+      SELECT id FROM bridge_reserves_log ORDER BY id DESC LIMIT 1000
+    )
+  `).run();
+}
+
+function getLatestBridgeReserveSnapshot(networkEnv = null, customDb = null) {
+  const db = customDb || getDb();
+  const row = networkEnv
+    ? db.prepare('SELECT * FROM bridge_reserves_log WHERE network_env = ? ORDER BY id DESC LIMIT 1').get(String(networkEnv))
+    : db.prepare('SELECT * FROM bridge_reserves_log ORDER BY id DESC LIMIT 1').get();
+  if (!row) return null;
+  let parsed = null;
+  try { parsed = JSON.parse(row.snapshot_json); } catch (_) {}
+  return { ...row, solvent: Boolean(row.solvent), pausedOnBsc: Boolean(row.paused_on_bsc), snapshot: parsed };
 }
 
 function recordCollectedFee(feeRecord, customDb = null) {
@@ -1551,6 +1731,12 @@ module.exports = {
   saveBridgeSwapRecord,
   getBridgeSwapRecord,
   getBridgeRolling24hVolume,
+  upsertBridgeTransfer,
+  getBridgeTransferBySourceTx,
+  getBridgeTransferById,
+  listBridgeTransfers,
+  recordBridgeReserveSnapshot,
+  getLatestBridgeReserveSnapshot,
   recordCollectedFee,
   getCollectedFeesSummary,
   recordFaucetClaim,
