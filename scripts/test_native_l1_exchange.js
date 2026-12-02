@@ -1361,5 +1361,45 @@ async function testAsync(name, fn) {
     }).valid, false);
   });
 
+  await test('36. XPX/BNB 10-decimal tick scale & side-aware bucketing prevent bid/ask price collision', () => {
+    const bnbCfg = l1.getPairConfig('xpx_bnb');
+    assert.strictEqual(bnbCfg.priceDecimals, 10);
+    assert.strictEqual(bnbCfg.priceTickScale, 1e10);
+
+    // Live-like XPX/BNB offers that previously collapsed to the same 8-decimal tick (16 -> 0.00000016)
+    const bidTop = l1.normalizeRawL1Offer({
+      owner: MAKER_A,
+      amount: '515',
+      initialAmount: '515',
+      initialCost: '3281862746', // ~0.000000156923 BNB/XPX
+      deadline: 99999999,
+    }, l1.EXCHANGE_OFFER_TYPE.SELL_OFFER, bnbCfg, 100);
+    const bidSecond = l1.normalizeRawL1Offer({
+      owner: MAKER_B,
+      amount: '1092',
+      initialAmount: '1092',
+      initialCost: '7000000000', // 0.000000156000 BNB/XPX
+      deadline: 99999999,
+    }, l1.EXCHANGE_OFFER_TYPE.SELL_OFFER, bnbCfg, 100);
+    const askTop = l1.normalizeRawL1Offer({
+      owner: MAKER_C,
+      amount: '196',
+      initialAmount: '196',
+      initialCost: '1224000000', // ~0.000000160131 BNB/XPX
+      deadline: 99999999,
+    }, l1.EXCHANGE_OFFER_TYPE.BUY_OFFER, bnbCfg, 100);
+
+    const depth = l1.aggregateOffersToDepth([bidTop, bidSecond], [askTop], bnbCfg, 100);
+    assert.strictEqual(depth.price_tick_scale, 1e10);
+    assert.strictEqual(depth.price_decimals, 10);
+    assert.strictEqual(depth.bids.length, 2, 'Distinct XPX/BNB bids must stay separated');
+    assert.strictEqual(depth.asks.length, 1);
+    assert.strictEqual(depth.best_bid, 1569, 'Bid 1.56923e-7 floors to 1569 (0.0000001569)');
+    assert.strictEqual(depth.best_ask, 1602, 'Ask 1.60131e-7 ceils to 1602 (0.0000001602)');
+    assert.ok(depth.best_bid_float < depth.best_ask_float, 'Best bid must stay strictly below best ask');
+    assert.ok(depth.best_ask_float >= askTop.priceQuotePerXpx, 'Displayed ask must be >= raw ask so clicking to buy fills');
+    assert.ok(depth.best_bid_float <= bidTop.priceQuotePerXpx, 'Displayed bid must be <= raw bid so clicking to sell fills');
+  });
+
   console.log(`\n🎉 Native Sirius L1 Exchange Suite: ${passed} tests passed.\n`);
 })();

@@ -1404,7 +1404,7 @@ const server = http.createServer((req, res) => {
       if (market === 'xpx_bnb' && cachedOracle.priceBnb) defaultPrice = cachedOracle.priceBnb;
       if (market === 'xpx_usdt' && cachedOracle.priceUsdt) defaultPrice = cachedOracle.priceUsdt;
     }
-    const decimals = market === 'xpx_bnb' ? 8 : 6;
+    const decimals = market === 'xpx_bnb' ? 10 : 6;
 
     if (fs.existsSync(tradesPath)) {
       try {
@@ -1532,9 +1532,9 @@ const server = http.createServer((req, res) => {
           quoteSymbol: 'BNB',
           baseMosaicId: l1Config.XPX_MOSAIC_ID,
           quoteMosaicId: l1Config.BNB_MOSAIC_ID,
-          priceDecimals: 8,
+          priceDecimals: 10,
           amountDecimals: 6,
-          tickSize: 0.00000001,
+          tickSize: 0.0000000001,
           minOrderAmount: 1,
         },
       ],

@@ -78,6 +78,7 @@ const SUPPORTED_PAIRS = {
     baseDecimals: 6,
     quoteDecimals: 6,
     priceDecimals: 6,
+    priceTickScale: PRICE_TICK_SCALE,
     minBaseAtomic: 1_000_000n, // 1 XPX minimum practical order
   },
   xpx_bnb: {
@@ -89,7 +90,8 @@ const SUPPORTED_PAIRS = {
     quoteMosaicId: String(config.BNB_MOSAIC_ID || '').toUpperCase(),
     baseDecimals: 6,
     quoteDecimals: 6,
-    priceDecimals: 8,
+    priceDecimals: 10,
+    priceTickScale: 1e10, // 10-decimal precision so ~1.5e-7 BNB/XPX levels never collapse into 8-decimal buckets
     minBaseAtomic: 1_000_000n,
   },
   bnb_usdt: {
@@ -105,6 +107,7 @@ const SUPPORTED_PAIRS = {
     baseDecimals: 6,
     quoteDecimals: 6,
     priceDecimals: 2,
+    priceTickScale: PRICE_TICK_SCALE,
     minBaseAtomic: 1_000n, // 0.001 BNB minimum practical 2-hop swap
   },
 };
@@ -330,7 +333,12 @@ function normalizeRawL1Offer(dto, catapultType, pairCfg, currentHeight = 0) {
   const priceQuotePerXpx = initialBaseFloat > 0 ? initialQuoteFloat / initialBaseFloat : 0;
   if (!(priceQuotePerXpx > 0) || !Number.isFinite(priceQuotePerXpx)) return null;
 
-  const priceTick = Math.round(priceQuotePerXpx * PRICE_TICK_SCALE);
+  const tickScale = Number(pairCfg.priceTickScale) > 0 ? Number(pairCfg.priceTickScale) : PRICE_TICK_SCALE;
+  const scaledPrice = priceQuotePerXpx * tickScale;
+  // Side-aware tick quantization: bids floor (never round up into asks), asks ceil (never round down into bids)
+  const priceTick = catapultType === EXCHANGE_OFFER_TYPE.SELL_OFFER
+    ? Math.max(1, Math.floor(scaledPrice + 1e-9))
+    : Math.max(1, Math.ceil(scaledPrice - 1e-9));
   const residualCostAtomic = dto.residualCost !== undefined ? u64DtoToBigInt(dto.residualCost) : null;
 
   return {
@@ -371,6 +379,8 @@ function aggregateOffersToDepth(rawBids, rawAsks, pairCfg, currentHeight = 0) {
     return a.deadlineHeight - b.deadlineHeight;
   });
 
+  const tickScale = Number(pairCfg.priceTickScale) > 0 ? Number(pairCfg.priceTickScale) : PRICE_TICK_SCALE;
+
   const groupLevels = (offers, desc) => {
     const map = new Map();
     for (const o of offers) {
@@ -384,9 +394,10 @@ function aggregateOffersToDepth(rawBids, rawAsks, pairCfg, currentHeight = 0) {
         prev.order_count += 1;
         if (o.pending) prev.pending_count = (prev.pending_count || 0) + 1;
       } else {
+        const bucketFloat = o.priceTick / tickScale;
         map.set(key, {
           price: o.priceTick,
-          price_float: o.priceQuotePerXpx,
+          price_float: bucketFloat,
           total_depth: Number(o.remainingXpxAtomic),
           total_amount: o.remainingXpxAtomic,
           total_quote: o.amountAtomic,
@@ -413,6 +424,8 @@ function aggregateOffersToDepth(rawBids, rawAsks, pairCfg, currentHeight = 0) {
     symbol: pairCfg.symbol,
     base_mosaic_hex: '0x' + pairCfg.baseMosaicId,
     quote_mosaic_hex: '0x' + pairCfg.quoteMosaicId,
+    price_tick_scale: tickScale,
+    price_decimals: pairCfg.priceDecimals,
     block_height: currentHeight,
     updated_at: Date.now(),
     best_bid: bestBid,
@@ -837,6 +850,8 @@ function buildSynthetic2HopDepth(xpxUsdtDepth, xpxBnbDepth) {
     base_mosaic_hex: '0x' + pairCfg.baseMosaicId,
     quote_mosaic_hex: '0x' + pairCfg.quoteMosaicId,
     bridge_mosaic_hex: '0x' + pairCfg.bridgeMosaicId,
+    price_tick_scale: Number(pairCfg.priceTickScale) > 0 ? Number(pairCfg.priceTickScale) : PRICE_TICK_SCALE,
+    price_decimals: pairCfg.priceDecimals,
     block_height: height,
     updated_at: Date.now(),
     best_bid: bestBid,
@@ -2242,7 +2257,7 @@ async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } 
             side: takerSide,
             taker_side: takerSide === 'BUY' ? 'Buy' : 'Sell',
             price,
-            price_tick: Math.round(price * PRICE_TICK_SCALE),
+            price_tick: Math.round(price * (Number(pairCfg.priceTickScale) > 0 ? Number(pairCfg.priceTickScale) : PRICE_TICK_SCALE)),
             baseAmount,
             quoteAmount,
             base_amount: Number(baseAtomic),
