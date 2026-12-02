@@ -1545,7 +1545,7 @@ function computeTicker24h(depthSnapshot, trades) {
 
 const DEPTH_CACHE_TTL_MS = 4000;
 const TRADES_CACHE_TTL_MS = 8000;
-const BLOCK_TS_CACHE_MAX = 500;
+const BLOCK_TS_CACHE_MAX = 5000;
 const MEMPOOL_TX_TTL_MS = 45000; // Auto-expire pending reservation if not confirmed within 45s (~3 blocks)
 const MAX_MEMPOOL_ENTRIES = 2000;
 const MAX_MEMPOOL_TXS_PER_SIGNER = 4; // Anti-DoS cap per signer publicKey
@@ -1640,7 +1640,8 @@ const depthCache = new Map();          // market -> { ts, data (confirmed) }
 const depthInFlight = new Map();       // market -> Promise
 const tradesCache = new Map();         // market -> { ts, trades }
 const tradesInFlight = new Map();      // market -> Promise
-const blockTimestampCache = new Map(); // height -> unixMs
+const blockTimestampCache = new Map(); // height -> immutable on-chain unixMs
+const blockTimestampInFlight = new Map(); // height -> Promise<number|null>
 const mempoolTxMap = new Map();        // txHash -> { txHash, createdAtMs, expiresAtMs, pair, actions: [...] }
 const recentWsBlocks = [];             // ring buffer of recent Sirius WS blocks for exact real-time block cadence
 let chainTimingCache = null;           // { ts, data }
@@ -1961,23 +1962,74 @@ function applyMempoolOverlayToDepth(confirmedDepth, pairCfg, nowMs = Date.now())
 
 async function fetchBlockTimestampMs(height) {
   const h = Number(height);
-  if (!(h > 0)) return Date.now();
+  if (!Number.isFinite(h) || h <= 0) return null;
   if (blockTimestampCache.has(h)) return blockTimestampCache.get(h);
-  try {
-    const blk = await l1Client.withNodeFailover(async (_, nodeUrl) => {
-      return await l1Client.fetchJson(`${nodeUrl}/block/${h}`, 4000);
-    });
-    const rawTs = u64DtoToBigInt(blk && blk.block && blk.block.timestamp);
-    const unixMs = rawTs > 0n ? NEMESIS_EPOCH_MS + Number(rawTs) : Date.now();
-    if (blockTimestampCache.size >= BLOCK_TS_CACHE_MAX) {
-      const firstKey = blockTimestampCache.keys().next().value;
-      blockTimestampCache.delete(firstKey);
+  if (blockTimestampInFlight.has(h)) return blockTimestampInFlight.get(h);
+
+  const req = (async () => {
+    try {
+      const blk = await l1Client.withNodeFailover(async (_, nodeUrl) => {
+        return await l1Client.fetchJson(`${nodeUrl}/block/${h}`, 4000);
+      });
+      const rawTs = u64DtoToBigInt(blk && blk.block && blk.block.timestamp);
+      if (!(rawTs > 0n)) return null;
+      const unixMs = NEMESIS_EPOCH_MS + Number(rawTs);
+      if (blockTimestampCache.size >= BLOCK_TS_CACHE_MAX) {
+        const firstKey = blockTimestampCache.keys().next().value;
+        blockTimestampCache.delete(firstKey);
+      }
+      blockTimestampCache.set(h, unixMs);
+      return unixMs;
+    } catch (_) {
+      return null;
+    } finally {
+      blockTimestampInFlight.delete(h);
     }
-    blockTimestampCache.set(h, unixMs);
-    return unixMs;
-  } catch (_) {
-    return Date.now();
+  })();
+
+  blockTimestampInFlight.set(h, req);
+  return req;
+}
+
+/**
+ * Fetch immutable on-chain timestamps for ALL uncached block heights in bounded parallel batches.
+ */
+async function ensureBlockTimestampsLoaded(heights, batchSize = 10) {
+  const uncached = Array.from(
+    new Set((heights || []).map((h) => Number(h)).filter((h) => Number.isFinite(h) && h > 0 && !blockTimestampCache.has(h)))
+  );
+  for (let i = 0; i < uncached.length; i += batchSize) {
+    const slice = uncached.slice(i, i + batchSize);
+    await Promise.allSettled(slice.map((h) => fetchBlockTimestampMs(h)));
   }
+}
+
+/**
+ * Resolve a deterministic historical timestamp for a confirmed block height.
+ * Never fabricates Date.now() — uses exact cached block header timestamp, or deterministically
+ * interpolates from the nearest known cached block header if a single RPC call transiently failed.
+ */
+function resolveImmutableBlockTimestampMs(height) {
+  const h = Number(height);
+  if (!Number.isFinite(h) || h <= 0) return null;
+  if (blockTimestampCache.has(h)) return blockTimestampCache.get(h);
+
+  let nearestHeight = null;
+  let nearestTs = null;
+  let minDiff = Infinity;
+  for (const [cachedH, cachedTs] of blockTimestampCache.entries()) {
+    const diff = Math.abs(cachedH - h);
+    if (diff < minDiff) {
+      minDiff = diff;
+      nearestHeight = cachedH;
+      nearestTs = cachedTs;
+    }
+  }
+  if (nearestHeight !== null && nearestTs !== null) {
+    const est = nearestTs + (h - nearestHeight) * DEFAULT_BLOCK_TIME_MS;
+    return est > NEMESIS_EPOCH_MS ? est : null;
+  }
+  return null;
 }
 
 /**
@@ -2160,7 +2212,7 @@ async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } 
       const price = totalUsdt / totalBnb;
       // If taker bought XPX with USDT on leg 1 (uLegs[0].side === 'BUY'), then taker BOUGHT BNB with USDT!
       const side = uLegs[0].side === 'BUY' ? 'BUY' : 'SELL';
-      const tsMs = uLegs[0].timestamp || bLegs[0].timestamp || Date.now();
+      const tsMs = uLegs[0].timestamp || bLegs[0].timestamp || null;
       const bnbAtomic = Math.round(totalBnb * 1e6);
       const usdtAtomic = Math.round(totalUsdt * 1e6);
       if (bnbAtomic <= 0 || usdtAtomic <= 0) continue;
@@ -2186,11 +2238,11 @@ async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } 
         maker_pubkey: bLegs[0].makerPublicKey || '',
         taker_pubkey: uLegs[0].takerPublicKey || '',
         timestamp: tsMs,
-        time: new Date(tsMs).toISOString(),
+        time: tsMs ? new Date(tsMs).toISOString() : '',
         source: 'native_l1_2hop_exchange',
       });
     }
-    syntheticTrades.sort((a, b) => (b.blockHeight - a.blockHeight) || (b.timestamp - a.timestamp));
+    syntheticTrades.sort((a, b) => (b.blockHeight - a.blockHeight) || ((b.timestamp || 0) - (a.timestamp || 0)));
     return syntheticTrades.slice(0, safeLimit);
   }
   const cached = tradesCache.get(pairCfg.market);
@@ -2216,11 +2268,11 @@ async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } 
       const baseScale = Math.pow(10, pairCfg.baseDecimals);
       const quoteScale = Math.pow(10, pairCfg.quoteDecimals);
 
-      // Collect unique heights for batch timestamp lookup (bounded to latest 25 heights; resilient to individual failures)
+      // Fetch immutable on-chain block timestamps for ALL unique heights in txRows (batched; never falls back to Date.now())
       const uniqueHeights = Array.from(
         new Set(txRows.map((r) => Number(u64DtoToBigInt(r && r.meta && r.meta.height))).filter((h) => h > 0))
-      ).slice(0, 25);
-      await Promise.allSettled(uniqueHeights.map((h) => fetchBlockTimestampMs(h)));
+      );
+      await ensureBlockTimestampsLoaded(uniqueHeights, 10);
 
       for (const row of txRows) {
         const meta = row.meta || {};
@@ -2228,7 +2280,7 @@ async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } 
         const height = Number(u64DtoToBigInt(meta.height));
         const txHash = String(meta.hash || meta.aggregateHash || '').toUpperCase();
         const taker = normalizePubKey(tx.signer) || '';
-        const tsMs = blockTimestampCache.get(height) || Date.now();
+        const tsMs = resolveImmutableBlockTimestampMs(height);
         const offers = Array.isArray(tx.offers) ? tx.offers : [];
 
         for (let idx = 0; idx < offers.length; idx++) {
@@ -2269,13 +2321,13 @@ async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } 
             maker_pubkey: normalizePubKey(o.owner) || '',
             taker_pubkey: taker,
             timestamp: tsMs,
-            time: new Date(tsMs).toISOString(),
+            time: tsMs ? new Date(tsMs).toISOString() : '',
             source: 'native_l1_exchange',
           });
         }
       }
 
-      parsed.sort((a, b) => (b.blockHeight - a.blockHeight) || (b.timestamp - a.timestamp));
+      parsed.sort((a, b) => (b.blockHeight - a.blockHeight) || ((b.timestamp || 0) - (a.timestamp || 0)));
       tradesCache.set(pairCfg.market, { ts: Date.now(), trades: parsed });
       return parsed;
     } catch (err) {
@@ -3234,6 +3286,8 @@ module.exports = {
   getL1MarketDepth,
   getAccountL1Offers,
   getL1RecentTrades,
+  fetchBlockTimestampMs,
+  resolveImmutableBlockTimestampMs,
   buildOrderQuote,
   buildReplacePlan,
   buildCancelPlan,

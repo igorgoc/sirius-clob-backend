@@ -1401,5 +1401,18 @@ async function testAsync(name, fn) {
     assert.ok(depth.best_bid_float <= bidTop.priceQuotePerXpx, 'Displayed bid must be <= raw bid so clicking to sell fills');
   });
 
+  await test('37. Confirmed block trade timestamps never fabricate Date.now()', async () => {
+    assert.strictEqual(await l1.fetchBlockTimestampMs(0), null);
+    assert.strictEqual(await l1.fetchBlockTimestampMs(-5), null);
+    assert.strictEqual(await l1.fetchBlockTimestampMs(NaN), null);
+    assert.strictEqual(l1.resolveImmutableBlockTimestampMs(0), null);
+    assert.strictEqual(l1.resolveImmutableBlockTimestampMs(-1), null);
+    // Calling resolveImmutableBlockTimestampMs twice when empty must return stable null (never drifting Date.now())
+    const r1 = l1.resolveImmutableBlockTimestampMs(9586407);
+    await new Promise((r) => setTimeout(r, 15));
+    const r2 = l1.resolveImmutableBlockTimestampMs(9586407);
+    assert.strictEqual(r1, r2, 'Unfetched block timestamp must never drift with Date.now()');
+  });
+
   console.log(`\n🎉 Native Sirius L1 Exchange Suite: ${passed} tests passed.\n`);
 })();
