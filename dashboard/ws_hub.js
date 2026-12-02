@@ -412,9 +412,18 @@ function attachClobWebSocketHub(httpServer, { clusterDir, clobApi, nativeL1Excha
   }, HEARTBEAT_INTERVAL_MS);
   if (heartbeatTimer.unref) heartbeatTimer.unref();
 
-  // Lightweight 1s change-detector for out-of-band updates (e.g. autonomous Market Maker daemon)
+  // Legacy 1s change-detector: ONLY runs if a legacy mode='clob' client is connected
+  // (zero disk I/O in Native L1 Exchange mode!)
   const watchTimer = setInterval(() => {
     if (wss.clients.size === 0) return;
+    let hasLegacyClobClient = false;
+    for (const ws of wss.clients) {
+      if (ws.readyState === WebSocket.OPEN && ws.subscribedMode !== 'l1') {
+        hasLegacyClobClient = true;
+        break;
+      }
+    }
+    if (!hasLegacyClobClient) return;
     broadcastMarketUpdate('xpx_usdt');
     broadcastMarketUpdate('xpx_bnb');
   }, WATCH_INTERVAL_MS);

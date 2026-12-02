@@ -448,15 +448,15 @@ async function main() {
     assert.ok(workerSrc.includes('poolMode = false') && workerSrc.includes("msg.type === 'execute'"), 'poolMode missing from wasm_worker.js');
   });
 
-  await test('Track 1: Maker/Taker participantContexts attached & ViewClobExchange enforces strict publicKey + cumulative cap', () => {
+  await test('Track 1: Maker/Taker participantContexts attached & ViewClobExchange strictly uses Native L1 DEX', () => {
     const apiSrc = fs.readFileSync(path.join(__dirname, '../dashboard/clob_api.js'), 'utf8');
     assert.ok(apiSrc.includes('participantContexts[mkPub]') && apiSrc.includes('signedOrderContext:'), 'clob_api.js must persist signedOrderContext and attach participantContexts for Makers');
     const vuePath = path.resolve(__dirname, '../../web-wallet-exchange/src/modules/services/submodule/clob/views/ViewClobExchange.vue');
     if (fs.existsSync(vuePath)) {
       const vueSrc = fs.readFileSync(vuePath, 'utf8');
-      assert.ok(vueSrc.includes('cumulativeOrderOutflows'), 'ViewClobExchange.vue must track cumulative partial-fill outflows');
-      assert.ok(vueSrc.includes('candidateCtx.publicKey &&'), 'ViewClobExchange.vue must strictly require publicKey on orderContext');
-      assert.ok(!vueSrc.includes('(!ctx.publicKey ||'), 'Weak !ctx.publicKey fallback must be removed');
+      assert.ok(vueSrc.includes('buildAndSignL1TxPlan'), 'ViewClobExchange.vue must sign native L1 transactions locally');
+      assert.ok(!vueSrc.includes('/api/clob/order'), 'Legacy /api/clob/order must be disconnected from ViewClobExchange.vue');
+      assert.ok(!vueSrc.includes('/api/clob/trading-account/'), 'Legacy Smart Trading Account endpoints must be disconnected from ViewClobExchange.vue');
     }
   });
 

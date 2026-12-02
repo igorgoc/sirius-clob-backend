@@ -26,6 +26,7 @@ const { attachClobWebSocketHub } = require('./ws_hub');
 let clobWsHub = null;
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 8088;
+const ENABLE_LEGACY_CLOB = process.env.ENABLE_LEGACY_CLOB === 'true';
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CLUSTER_DIR = path.join(ROOT_DIR, 'cluster');
 const SERVER_STARTED_AT = new Date().toISOString();
@@ -771,6 +772,41 @@ const server = http.createServer((req, res) => {
       }));
       return;
     }
+  }
+
+  // Disconnect legacy off-chain CLOB & Smart Trading mutation endpoints by default (Native L1 DEX only)
+  if (
+    !ENABLE_LEGACY_CLOB &&
+    req.method === 'POST' &&
+    (
+      pathname === '/api/clob/order' ||
+      pathname === '/api/clob/cancel' ||
+      pathname === '/api/clob/cancel/batch' ||
+      pathname === '/api/clob/cancel/all' ||
+      pathname === '/api/clob/deposit' ||
+      pathname === '/api/clob/withdraw' ||
+      pathname === '/api/clob/emergency-unlock' ||
+      pathname === '/api/clob/account/activate-trading-account' ||
+      pathname === '/api/clob/trading-account/cosign-withdrawal' ||
+      pathname === '/api/clob/trading-account/cosign-settlement' ||
+      pathname === '/api/clob/mm/start' ||
+      pathname === '/api/clob/mm/step'
+    )
+  ) {
+    parseJsonBody(req)
+      .then(() => {
+        res.writeHead(410, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: false,
+          code: 'LEGACY_CLOB_DISCONNECTED',
+          error: 'Legacy off-chain CLOB and Smart Trading endpoints are disconnected. Use /api/l1-exchange/* (Sirius Native L1 DEX).',
+        }));
+      })
+      .catch((err) => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
   }
 
   // API Endpoints
@@ -3851,9 +3887,58 @@ function reconcileHistoricalFees() {
 const HOST = process.env.HOST || '0.0.0.0';
 server.listen(PORT, HOST, () => {
   console.log(`==================================================================`);
-  console.log(`🚀 Sirius Devnet Cockpit Dashboard running at:`);
+  console.log(`🚀 Sirius Native L1 Exchange Gateway running at:`);
   console.log(`👉 http://${HOST}:${PORT}`);
+  console.log(`⚡ Mode: 100% Non-Custodial Native L1 DEX (catapult.plugins.exchange)`);
+  console.log(`   Legacy off-chain CLOB daemons: ${ENABLE_LEGACY_CLOB ? 'ENABLED (opt-in)' : 'DISABLED (disconnected)'}`);
   console.log(`==================================================================`);
+
+  // Attach Real-Time WebSocket Streaming Hub (/ws/clob?mode=l1)
+  try {
+    clobWsHub = attachClobWebSocketHub(server, {
+      clusterDir: CLUSTER_DIR,
+      clobApi,
+      nativeL1Exchange,
+      enrichTradeWithTimestamp,
+    });
+    console.log('[WebSocket Hub] Real-time Native L1 Exchange streaming active on /ws/clob?mode=l1');
+  } catch (wsErr) {
+    console.warn('[WebSocket Hub] Could not attach WebSocket server:', wsErr.message);
+  }
+
+  // Start Native L1 Exchange (catapult.plugins.exchange) live Sirius /ws block stream & orderbook indexer
+  try {
+    nativeL1Exchange.startBackgroundPoller((market, snapshot) => {
+      if (clobWsHub && typeof clobWsHub.broadcastL1MarketUpdate === 'function') {
+        clobWsHub.broadcastL1MarketUpdate(market, snapshot);
+      }
+    }, 6000);
+    console.log('[Native L1 Exchange] Live catapult.plugins.exchange indexer, 2-hop router & 2-of-3 BFT services active (/api/l1-exchange/*)');
+  } catch (l1Err) {
+    console.warn('[Native L1 Exchange] Poller init notice:', l1Err.message);
+  }
+
+  // Start autonomous BSC <-> Sirius Cross-Chain Swap Relayer
+  swapApi.startAutoRelayer();
+
+  // Optional Pillar 2: Smart Deadband Native L1 Market Maker (0 gas when quiet, ±3% BFT collar)
+  if (process.env.ENABLE_L1_MARKET_MAKER === 'true') {
+    const mmIntervalMs = Math.max(15000, Number(process.env.L1_MM_INTERVAL_MS || 60000));
+    setInterval(() => {
+      nativeL1MarketMaker.runMarketMakerStep().catch((err) => {
+        console.warn('[Native L1 MM] Step notice:', err.message);
+      });
+    }, mmIntervalMs);
+    console.log(`[Native L1 MM] Collar-guarded smart deadband market maker active (every ${mmIntervalMs / 1000}s)`);
+  }
+
+  // =========================================================================
+  // LEGACY OFF-CHAIN CLOB / VAULT / SMART TRADING DAEMONS (DISCONNECTED BY DEFAULT)
+  // Set ENABLE_LEGACY_CLOB=true only if explicitly needed for historical migration.
+  // =========================================================================
+  if (!ENABLE_LEGACY_CLOB) {
+    return;
+  }
 
   // Ensure historical fees are reconciled in SQLite collected_fees table
   reconcileHistoricalFees();
@@ -3880,34 +3965,6 @@ server.listen(PORT, HOST, () => {
   } catch (vmInitErr) {
     console.warn('[BFT Engine] Embedded VM startup skipped:', vmInitErr.message);
   }
-
-  // Attach Real-Time WebSocket Streaming Hub (/ws/clob)
-  try {
-    clobWsHub = attachClobWebSocketHub(server, {
-      clusterDir: CLUSTER_DIR,
-      clobApi,
-      nativeL1Exchange,
-      enrichTradeWithTimestamp,
-    });
-    console.log('[WebSocket Hub] Real-time CLOB & Native L1 Exchange streaming active on /ws/clob');
-  } catch (wsErr) {
-    console.warn('[WebSocket Hub] Could not attach WebSocket server:', wsErr.message);
-  }
-
-  // Start Native L1 Exchange (catapult.plugins.exchange) live orderbook poller
-  try {
-    nativeL1Exchange.startBackgroundPoller((market, snapshot) => {
-      if (clobWsHub && typeof clobWsHub.broadcastL1MarketUpdate === 'function') {
-        clobWsHub.broadcastL1MarketUpdate(market, snapshot);
-      }
-    }, 6000);
-    console.log('[Native L1 Exchange] Live catapult.plugins.exchange indexer & smart router active (/api/l1-exchange/*)');
-  } catch (l1Err) {
-    console.warn('[Native L1 Exchange] Poller init notice:', l1Err.message);
-  }
-
-  // Start autonomous BSC Testnet block watcher & relayer
-  swapApi.startAutoRelayer();
 
   // Sync and periodically cache real on-chain vault balances from Sirius Testnet 2
   clobApi.syncVaultBalancesFromTestnet2();
