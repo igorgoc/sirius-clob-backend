@@ -663,9 +663,11 @@ function computeSweepPlan({
   }
 
   const requiresAggregate = txDescriptors.length > 1;
+  // Catapult only charges (block.feeMultiplier * txSize) up to maxFee; setting a comfortable
+  // ceiling (~0.25-0.45 XPX = ~$0.00002) guarantees next-block (15s) inclusion across ALL harvesters!
   const estimatedMaxFeeAtomic = requiresAggregate
-    ? 200_000n + BigInt(legs.length) * 15_000n
-    : 100_000n + BigInt(legs.length) * 20_000n;
+    ? 400_000n + BigInt(legs.length) * 25_000n
+    : 250_000n + BigInt(legs.length) * 35_000n;
 
   const baseScale = Math.pow(10, pairCfg.baseDecimals);
   const quoteScale = Math.pow(10, pairCfg.quoteDecimals);
@@ -1203,7 +1205,7 @@ function compute2HopSweepPlan({
   }
 
   const totalLegsCount = hop1Legs.length + hop2Legs.length;
-  const estimatedMaxFeeAtomic = 200_000n + BigInt(totalLegsCount) * 15_000n;
+  const estimatedMaxFeeAtomic = 450_000n + BigInt(totalLegsCount) * 25_000n;
   const leftoverBridgeXpxAtomic = hop1XpxReceived - hop2XpxSpent;
   const remainingBnbAtomic = targetBnbAtomic > totalBnbAtomic ? targetBnbAtomic - totalBnbAtomic : 0n;
 
@@ -2141,7 +2143,7 @@ async function buildCancelPlan({ accountId, pair, side }) {
       networkType: config.NETWORK_TYPE,
       generationHash: config.GENERATION_HASH,
       bundleType: 'REMOVE_EXCHANGE_OFFER',
-      maxFeeAtomic: '100000',
+      maxFeeAtomic: '250000',
       transactions: [
         {
           kind: 'REMOVE_EXCHANGE_OFFER',

@@ -2273,7 +2273,8 @@ const server = http.createServer((req, res) => {
         try {
           const publicKey = body.publicKey || parsedUrl.searchParams.get('publicKey');
           const address = body.address || parsedUrl.searchParams.get('address');
-          const result = await clobApi.claimFaucet(publicKey, address);
+          const directL1 = body.directL1 !== undefined ? Boolean(body.directL1) : true;
+          const result = await clobApi.claimFaucet(publicKey, address, { directL1 });
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));
         } catch (err) {

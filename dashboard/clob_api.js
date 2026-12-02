@@ -4626,7 +4626,7 @@ async function _cancelAllOrdersUnlocked(cancelAllReq) {
 /**
  * Faucet Claim: Broadcasts real on-chain Sirius Testnet 2 transfer of XPX (gas) + USDT (collateral)
  */
-async function claimFaucet(publicKey, addressOverride = null) {
+async function claimFaucet(publicKey, addressOverride = null, options = {}) {
   const isMainnet = String(testnet2Config.NETWORK_ENV || '').toLowerCase() === 'mainnet' ||
                     String(process.env.SIRIUS_NETWORK || '').toLowerCase() === 'mainnet' ||
                     String(process.env.NETWORK_ENV || '').toLowerCase() === 'mainnet';
@@ -4636,11 +4636,12 @@ async function claimFaucet(publicKey, addressOverride = null) {
   const callerKey = normalizeKey(publicKey).toLowerCase();
   let recipientAddress = addressOverride;
   let deliveredToTradingAccount = false;
+  // Native L1 DEX trades directly from the user's Main Wallet; never redirect faucet coins
+  // to a legacy Smart Trading Account when directL1 is true (or by default when an explicit address is passed).
+  const directL1 = options && options.directL1 !== undefined ? Boolean(options.directL1) : true;
 
-  // If the user has an active 2-of-2 Smart Trading Account, send faucet coins directly
-  // to their Trading Account so they can trade immediately without a manual Top-Up step!
   let activeTradingAcc = null;
-  if (callerKey && callerKey.length === 64) {
+  if (!directL1 && callerKey && callerKey.length === 64) {
     try {
       const acc = clobDb.getTradingAccountByOwner(callerKey);
       if (acc && acc.status === 'active' && acc.trading_address) {
