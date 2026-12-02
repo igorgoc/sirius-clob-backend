@@ -793,19 +793,12 @@ const server = http.createServer((req, res) => {
       pathname === '/api/clob/mm/step'
     )
   ) {
-    parseJsonBody(req)
-      .then(() => {
-        res.writeHead(410, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          ok: false,
-          code: 'LEGACY_CLOB_DISCONNECTED',
-          error: 'Legacy off-chain CLOB and Smart Trading endpoints are disconnected. Use /api/l1-exchange/* (Sirius Native L1 DEX).',
-        }));
-      })
-      .catch((err) => {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: err.message }));
-      });
+    res.writeHead(410, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      ok: false,
+      code: 'LEGACY_CLOB_DISCONNECTED',
+      error: 'Legacy off-chain CLOB and Smart Trading endpoints are disconnected. Use /api/l1-exchange/* (Sirius Native L1 DEX).',
+    }));
     return;
   }
 
@@ -879,13 +872,15 @@ const server = http.createServer((req, res) => {
       }
     }, 1000);
 
-    req.on('close', () => {
+    const cleanupLogStream = () => {
       if (!streamClosed) {
         streamClosed = true;
         activeLogStreams = Math.max(0, activeLogStreams - 1);
       }
       clearInterval(interval);
-    });
+    };
+    req.on('close', cleanupLogStream);
+    res.on('close', cleanupLogStream);
     return;
   }
 

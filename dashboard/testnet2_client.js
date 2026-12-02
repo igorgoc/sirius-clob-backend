@@ -213,7 +213,9 @@ async function getAccountOnChainBalances(rawAddress, forceRefresh = false) {
         }
       })
   ).finally(() => {
-    inFlightBalanceFetches.delete(normAddr);
+    if (inFlightBalanceFetches.get(normAddr) === fetchPromise) {
+      inFlightBalanceFetches.delete(normAddr);
+    }
   });
 
   inFlightBalanceFetches.set(normAddr, fetchPromise);

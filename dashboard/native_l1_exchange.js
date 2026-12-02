@@ -284,7 +284,7 @@ function solveMinMosaicForAtLeastXpx(offer, minXpxAtomic) {
     const mid = (lo + hi) >> 1n;
     const c = costFn(initialCost, initialAmount, mid);
     if (c >= needXpx) {
-      if (c <= maxOfferXpx) {
+      if (c <= cappedMaxXpx) {
         bestMosaic = mid;
         bestCost = c;
       }
@@ -294,10 +294,10 @@ function solveMinMosaicForAtLeastXpx(offer, minXpxAtomic) {
     }
   }
 
-  if (bestMosaic > 0n && bestCost >= needXpx && bestCost <= maxOfferXpx) {
+  if (bestMosaic > 0n && bestCost >= needXpx && bestCost <= cappedMaxXpx) {
     return { mosaicAmount: bestMosaic, costXpx: bestCost };
   }
-  return solveMatchMosaicForTargetXpx(offer, maxOfferXpx);
+  return solveMatchMosaicForTargetXpx(offer, cappedMaxXpx);
 }
 
 /**
@@ -1143,45 +1143,51 @@ function compute2HopSweepPlan({
 
   const baseScale = Math.pow(10, pairCfg.baseDecimals);
   const quoteScale = Math.pow(10, pairCfg.quoteDecimals);
-  const filledBnbFloat = Number(totalBnbAtomic) / baseScale;
-  const filledUsdtFloat = Number(totalUsdtAtomic) / quoteScale;
-  const averageFillPrice = filledBnbFloat > 0 ? filledUsdtFloat / filledBnbFloat : null;
+  let filledBnbFloat = Number(totalBnbAtomic) / baseScale;
+  let filledUsdtFloat = Number(totalUsdtAtomic) / quoteScale;
+  let averageFillPrice = filledBnbFloat > 0 ? filledUsdtFloat / filledBnbFloat : null;
 
-  // Enforce Limit / Slippage Price Bound if requested
-  if (limitPrice !== null && averageFillPrice !== null) {
-    const violatesLimit = normSide === 'BUY'
-      ? averageFillPrice > limitPrice * 1.000001
-      : averageFillPrice < limitPrice * 0.999999;
-    if (violatesLimit) {
-      return {
-        ok: false,
-        code: 'LIMIT_PRICE_EXCEEDED',
-        error: `2-Hop ${normSide} BNB effective price ($${averageFillPrice.toFixed(2)}/BNB) is worse than your limit ($${limitPrice.toFixed(2)}/BNB).`,
-        averageFillPrice,
-        warnings,
-      };
-    }
-  }
-
-  // Optional maxSlippagePct check against top-of-book synthetic price
-  if (maxSlippagePct !== null && Number(maxSlippagePct) > 0 && averageFillPrice !== null) {
-    const syn = buildSynthetic2HopDepth(xpxUsdtDepth, xpxBnbDepth);
-    const refTop = normSide === 'BUY' ? syn.best_ask_float : syn.best_bid_float;
-    if (refTop && refTop > 0) {
-      const slipPct = normSide === 'BUY'
-        ? ((averageFillPrice - refTop) / refTop) * 100
-        : ((refTop - averageFillPrice) / refTop) * 100;
-      if (slipPct > Number(maxSlippagePct)) {
+  const validate2HopPriceBounds = () => {
+    // Enforce Limit / Slippage Price Bound if requested
+    if (limitPrice !== null && averageFillPrice !== null) {
+      const violatesLimit = normSide === 'BUY'
+        ? averageFillPrice > limitPrice * 1.000001
+        : averageFillPrice < limitPrice * 0.999999;
+      if (violatesLimit) {
         return {
           ok: false,
-          code: 'SLIPPAGE_EXCEEDED',
-          error: `2-Hop swap slippage (${slipPct.toFixed(2)}%) exceeds max allowed (${maxSlippagePct}%).`,
+          code: 'LIMIT_PRICE_EXCEEDED',
+          error: `2-Hop ${normSide} BNB effective price ($${averageFillPrice.toFixed(2)}/BNB) is worse than your limit ($${limitPrice.toFixed(2)}/BNB).`,
           averageFillPrice,
           warnings,
         };
       }
     }
-  }
+
+    // Optional maxSlippagePct check against top-of-book synthetic price
+    if (maxSlippagePct !== null && Number(maxSlippagePct) > 0 && averageFillPrice !== null) {
+      const syn = buildSynthetic2HopDepth(xpxUsdtDepth, xpxBnbDepth);
+      const refTop = normSide === 'BUY' ? syn.best_ask_float : syn.best_bid_float;
+      if (refTop && refTop > 0) {
+        const slipPct = normSide === 'BUY'
+          ? ((averageFillPrice - refTop) / refTop) * 100
+          : ((refTop - averageFillPrice) / refTop) * 100;
+        if (slipPct > Number(maxSlippagePct)) {
+          return {
+            ok: false,
+            code: 'SLIPPAGE_EXCEEDED',
+            error: `2-Hop swap slippage (${slipPct.toFixed(2)}%) exceeds max allowed (${maxSlippagePct}%).`,
+            averageFillPrice,
+            warnings,
+          };
+        }
+      }
+    }
+    return null;
+  };
+
+  const preFeeBoundErr = validate2HopPriceBounds();
+  if (preFeeBoundErr) return preFeeBoundErr;
 
   const txDescriptors = [
     {
@@ -1217,6 +1223,8 @@ function compute2HopSweepPlan({
   // Optional transparent UI fee (always rounded UP to whole integer XPX, e.g. 1.60 XPX -> 2 XPX)
   const safeFeeBps = Math.min(100, Math.max(0, Math.floor(Number(uiFeeBps) || 0)));
   let uiFeeDescriptor = null;
+  let appliedFeeXpxAtomic = 0n;
+  let feeAdjusted = false;
   if (safeFeeBps > 0 && hop1XpxReceived > 0n && feeCollectorAddress) {
     const rawFeeXpxAtomic = (hop1XpxReceived * BigInt(safeFeeBps)) / 10000n;
     const feeXpxAtomic = roundUpWholeXpxAtomic(rawFeeXpxAtomic);
@@ -1267,6 +1275,7 @@ function compute2HopSweepPlan({
           hop2Legs = recappedLegs;
           hop2XpxSpent = newSpentXpx;
           totalUsdtAtomic = newGotUsdt;
+          feeAdjusted = true;
           txDescriptors[1].offers = hop2Legs.map((l) => ({
             mosaicId: l.mosaicId,
             mosaicAmount: l.mosaicAmountAtomic,
@@ -1301,6 +1310,7 @@ function compute2HopSweepPlan({
             hop1Legs = expandedLegs;
             hop1XpxReceived = gotXpx;
             totalUsdtAtomic = spentUsdt;
+            feeAdjusted = true;
             txDescriptors[0].offers = hop1Legs.map((l) => ({
               mosaicId: l.mosaicId,
               mosaicAmount: l.mosaicAmountAtomic,
@@ -1319,6 +1329,7 @@ function compute2HopSweepPlan({
         }
       }
 
+      appliedFeeXpxAtomic = feeXpxAtomic;
       uiFeeDescriptor = {
         kind: 'TRANSFER_UI_FEE',
         entityType: TX_TYPE.TRANSFER,
@@ -1333,9 +1344,20 @@ function compute2HopSweepPlan({
     }
   }
 
+  // Recompute summary floats & re-verify limit/slippage if UI fee adjustment changed totalUsdtAtomic!
+  if (feeAdjusted) {
+    filledBnbFloat = Number(totalBnbAtomic) / baseScale;
+    filledUsdtFloat = Number(totalUsdtAtomic) / quoteScale;
+    averageFillPrice = filledBnbFloat > 0 ? filledUsdtFloat / filledBnbFloat : null;
+    const postFeeBoundErr = validate2HopPriceBounds();
+    if (postFeeBoundErr) return postFeeBoundErr;
+  }
+
   const totalLegsCount = hop1Legs.length + hop2Legs.length;
   const estimatedMaxFeeAtomic = 450_000n + BigInt(totalLegsCount) * 25_000n;
-  const leftoverBridgeXpxAtomic = hop1XpxReceived - hop2XpxSpent;
+  const leftoverBridgeXpxAtomic = hop1XpxReceived > hop2XpxSpent + appliedFeeXpxAtomic
+    ? hop1XpxReceived - hop2XpxSpent - appliedFeeXpxAtomic
+    : 0n;
   const remainingBnbAtomic = targetBnbAtomic > totalBnbAtomic ? targetBnbAtomic - totalBnbAtomic : 0n;
 
   if (remainingBnbAtomic > 0n) {
@@ -1439,10 +1461,14 @@ function buildCandlesFromTrades(trades, intervalSec = 60, limit = 200) {
  */
 function computeTicker24h(depthSnapshot, trades) {
   const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-  const recent24h = (trades || []).filter((t) => Number(t.timestamp || 0) >= cutoff);
+  const allTrades = Array.isArray(trades) ? trades : [];
+  const recent24h = allTrades.filter((t) => Number(t.timestamp || 0) >= cutoff);
   const chronological = [...recent24h].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
 
-  const lastTrade = trades && trades.length > 0 ? trades[0] : null;
+  let lastTrade = chronological.length > 0 ? chronological[chronological.length - 1] : null;
+  if (!lastTrade && allTrades.length > 0) {
+    lastTrade = allTrades.reduce((best, cur) => (Number(cur.timestamp || 0) >= Number(best.timestamp || 0) ? cur : best), allTrades[0]);
+  }
   const lastPrice = lastTrade ? Number(lastTrade.price) : (depthSnapshot.best_bid_float || depthSnapshot.best_ask_float || null);
   const open24h = chronological.length > 0 ? Number(chronological[0].price) : lastPrice;
   let high24h = null;
@@ -1537,10 +1563,16 @@ function computeCanonicalCatapultTxHash(payloadHex, generationHashHex = config.G
   }
   const txType = buf.readUInt16LE(104);
   let hashInputHex = cleanHex;
-  if (txType === TX_TYPE.AGGREGATE_COMPLETE && buf.length >= 126) {
+  if (txType === TX_TYPE.AGGREGATE_COMPLETE) {
+    if (buf.length < 126) {
+      throw new Error('Truncated AggregateComplete payload: header shorter than 126 bytes');
+    }
     const innerPayloadSize = buf.readUInt32LE(122);
     const baseLen = 126 + innerPayloadSize;
-    if (baseLen <= buf.length && buf.length > baseLen) {
+    if (baseLen > buf.length) {
+      throw new Error(`Truncated AggregateComplete payload: expected at least ${baseLen} bytes, got ${buf.length}`);
+    }
+    if (buf.length > baseLen) {
       const baseBuf = Buffer.from(buf.subarray(0, baseLen));
       baseBuf.writeUInt32LE(baseLen, 0);
       hashInputHex = baseBuf.toString('hex').toUpperCase();
@@ -1571,6 +1603,8 @@ let siriusWs = null;
 let siriusWsReconnectTimer = null;
 let siriusWsDisposed = false;
 let siriusWsNodeIdx = 0;
+let wsBlockWorkInFlight = false;
+let wsBlockWorkPending = false;
 
 // Real-time operational metrics (exposed via GET /api/l1-exchange/metrics)
 const metrics = {
@@ -1716,10 +1750,15 @@ function registerPendingMempoolTx({ txHash, cleanPayload, pair = null, actionsOv
   if (actions.length === 0) return { registered: false, actionsCount: 0, actions: [] };
 
   // Per-signer DoS cap: prevent a single pubkey from flooding mempoolTxMap
+  const payloadSignerKey =
+    cleanPayload && cleanPayload.length >= 200 ? normalizePubKey(cleanPayload.slice(136, 200)) : null;
   const signerKey =
-    (cleanPayload && cleanPayload.length >= 200 ? normalizePubKey(cleanPayload.slice(136, 200)) : null) ||
-    (actions[0] && (actions[0].takerPublicKey || actions[0].ownerPublicKey)) ||
+    payloadSignerKey ||
+    (Array.isArray(actionsOverride) && actions[0] ? (actions[0].takerPublicKey || actions[0].ownerPublicKey) : null) ||
     null;
+  if (!Array.isArray(actionsOverride) && !skipSignatureCheck && !signerKey) {
+    return { registered: false, invalidSigner: true, actionsCount: 0, actions: [] };
+  }
   if (signerKey) {
     let signerEntries = 0;
     for (const existing of mempoolTxMap.values()) {
@@ -2666,6 +2705,9 @@ function recordWsBlockTiming(height, blockTimestampMs, receivedAtMs = Date.now()
   const h = Number(height);
   const t = Number(blockTimestampMs);
   if (!Number.isFinite(h) || h <= 0 || !Number.isFinite(t) || t < 0) return;
+  const prevHeight = chainTimingCache && chainTimingCache.data ? Number(chainTimingCache.data.chainHeight || 0) : 0;
+  if (prevHeight > 0 && h < prevHeight) return; // Never regress chain height backward
+
   const existingIdx = recentWsBlocks.findIndex((b) => b.height === h);
   if (existingIdx >= 0) {
     recentWsBlocks[existingIdx] = { height: h, blockTimestampMs: t, receivedAtMs };
@@ -2682,6 +2724,15 @@ function recordWsBlockTiming(height, blockTimestampMs, receivedAtMs = Date.now()
     wallNowMs: receivedAtMs,
     source: 'ws',
   });
+  // Preserve warm multi-block REST average cadence while WS ring buffer has < 2 blocks
+  if (recentWsBlocks.length < 2 && chainTimingCache && chainTimingCache.data && chainTimingCache.data.measuredBlocksCount >= 2) {
+    const prevAvg = Number(chainTimingCache.data.avgBlockTimeMs || DEFAULT_BLOCK_TIME_MS);
+    computed.avgBlockTimeMs = prevAvg;
+    computed.avgBlockTimeSec = Number((prevAvg / 1000).toFixed(1));
+    computed.nextBlockInMs = Math.max(1000, prevAvg);
+    computed.nextBlockInSec = Math.max(1, Math.ceil(computed.nextBlockInMs / 1000));
+    computed.estimatedConfirmAtMs = receivedAtMs + computed.nextBlockInMs;
+  }
   chainTimingCache = { ts: receivedAtMs, data: computed };
 }
 
@@ -2714,10 +2765,11 @@ async function getL1ChainTiming({ forceRefresh = false } = {}) {
     return advanceCachedTiming(chainTimingCache.data, now);
   }
 
-  // Zero-RPC fast path when Sirius WS block stream is actively receiving blocks
+  // Zero-RPC fast path when Sirius WS block stream is actively receiving consecutive blocks
   if (!forceRefresh && recentWsBlocks.length >= 2) {
     const latestWs = recentWsBlocks[recentWsBlocks.length - 1];
-    if (now - latestWs.receivedAtMs < 25000) {
+    const prevWs = recentWsBlocks[recentWsBlocks.length - 2];
+    if (now - latestWs.receivedAtMs < 25000 && latestWs.receivedAtMs - prevWs.receivedAtMs < 120000) {
       const est = computeBlockTimingEstimate({
         blocks: recentWsBlocks,
         nodeNowMs: 0,
@@ -2846,20 +2898,53 @@ async function getL1TransactionStatus(txHashRaw, pair = null) {
 async function reconcilePendingMempoolTxsOnBlock() {
   pruneExpiredMempoolTxs();
   if (mempoolTxMap.size === 0) return;
-  const keys = Array.from(mempoolTxMap.keys()).slice(0, 25);
-  await Promise.all(
-    keys.map(async (txHash) => {
-      if (!/^[0-9A-F]{64}$/.test(txHash)) return;
-      try {
-        const st = await l1Client.withNodeFailover(async (_, nodeUrl) => {
-          return await l1Client.fetchJson(`${nodeUrl}/transactionStatus/${txHash}`, 3000);
-        });
-        if (st && (st.group === 'confirmed' || st.group === 'failed')) {
-          mempoolTxMap.delete(txHash);
+  const allKeys = Array.from(mempoolTxMap.keys()).filter((k) => /^[0-9A-F]{64}$/.test(k));
+  const CONCURRENCY = 15;
+  for (let i = 0; i < allKeys.length; i += CONCURRENCY) {
+    const chunk = allKeys.slice(i, i + CONCURRENCY);
+    await Promise.all(
+      chunk.map(async (txHash) => {
+        try {
+          const st = await l1Client.withNodeFailover(async (_, nodeUrl) => {
+            return await l1Client.fetchJson(`${nodeUrl}/transactionStatus/${txHash}`, 3000);
+          });
+          if (st && (st.group === 'confirmed' || st.group === 'failed')) {
+            mempoolTxMap.delete(txHash);
+          }
+        } catch (_) {}
+      })
+    );
+  }
+}
+
+async function runCoalescedWsBlockRefresh() {
+  if (wsBlockWorkInFlight) {
+    wsBlockWorkPending = true;
+    return;
+  }
+  wsBlockWorkInFlight = true;
+  try {
+    do {
+      wsBlockWorkPending = false;
+      await reconcilePendingMempoolTxsOnBlock();
+      const refreshed = {};
+      for (const market of DIRECT_L1_MARKETS) {
+        depthCache.delete(market);
+        tradesCache.delete(market);
+        const freshSnap = await getL1MarketDepth(market, { forceRefresh: true });
+        refreshed[market] = freshSnap;
+        if (typeof onUpdateCallback === 'function') {
+          onUpdateCallback(market, freshSnap);
         }
-      } catch (_) {}
-    })
-  );
+      }
+      if (refreshed.xpx_usdt && refreshed.xpx_bnb && typeof onUpdateCallback === 'function') {
+        onUpdateCallback('bnb_usdt', buildSynthetic2HopDepth(refreshed.xpx_usdt, refreshed.xpx_bnb));
+      }
+    } while (wsBlockWorkPending && !siriusWsDisposed);
+  } catch (_) {
+  } finally {
+    wsBlockWorkInFlight = false;
+  }
 }
 
 function buildSiriusWsUrl(httpUrl) {
@@ -2890,11 +2975,13 @@ function startSiriusL1WsListener() {
     siriusWs = ws;
 
     ws.on('open', () => {
+      if (siriusWs !== ws) return;
       metrics.wsConnected = true;
       metrics.wsNodeUrl = wsUrl;
     });
 
-    ws.on('message', async (raw) => {
+    ws.on('message', (raw) => {
+      if (siriusWs !== ws) return;
       try {
         const msg = JSON.parse(raw.toString('utf8'));
         if (msg && msg.uid) {
@@ -2912,28 +2999,17 @@ function startSiriusL1WsListener() {
             recordWsBlockTiming(blkHeight, blkTs, nowMs);
           }
 
-          // Immediately reconcile any pending mempool txs and push fresh confirmed depth to all WS clients!
-          await reconcilePendingMempoolTxsOnBlock();
-          const refreshed = {};
-          for (const market of DIRECT_L1_MARKETS) {
-            depthCache.delete(market);
-            tradesCache.delete(market);
-            const freshSnap = await getL1MarketDepth(market, { forceRefresh: true });
-            refreshed[market] = freshSnap;
-            if (typeof onUpdateCallback === 'function') {
-              onUpdateCallback(market, freshSnap);
-            }
-          }
-          if (refreshed.xpx_usdt && refreshed.xpx_bnb && typeof onUpdateCallback === 'function') {
-            onUpdateCallback('bnb_usdt', buildSynthetic2HopDepth(refreshed.xpx_usdt, refreshed.xpx_bnb));
-          }
+          // Immediately reconcile pending mempool txs & push fresh confirmed depth (coalesced, race-free!)
+          runCoalescedWsBlockRefresh();
         }
       } catch (_) {}
     });
 
     const scheduleReconnect = () => {
+      if (siriusWs !== ws) return;
       metrics.wsConnected = false;
-      if (siriusWs === ws) siriusWs = null;
+      siriusWs = null;
+      try { ws.removeAllListeners(); } catch (_) {}
       if (siriusWsDisposed) return;
       if (siriusWsReconnectTimer) clearTimeout(siriusWsReconnectTimer);
       siriusWsReconnectTimer = setTimeout(() => {
@@ -2944,8 +3020,8 @@ function startSiriusL1WsListener() {
 
     ws.on('close', scheduleReconnect);
     ws.on('error', () => {
-      try { ws.terminate(); } catch (_) {}
       scheduleReconnect();
+      try { ws.terminate(); } catch (_) {}
     });
   } catch (_) {}
 }
@@ -2958,8 +3034,10 @@ function stopSiriusL1WsListener() {
     siriusWsReconnectTimer = null;
   }
   if (siriusWs) {
-    try { siriusWs.close(); } catch (_) {}
+    const oldWs = siriusWs;
     siriusWs = null;
+    try { oldWs.removeAllListeners(); } catch (_) {}
+    try { oldWs.close(); } catch (_) {}
   }
 }
 

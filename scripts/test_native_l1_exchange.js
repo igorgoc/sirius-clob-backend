@@ -1118,6 +1118,142 @@ async function testAsync(name, fn) {
       BigInt(sellPlan.summary.bridgeXpxInAtomic) >= BigInt(sellPlan.summary.bridgeXpxOutAtomic) + BigInt(sellPlan.uiFee.amountAtomic),
       '2-Hop SELL BNB Hop1 XPX must cover Hop2 XPX + UI fee'
     );
+    // Deep-Audit Fix #1: summary.sweepQuoteFloat & averageFillPrice MUST match post-UI-fee totalUsdtAtomic,
+    // and bridgeXpxSurplusAtomic MUST subtract feeXpxAtomic!
+    assert.ok(
+      Math.abs(buyPlan.summary.sweepQuoteFloat - Number(buyPlan.summary.sweepQuoteAtomic) / 1e6) < 1e-9,
+      '2-Hop BUY summary.sweepQuoteFloat must match post-fee sweepQuoteAtomic'
+    );
+    assert.ok(
+      Math.abs(sellPlan.summary.sweepQuoteFloat - Number(sellPlan.summary.sweepQuoteAtomic) / 1e6) < 1e-9,
+      '2-Hop SELL summary.sweepQuoteFloat must match post-fee sweepQuoteAtomic'
+    );
+    assert.strictEqual(
+      BigInt(buyPlan.summary.bridgeXpxSurplusAtomic),
+      BigInt(buyPlan.summary.bridgeXpxInAtomic) - BigInt(buyPlan.summary.bridgeXpxOutAtomic) - BigInt(buyPlan.uiFee.amountAtomic),
+      '2-Hop BUY bridgeXpxSurplusAtomic must exclude UI fee'
+    );
+    // 2-Hop BUY LIMIT that passes pre-fee ($500) but exceeds limit after 1% UI fee ($505) MUST reject!
+    const buyLimitStrict = l1.compute2HopSweepPlan({
+      xpxUsdtDepth: uDepth,
+      xpxBnbDepth: bDepth,
+      side: 'BUY',
+      orderType: 'LIMIT',
+      limitPriceFloat: 500.5,
+      baseAmountAtomic: 1000n,
+      takerPublicKey: TAKER,
+      uiFeeBps: 100,
+      feeCollectorAddress: 'VC6KLHP44DWYCD76TRTWTESAVVPC64SNPB7ADL57',
+    });
+    assert.strictEqual(buyLimitStrict.ok, false);
+    assert.strictEqual(buyLimitStrict.code, 'LIMIT_PRICE_EXCEEDED');
+  });
+
+  await test('Deep-Audit: computeTicker24h selects newest trade regardless of input sort order', () => {
+    const now = Date.now();
+    const ascTrades = [
+      { price: 0.000080, baseAmount: 100, quoteAmount: 0.008, timestamp: now - 60_000 },
+      { price: 0.000095, baseAmount: 200, quoteAmount: 0.019, timestamp: now - 10_000 },
+    ];
+    const tk = l1.computeTicker24h({ best_bid_float: 0.00009, best_ask_float: 0.000092, raw_bids: [], raw_asks: [] }, ascTrades);
+    assert.strictEqual(tk.lastPrice, 0.000095, 'lastPrice must be newest trade even when input is ascending');
+    assert.strictEqual(tk.open24h, 0.000080);
+  });
+
+  await test('Deep-Audit: computeCanonicalCatapultTxHash rejects truncated AggregateComplete payload', () => {
+    // 126-byte AggregateComplete header claiming innerPayloadSize = 500 bytes (truncated!)
+    const buf = Buffer.alloc(130, 0);
+    buf.writeUInt32LE(130, 0);
+    buf.writeUInt16LE(l1.TX_TYPE.AGGREGATE_COMPLETE, 104);
+    buf.writeUInt32LE(500, 122);
+    assert.throws(
+      () => l1.computeCanonicalCatapultTxHash(buf.toString('hex')),
+      /Truncated AggregateComplete/
+    );
+  });
+
+  await test('Deep-Audit: verifyBftOracleBundle enforces pairwise <=2% spread, markPrice & indexPrice binding', () => {
+    const signers = bft.getValidatorNodeSigners();
+    const mkAtt = (signer, price, indexPrice = 100.0) => {
+      const msg = bft.formatCanonicalOracleMessage({
+        networkType: config.NETWORK_TYPE,
+        pair: 'xpx_usdt',
+        markPrice: price,
+        indexPrice,
+        blockHeight: 1000,
+        timestampBucket: 100,
+      });
+      return {
+        nodeName: signer.nodeName,
+        publicKey: signer.publicKey,
+        price,
+        indexPrice,
+        message: msg,
+        signature: bft.signEd25519Message(signer.privateKey, signer.publicKey, msg),
+      };
+    };
+
+    // 1. Pairwise >2% spread (100.0 vs 103.5 = 3.5% apart; used to sneak past median=101.75!)
+    const wideSpreadBundle = {
+      networkType: config.NETWORK_TYPE,
+      pair: 'xpx_usdt',
+      markPrice: 101.75,
+      indexPrice: 100.0,
+      blockHeight: 1000,
+      timestampBucket: 100,
+      attestations: [mkAtt(signers[0], 100.0), mkAtt(signers[1], 103.5)],
+    };
+    assert.strictEqual(bft.verifyBftOracleBundle(wideSpreadBundle).valid, false, 'Must reject 3.5% pairwise spread');
+
+    // 2. Tampered bundle.markPrice diverging from valid signed 2-of-3 consensus
+    const tamperedMarkBundle = {
+      networkType: config.NETWORK_TYPE,
+      pair: 'xpx_usdt',
+      markPrice: 999.0,
+      indexPrice: 100.0,
+      blockHeight: 1000,
+      timestampBucket: 100,
+      attestations: [mkAtt(signers[0], 100.0), mkAtt(signers[1], 100.5)],
+    };
+    assert.strictEqual(bft.verifyBftOracleBundle(tamperedMarkBundle).valid, false, 'Must reject tampered bundle.markPrice');
+
+    // 3. Mismatched att.indexPrice vs bundle.indexPrice
+    const mismatchedIndexBundle = {
+      networkType: config.NETWORK_TYPE,
+      pair: 'xpx_usdt',
+      markPrice: 100.25,
+      indexPrice: 100.0,
+      blockHeight: 1000,
+      timestampBucket: 100,
+      attestations: [mkAtt(signers[0], 100.0, 200.0), mkAtt(signers[1], 100.5, 200.0)],
+    };
+    assert.strictEqual(bft.verifyBftOracleBundle(mismatchedIndexBundle).valid, false, 'Must reject mismatched att.indexPrice');
+
+    // 4. Genuine 2-of-3 within <=2% pairwise spread passes cleanly
+    const validBundle = {
+      networkType: config.NETWORK_TYPE,
+      pair: 'xpx_usdt',
+      markPrice: 100.5,
+      indexPrice: 100.0,
+      blockHeight: 1000,
+      timestampBucket: 100,
+      attestations: [mkAtt(signers[0], 100.0), mkAtt(signers[1], 101.0), mkAtt(signers[2], 150.0)],
+    };
+    const okRes = bft.verifyBftOracleBundle(validBundle);
+    assert.strictEqual(okRes.valid, true, 'Must accept 2-of-3 agreeing within 1% even with 1 Byzantine outlier');
+    assert.strictEqual(okRes.validCount, 2);
+  });
+
+  await test('Deep-Audit: checkFatFingerDeviation safely rejects Infinity/NaN limitPrice', () => {
+    const resInf = bft.checkFatFingerDeviation({
+      pair: 'xpx_usdt',
+      side: 'BUY',
+      limitPrice: Infinity,
+      bftOracle: { markPrice: 0.000091, l1MidPrice: 0.000091 },
+    });
+    assert.strictEqual(resInf.isFatFinger, false);
+    assert.strictEqual(resInf.severity, 'none');
+    assert.strictEqual(resInf.message, null);
   });
 
   console.log(`\n🎉 Native Sirius L1 Exchange Suite: ${passed} tests passed.\n`);

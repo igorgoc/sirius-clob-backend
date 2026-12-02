@@ -422,10 +422,13 @@ async function runTests() {
       const badHostRes = await httpReq({ method: 'GET', path: '/api/clob/config', headers: { host: 'bad host:::99999' } });
       assert.strictEqual(badHostRes.status, 200, 'Untrusted/malformed Host header must not crash URL parsing');
 
-      // 7d. Oversized (>2MB) JSON payload must be rejected cleanly and server must remain alive
+      // 7d. Disconnected legacy CLOB routes return 410 immediately; live POST routes reject oversized (>2MB) JSON payload cleanly
+      const legacyRes = await httpReq({ method: 'POST', path: '/api/clob/order', headers: { 'content-type': 'application/json' } }, Buffer.from('{}'));
+      assert.strictEqual(legacyRes.status, 410, 'Legacy disconnected CLOB route must immediately return 410');
+
       const bigPayload = Buffer.alloc(2 * 1024 * 1024 + 4096, 0x61);
       try {
-        const bigRes = await httpReq({ method: 'POST', path: '/api/clob/order', headers: { 'content-type': 'application/json' } }, bigPayload);
+        const bigRes = await httpReq({ method: 'POST', path: '/api/l1-exchange/quote', headers: { 'content-type': 'application/json' } }, bigPayload);
         assert.strictEqual(bigRes.status, 400, 'Oversized payload must return 400');
       } catch (e) {
         // Socket reset on req.destroy() is also expected for oversized streams

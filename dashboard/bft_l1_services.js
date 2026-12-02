@@ -92,7 +92,9 @@ const GASLESS_PENDING_TTL_MS = 5 * 60 * 1000;    // 5 min cosign window
 const DEFAULT_MM_COLLAR_PCT = Number(process.env.SIRIUS_MM_MAX_COLLAR_PCT || 3.0);
 const DEFAULT_MM_MAX_OFFER_XPX = Number(process.env.SIRIUS_MM_MAX_OFFER_XPX || 500000);
 
-// Runtime caches & rate limiters
+// Runtime caches & rate limiters (bounded to prevent memory DoS)
+const MAX_GASLESS_PENDING_ENTRIES = 1000;
+const MAX_GASLESS_DAILY_USAGE_ENTRIES = 10000;
 const oracleCache = new Map(); // pair -> { ts, data }
 const gaslessPendingMap = new Map(); // aggregateHash -> { ... }
 const gaslessDailyUsage = new Map(); // userPubKey -> [timestampMs, ...]
@@ -232,11 +234,15 @@ function verifyBftOracleBundle(bundle, trustedPublicKeys = null) {
     const pk = String(att.publicKey || '').toUpperCase();
     if (!trustedSet.has(pk)) continue;
     if (seenKeys.has(pk)) continue;
+    // Enforce exact indexPrice binding with bundle.indexPrice (no silent divergence)
+    if (att.indexPrice !== undefined && bundle.indexPrice !== undefined) {
+      if (Number(att.indexPrice).toFixed(10) !== Number(bundle.indexPrice).toFixed(10)) continue;
+    }
     const expectedMsg = formatCanonicalOracleMessage({
       networkType: bundle.networkType,
       pair: bundle.pair,
       markPrice: att.price,
-      indexPrice: att.indexPrice ?? bundle.indexPrice,
+      indexPrice: bundle.indexPrice,
       blockHeight: bundle.blockHeight,
       timestampBucket: bundle.timestampBucket,
     });
@@ -254,27 +260,60 @@ function verifyBftOracleBundle(bundle, trustedPublicKeys = null) {
     };
   }
 
-  // Check pairwise agreement: find a cluster of >= 2 nodes within ORACLE_MAX_NODE_SPREAD_PCT
-  const prices = validAttestations.map((a) => Number(a.price)).filter((p) => p > 0 && Number.isFinite(p));
-  const consensusMedian = medianOf(prices);
-  const agreeing = validAttestations.filter((a) => {
-    const devPct = Math.abs((Number(a.price) - consensusMedian) / consensusMedian) * 100;
-    return devPct <= ORACLE_MAX_NODE_SPREAD_PCT;
-  });
+  // True pairwise BFT cluster check: find the largest subset of valid attestations
+  // where EVERY pair (a, b) agrees within ORACLE_MAX_NODE_SPREAD_PCT!
+  const numericAtts = validAttestations
+    .filter((a) => Number.isFinite(Number(a.price)) && Number(a.price) > 0)
+    .sort((a, b) => Number(a.price) - Number(b.price));
+
+  let agreeing = [];
+  for (let i = 0; i < numericAtts.length; i++) {
+    const loPrice = Number(numericAtts[i].price);
+    const cluster = [numericAtts[i]];
+    for (let j = i + 1; j < numericAtts.length; j++) {
+      const hiPrice = Number(numericAtts[j].price);
+      const pairSpreadPct = ((hiPrice - loPrice) / loPrice) * 100;
+      if (pairSpreadPct <= ORACLE_MAX_NODE_SPREAD_PCT + 1e-9) {
+        cluster.push(numericAtts[j]);
+      } else {
+        break;
+      }
+    }
+    if (cluster.length > agreeing.length) {
+      agreeing = cluster;
+    }
+  }
 
   if (agreeing.length < BFT_QUORUM_REQUIRED) {
     return {
       valid: false,
       validCount: agreeing.length,
-      reason: `BFT Oracle nodes disagreed beyond ±${ORACLE_MAX_NODE_SPREAD_PCT}% tolerance`,
+      reason: `BFT Oracle nodes disagreed beyond ±${ORACLE_MAX_NODE_SPREAD_PCT}% pairwise tolerance`,
     };
+  }
+
+  const consensusPrice = medianOf(agreeing.map((a) => Number(a.price)));
+  // Verify bundle.markPrice itself was not tampered with in transit!
+  if (bundle.markPrice !== undefined && bundle.markPrice !== null) {
+    const claimedMark = Number(bundle.markPrice);
+    if (!Number.isFinite(claimedMark) || claimedMark <= 0) {
+      return { valid: false, validCount: agreeing.length, reason: 'Invalid bundle.markPrice' };
+    }
+    const markDriftPct = Math.abs((claimedMark - consensusPrice) / consensusPrice) * 100;
+    if (markDriftPct > ORACLE_MAX_NODE_SPREAD_PCT + 1e-9) {
+      return {
+        valid: false,
+        validCount: agreeing.length,
+        reason: `Tampered bundle.markPrice (${claimedMark}) diverges ${markDriftPct.toFixed(2)}% from BFT consensus (${consensusPrice})`,
+      };
+    }
   }
 
   return {
     valid: true,
     validCount: agreeing.length,
     quorumRequired: BFT_QUORUM_REQUIRED,
-    consensusPrice: medianOf(agreeing.map((a) => Number(a.price))),
+    consensusPrice,
     agreeingNodes: agreeing.map((a) => a.nodeName),
   };
 }
@@ -470,14 +509,16 @@ function checkFatFingerDeviation({ pair, side, limitPrice, bftOracle }) {
   const lp = Number(limitPrice);
   const fair = Number(bftOracle?.markPrice || bftOracle?.fairPrice || 0);
   const l1Mid = Number(bftOracle?.l1MidPrice || 0);
-  if (!(lp > 0) || (!(fair > 0) && !(l1Mid > 0)) || (normSide !== 'BUY' && normSide !== 'SELL')) {
+  const validFair = Number.isFinite(fair) && fair > 0 ? fair : 0;
+  const validL1Mid = Number.isFinite(l1Mid) && l1Mid > 0 ? l1Mid : 0;
+  if (!Number.isFinite(lp) || lp <= 0 || (!validFair && !validL1Mid) || (normSide !== 'BUY' && normSide !== 'SELL')) {
     return {
       isFatFinger: false,
       severity: 'none',
       deviationPct: 0,
       worsePct: 0,
-      fairPrice: l1Mid || fair || null,
-      referenceLabel: l1Mid > 0 ? 'Order Book Mid' : 'Fair Price',
+      fairPrice: validL1Mid || validFair || null,
+      referenceLabel: validL1Mid > 0 ? 'Order Book Mid' : 'Fair Price',
       message: null,
     };
   }
@@ -611,6 +652,18 @@ function checkAndPruneGaslessRateLimit(userPublicKey, now = Date.now()) {
 function recordGaslessRateLimitUsage(userPublicKey, now = Date.now()) {
   const pk = String(userPublicKey || '').toUpperCase();
   const cutoff = now - 24 * 60 * 60 * 1000;
+  // Opportunistic bound pruning to prevent unbounded Map growth under random-pubkey floods
+  if (gaslessDailyUsage.size >= MAX_GASLESS_DAILY_USAGE_ENTRIES && !gaslessDailyUsage.has(pk)) {
+    for (const [k, timestamps] of gaslessDailyUsage.entries()) {
+      const fresh = timestamps.filter((ts) => ts >= cutoff);
+      if (fresh.length === 0) gaslessDailyUsage.delete(k);
+    }
+    while (gaslessDailyUsage.size >= MAX_GASLESS_DAILY_USAGE_ENTRIES) {
+      const oldest = gaslessDailyUsage.keys().next().value;
+      if (oldest === undefined) break;
+      gaslessDailyUsage.delete(oldest);
+    }
+  }
   const list = (gaslessDailyUsage.get(pk) || []).filter((ts) => ts >= cutoff);
   list.push(now);
   gaslessDailyUsage.set(pk, list);
@@ -863,8 +916,9 @@ async function fetchAccountXpxBalanceFloat(publicKeyOrAddress) {
     return 0;
   } catch (e) {
     // 404 = brand-new account on Sirius L1 with 0 XPX
-    if (e && e.status === 404) return 0;
-    return 0;
+    if (e && (e.status === 404 || (e.response && e.response.status === 404))) return 0;
+    // Fail-closed on transient RPC/network errors so whales cannot pass as 0-XPX accounts!
+    return null;
   }
 }
 
@@ -910,6 +964,13 @@ async function buildGaslessSponsoredQuote(params = {}) {
   const userXpxBalance = params.skipBalanceCheck
     ? 0
     : await fetchAccountXpxBalanceFloat(userPublicKey);
+  if (!params.skipBalanceCheck && userXpxBalance === null) {
+    return {
+      ok: false,
+      code: 'BALANCE_CHECK_UNAVAILABLE',
+      error: 'Unable to verify on-chain XPX balance with Sirius L1 right now. Please retry in a moment.',
+    };
+  }
   if (!params.skipBalanceCheck && userXpxBalance >= SPONSOR_MAX_ELIGIBLE_XPX_FLOAT) {
     return {
       ok: false,
@@ -1021,10 +1082,15 @@ async function buildGaslessSponsoredQuote(params = {}) {
     throw new Error(`2-of-3 BFT Sponsor policy rejected bundle: ${bftCheck.reason}`);
   }
 
-  // Prune expired pending bundles and cache this verified bundle
+  // Prune expired pending bundles and enforce max size cap before caching this verified bundle
   const now = Date.now();
   for (const [k, v] of gaslessPendingMap.entries()) {
     if (now >= v.expiresAtMs) gaslessPendingMap.delete(k);
+  }
+  while (gaslessPendingMap.size >= MAX_GASLESS_PENDING_ENTRIES) {
+    const oldestKey = gaslessPendingMap.keys().next().value;
+    if (oldestKey === undefined) break;
+    gaslessPendingMap.delete(oldestKey);
   }
   gaslessPendingMap.set(signedBySponsor.hash.toUpperCase(), {
     aggregateHash: signedBySponsor.hash.toUpperCase(),
@@ -1377,15 +1443,17 @@ function verifyMmQuoteAgainstBftCollar({
   const signers = getValidatorNodeSigners(overrideSigners);
   const approvals = [];
   for (const s of signers) {
-    const msg = `SiriusBFT-MMCollar-v1:${config.NETWORK_TYPE}:${pairCfg.market}:${payloadHash}:${fairPrice.toFixed(10)}:${clampedCollarPct.toFixed(2)}`;
-    const sig = signEd25519Message(s.privateKey, s.publicKey, msg);
-    if (verifyEd25519Message(s.publicKey, msg, sig)) {
-      approvals.push({
-        nodeName: s.nodeName,
-        publicKey: s.publicKey,
-        signature: sig,
-      });
-    }
+    try {
+      const msg = `SiriusBFT-MMCollar-v1:${config.NETWORK_TYPE}:${pairCfg.market}:${payloadHash}:${fairPrice.toFixed(10)}:${clampedCollarPct.toFixed(2)}`;
+      const sig = signEd25519Message(s.privateKey, s.publicKey, msg);
+      if (verifyEd25519Message(s.publicKey, msg, sig)) {
+        approvals.push({
+          nodeName: s.nodeName,
+          publicKey: s.publicKey,
+          signature: sig,
+        });
+      }
+    } catch (_) {}
   }
 
   if (approvals.length < BFT_QUORUM_REQUIRED) {
@@ -1399,7 +1467,7 @@ function verifyMmQuoteAgainstBftCollar({
     pair: pairCfg.market,
     payloadHash,
     fairPrice,
-    maxCollarPct: Number(maxCollarPct),
+    maxCollarPct: clampedCollarPct,
     checkedOffers,
     quorumCount: approvals.length,
     quorumRequired: BFT_QUORUM_REQUIRED,
