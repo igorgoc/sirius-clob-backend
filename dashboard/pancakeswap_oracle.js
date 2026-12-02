@@ -8,6 +8,8 @@
 
 let cachedPancakeOracle = null;
 let lastPancakeOracleFetch = 0;
+let latestCommittedOracleSeq = 0;
+let oracleFetchSeqCounter = 0;
 let consecutiveSpikeCount = 0;
 let sharedBscProvider = null;
 let inFlightOracleFetch = null;
@@ -68,6 +70,19 @@ function applyOracleJumpGuard(candidate) {
   return candidate;
 }
 
+function commitOracleCache(seq, now, guarded) {
+  // Never allow an older concurrent forceRefresh fetch to overwrite a newer committed price!
+  if (seq < latestCommittedOracleSeq && cachedPancakeOracle) {
+    return cachedPancakeOracle;
+  }
+  latestCommittedOracleSeq = seq;
+  cachedPancakeOracle = guarded;
+  if (!guarded.spikeRejected && now >= lastPancakeOracleFetch) {
+    lastPancakeOracleFetch = now;
+  }
+  return cachedPancakeOracle;
+}
+
 async function getPancakeSwapPriceCached(forceRefresh = false) {
   const now = Date.now();
   if (!forceRefresh && cachedPancakeOracle && (now - lastPancakeOracleFetch < 15000)) {
@@ -76,7 +91,8 @@ async function getPancakeSwapPriceCached(forceRefresh = false) {
   if (!forceRefresh && inFlightOracleFetch) {
     return inFlightOracleFetch;
   }
-  const promise = fetchPancakeSwapPriceInternal(now).finally(() => {
+  const reqSeq = ++oracleFetchSeqCounter;
+  const promise = fetchPancakeSwapPriceInternal(now, reqSeq).finally(() => {
     if (inFlightOracleFetch === promise) {
       inFlightOracleFetch = null;
     }
@@ -85,7 +101,7 @@ async function getPancakeSwapPriceCached(forceRefresh = false) {
   return promise;
 }
 
-async function fetchPancakeSwapPriceInternal(now) {
+async function fetchPancakeSwapPriceInternal(now, reqSeq = ++oracleFetchSeqCounter) {
   // 1. Direct BSC RPC On-Chain Reserves (reusing shared provider with strict RPC timeout)
   try {
     const { ethers } = require('ethers');
@@ -179,9 +195,7 @@ async function fetchPancakeSwapPriceInternal(now) {
       stale: !hasRecentBnbUsd,
       timestamp: now
     });
-    cachedPancakeOracle = guardedOnChain;
-    if (!guardedOnChain.spikeRejected) lastPancakeOracleFetch = now;
-    return cachedPancakeOracle;
+    return commitOracleCache(reqSeq, now, guardedOnChain);
   } catch (err) {
     // 2. Fallback to DexScreener API
     try {
@@ -213,9 +227,7 @@ async function fetchPancakeSwapPriceInternal(now) {
             stale: false,
             timestamp: now
           });
-          cachedPancakeOracle = guardedDex;
-          if (!guardedDex.spikeRejected) lastPancakeOracleFetch = now;
-          return cachedPancakeOracle;
+          return commitOracleCache(reqSeq, now, guardedDex);
         }
       }
     } catch (_) {}

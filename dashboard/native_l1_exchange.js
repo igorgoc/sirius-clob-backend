@@ -480,10 +480,10 @@ function computeSweepPlan({
   const warnings = [];
   let skippedSelfOffers = 0;
 
-  // Slippage ceiling/floor for MARKET orders
+  // Slippage ceiling/floor for MARKET orders (anchor only to confirmed non-self offers!)
   let effectiveLimitPrice = limitPrice;
-  if (normType === 'MARKET' && maxSlippagePct !== null && Number(maxSlippagePct) > 0 && bookSide.length > 0) {
-    const firstNonSelf = bookSide.find((o) => !normTakerPk || o.owner !== normTakerPk);
+  if (normType === 'MARKET' && maxSlippagePct !== null && Number.isFinite(Number(maxSlippagePct)) && Number(maxSlippagePct) > 0 && bookSide.length > 0) {
+    const firstNonSelf = bookSide.find((o) => !o.pending && (!normTakerPk || o.owner !== normTakerPk));
     if (firstNonSelf) {
       const slip = Number(maxSlippagePct) / 100;
       effectiveLimitPrice = normSide === 'BUY'
@@ -1151,6 +1151,14 @@ function compute2HopSweepPlan({
   let averageFillPrice = filledBnbFloat > 0 ? filledUsdtFloat / filledBnbFloat : null;
 
   const validate2HopPriceBounds = () => {
+    if (!Number.isFinite(filledBnbFloat) || !Number.isFinite(filledUsdtFloat) || (averageFillPrice !== null && !Number.isFinite(averageFillPrice))) {
+      return {
+        ok: false,
+        code: 'PRICE_CALC_OVERFLOW',
+        error: 'Price calculation overflowed for this trade size.',
+        warnings,
+      };
+    }
     // Enforce Limit / Slippage Price Bound if requested
     if (limitPrice !== null && averageFillPrice !== null) {
       const violatesLimit = normSide === 'BUY'
@@ -1168,21 +1176,32 @@ function compute2HopSweepPlan({
     }
 
     // Optional maxSlippagePct check against top-of-book synthetic price
-    if (maxSlippagePct !== null && Number(maxSlippagePct) > 0 && averageFillPrice !== null) {
-      const syn = buildSynthetic2HopDepth(xpxUsdtDepth, xpxBnbDepth);
-      const refTop = normSide === 'BUY' ? syn.best_ask_float : syn.best_bid_float;
-      if (refTop && refTop > 0) {
-        const slipPct = normSide === 'BUY'
-          ? ((averageFillPrice - refTop) / refTop) * 100
-          : ((refTop - averageFillPrice) / refTop) * 100;
-        if (slipPct > Number(maxSlippagePct)) {
-          return {
-            ok: false,
-            code: 'SLIPPAGE_EXCEEDED',
-            error: `2-Hop swap slippage (${slipPct.toFixed(2)}%) exceeds max allowed (${maxSlippagePct}%).`,
-            averageFillPrice,
-            warnings,
-          };
+    if (maxSlippagePct !== null && maxSlippagePct !== undefined) {
+      const slipCap = Number(maxSlippagePct);
+      if (!Number.isFinite(slipCap) || slipCap < 0) {
+        return {
+          ok: false,
+          code: 'INVALID_SLIPPAGE',
+          error: 'maxSlippagePct must be a non-negative finite number.',
+          warnings,
+        };
+      }
+      if (slipCap > 0 && averageFillPrice !== null) {
+        const syn = buildSynthetic2HopDepth(xpxUsdtDepth, xpxBnbDepth);
+        const refTop = normSide === 'BUY' ? syn.best_ask_float : syn.best_bid_float;
+        if (refTop && refTop > 0) {
+          const slipPct = normSide === 'BUY'
+            ? ((averageFillPrice - refTop) / refTop) * 100
+            : ((refTop - averageFillPrice) / refTop) * 100;
+          if (slipPct > slipCap) {
+            return {
+              ok: false,
+              code: 'SLIPPAGE_EXCEEDED',
+              error: `2-Hop swap slippage (${slipPct.toFixed(2)}%) exceeds max allowed (${slipCap}%).`,
+              averageFillPrice,
+              warnings,
+            };
+          }
         }
       }
     }

@@ -1297,5 +1297,69 @@ async function testAsync(name, fn) {
     assert.ok(res.error.includes('XPX/USDT ask liquidity'), `Expected XPX/USDT bottleneck msg, got: ${res.error}`);
   });
 
+  await test('Round-3 Audit: MARKET slippage ignores unconfirmed pending offers & 2-Hop rejects NaN/Infinity slippage', () => {
+    const usdtCfg2 = l1.getPairConfig('xpx_usdt');
+    const bnbCfg2 = l1.getPairConfig('xpx_bnb');
+    const pendingLowAsk = l1.normalizeRawL1Offer({
+      owner: MAKER_A,
+      amount: '100000',
+      initialAmount: '100000',
+      initialCost: '10000000000', // $0.000010 (unconfirmed lowball pending ask)
+      deadline: 99999999,
+    }, l1.EXCHANGE_OFFER_TYPE.BUY_OFFER, usdtCfg2, 100);
+    pendingLowAsk.pending = true;
+    const confirmedAsk = l1.normalizeRawL1Offer({
+      owner: MAKER_B,
+      amount: '1000000',
+      initialAmount: '1000000',
+      initialCost: '10000000000', // $0.000100 (real confirmed ask)
+      deadline: 99999999,
+    }, l1.EXCHANGE_OFFER_TYPE.BUY_OFFER, usdtCfg2, 100);
+    const depth = l1.aggregateOffersToDepth([], [pendingLowAsk, confirmedAsk], usdtCfg2, 100);
+
+    // Must anchor slippage ceiling to confirmedAsk ($0.000100), NOT pendingLowAsk ($0.000010)!
+    const mkt = l1.computeSweepPlan({
+      depthSnapshot: depth,
+      pairCfg: usdtCfg2,
+      side: 'BUY',
+      orderType: 'MARKET',
+      baseAmountAtomic: 1000_000_000n,
+      takerPublicKey: TAKER,
+      maxSlippagePct: 2,
+    });
+    assert.strictEqual(mkt.ok, true, 'Market BUY with slippage must ignore unconfirmed pending ask');
+    assert.strictEqual(mkt.legs.length, 1);
+    assert.strictEqual(mkt.legs[0].makerPublicKey, MAKER_B);
+
+    // 2-Hop must reject NaN / Infinity maxSlippagePct instead of silently disabling slippage guard
+    const deepBnbBid = l1.normalizeRawL1Offer({
+      owner: MAKER_C,
+      amount: '100000',
+      initialAmount: '100000',
+      initialCost: '10000000000',
+      deadline: 99999999,
+    }, l1.EXCHANGE_OFFER_TYPE.SELL_OFFER, bnbCfg2, 100);
+    const uDepth = l1.aggregateOffersToDepth([], [confirmedAsk], usdtCfg2, 100);
+    const bDepth = l1.aggregateOffersToDepth([deepBnbBid], [], bnbCfg2, 100);
+    const badSlipInf = l1.compute2HopSweepPlan({
+      xpxUsdtDepth: uDepth, xpxBnbDepth: bDepth, side: 'BUY', orderType: 'MARKET',
+      baseAmountAtomic: 1000n, takerPublicKey: TAKER, maxSlippagePct: Infinity,
+    });
+    assert.strictEqual(badSlipInf.ok, false);
+    assert.strictEqual(badSlipInf.code, 'INVALID_SLIPPAGE');
+
+    // verifyBftOracleBundle must reject NaN / Infinity bundle.indexPrice
+    const signers = bft.getValidatorNodeSigners();
+    assert.strictEqual(bft.verifyBftOracleBundle({
+      networkType: config.NETWORK_TYPE, pair: 'xpx_usdt', markPrice: 100, indexPrice: NaN,
+      blockHeight: 1000, timestampBucket: 100, attestations: [],
+    }).valid, false);
+    assert.strictEqual(bft.verifyBftOracleBundle({
+      networkType: config.NETWORK_TYPE, pair: 'xpx_usdt', markPrice: 100, indexPrice: Infinity,
+      blockHeight: 1000, timestampBucket: 100,
+      attestations: signers.map((s) => ({ nodeName: s.nodeName, publicKey: s.publicKey, price: 100, indexPrice: Infinity, message: '', signature: '' })),
+    }).valid, false);
+  });
+
   console.log(`\n🎉 Native Sirius L1 Exchange Suite: ${passed} tests passed.\n`);
 })();

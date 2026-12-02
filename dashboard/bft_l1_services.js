@@ -230,13 +230,21 @@ function verifyBftOracleBundle(bundle, trustedPublicKeys = null) {
   const validAttestations = [];
   const seenKeys = new Set();
 
+  // Enforce finite positive bundle.indexPrice before cryptographic message binding
+  const bundleIdxNum = Number(bundle.indexPrice);
+  if (!Number.isFinite(bundleIdxNum) || bundleIdxNum <= 0) {
+    return { valid: false, reason: 'Invalid non-finite or non-positive bundle.indexPrice' };
+  }
+
   for (const att of bundle.attestations) {
     const pk = String(att.publicKey || '').toUpperCase();
     if (!trustedSet.has(pk)) continue;
     if (seenKeys.has(pk)) continue;
-    // Enforce exact indexPrice binding with bundle.indexPrice (no silent divergence)
-    if (att.indexPrice !== undefined && bundle.indexPrice !== undefined) {
-      if (Number(att.indexPrice).toFixed(10) !== Number(bundle.indexPrice).toFixed(10)) continue;
+    // Enforce exact indexPrice binding with bundle.indexPrice (no silent divergence or NaN/Infinity match)
+    if (att.indexPrice !== undefined) {
+      const attIdxNum = Number(att.indexPrice);
+      if (!Number.isFinite(attIdxNum) || attIdxNum <= 0) continue;
+      if (attIdxNum.toFixed(10) !== bundleIdxNum.toFixed(10)) continue;
     }
     const expectedMsg = formatCanonicalOracleMessage({
       networkType: bundle.networkType,
@@ -356,14 +364,16 @@ async function getVerifiedBftOraclePrice(rawPair = 'xpx_usdt', options = {}) {
     if (!d) return null;
     const bb = Number(d.best_bid_float);
     const ba = Number(d.best_ask_float);
-    if (bb > 0 && ba > 0) return (bb + ba) / 2;
-    if (bb > 0) return bb;
-    if (ba > 0) return ba;
+    const validBid = Number.isFinite(bb) && bb > 0;
+    const validAsk = Number.isFinite(ba) && ba > 0;
+    if (validBid && validAsk) return (bb + ba) / 2;
+    if (validBid) return bb;
+    if (validAsk) return ba;
     return null;
   };
 
-  const extXpxUsdt = pancake && Number(pancake.priceUsdt) > 0 ? Number(pancake.priceUsdt) : null;
-  const extXpxBnb = pancake && Number(pancake.priceBnb) > 0 ? Number(pancake.priceBnb) : null;
+  const extXpxUsdt = pancake && Number.isFinite(Number(pancake.priceUsdt)) && Number(pancake.priceUsdt) > 0 ? Number(pancake.priceUsdt) : null;
+  const extXpxBnb = pancake && Number.isFinite(Number(pancake.priceBnb)) && Number(pancake.priceBnb) > 0 ? Number(pancake.priceBnb) : null;
   const extBnbUsdt = extXpxUsdt && extXpxBnb ? extXpxUsdt / extXpxBnb : null;
 
   const l1XpxUsdt = computeDepthMid(usdtDepth);
