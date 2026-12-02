@@ -23,6 +23,7 @@ const nativeL1Exchange = require('./native_l1_exchange');
 const bftL1Services = require('./bft_l1_services');
 const bscBridgeQuorum = require('./bsc_bridge_quorum');
 const bridgeWatchtower = require('./bridge_watchtower');
+const bridgeRelayer = require('./bridge_relayer');
 const nativeL1MarketMaker = require('../scripts/native_l1_market_maker');
 const { attachClobWebSocketHub } = require('./ws_hub');
 let clobWsHub = null;
@@ -2838,12 +2839,49 @@ const server = http.createServer((req, res) => {
     const siriusAddress = parsedUrl.searchParams.get('siriusAddress') || parsedUrl.searchParams.get('address') || '';
     try {
       const info = bscBridgeQuorum.computePersonalDepositAddress(siriusAddress);
+      // Automatically persist keyless CREATE2 forwarder so the autonomous relayer auto-sweeps deposits
+      if (info.depositAddress) {
+        const cfg = bscBridgeQuorum.getActiveBridgeConfig();
+        clobDb.registerWatchedBridgeForwarder({
+          siriusAddress: info.siriusAddress,
+          forwarderAddress: info.depositAddress,
+          networkEnv: cfg.networkEnv,
+        });
+      }
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
       res.end(JSON.stringify({ ok: true, ...info }));
     } catch (err) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: err.message }));
     }
+    return;
+  }
+
+  if (pathname === '/api/bridge/relayer/status' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
+    res.end(JSON.stringify(bridgeRelayer.getRelayerStatus()));
+    return;
+  }
+
+  if (pathname === '/api/bridge/forwarders/register' && req.method === 'POST') {
+    parseJsonBody(req)
+      .then((body) => {
+        const info = bscBridgeQuorum.computePersonalDepositAddress(body.siriusAddress || body.address || '');
+        const cfg = bscBridgeQuorum.getActiveBridgeConfig();
+        if (info.depositAddress) {
+          clobDb.registerWatchedBridgeForwarder({
+            siriusAddress: info.siriusAddress,
+            forwarderAddress: info.depositAddress,
+            networkEnv: cfg.networkEnv,
+          });
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, ...info }));
+      })
+      .catch((err) => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
     return;
   }
 
@@ -4039,9 +4077,10 @@ server.listen(PORT, HOST, () => {
     console.warn('[Native L1 Exchange] Poller init notice:', l1Err.message);
   }
 
-  // Start autonomous BSC <-> Sirius Cross-Chain Swap Relayer & Proof-of-Reserves Watchtower
+  // Start autonomous BSC <-> Sirius Cross-Chain Swap Relayer, Bridge Relayer & Proof-of-Reserves Watchtower
   swapApi.startAutoRelayer();
   bridgeWatchtower.startWatchtower();
+  bridgeRelayer.startBridgeRelayer();
 
   // Optional Pillar 2: Smart Deadband Native L1 Market Maker (0 gas when quiet, ±3% BFT collar)
   if (process.env.ENABLE_L1_MARKET_MAKER === 'true') {

@@ -60,3 +60,58 @@ contract MaliciousReentrantRecipient {
         }
     }
 }
+
+/**
+ * @title MockVoidReturnUSDT
+ * @notice Non-standard USDT-style token whose approve/transfer/transferFrom return void (no bool)
+ *         and require allowance reset to 0 before setting non-zero allowance.
+ */
+contract MockVoidReturnUSDT {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function approve(address spender, uint256 amount) external {
+        require(amount == 0 || allowance[msg.sender][spender] == 0, "USDT: reset to 0 first");
+        allowance[msg.sender][spender] = amount;
+    }
+
+    function transfer(address to, uint256 amount) external {
+        require(balanceOf[msg.sender] >= amount, "USDT: balance");
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external {
+        require(balanceOf[from] >= amount, "USDT: balance");
+        require(allowance[from][msg.sender] >= amount, "USDT: allowance");
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+    }
+}
+
+/**
+ * @title MockGasBurnerDepositor
+ * @notice Adversarial contract that consumes excessive gas in receive() when refunded dust.
+ */
+contract MockGasBurnerDepositor {
+    uint256 public counter;
+
+    function doDeposit(address vault, string calldata siriusAddr) external payable {
+        (bool ok, ) = vault.call{value: msg.value}(
+            abi.encodeWithSignature("depositBNB(string)", siriusAddr)
+        );
+        require(ok, "deposit failed");
+    }
+
+    receive() external payable {
+        // Burn way more than 10,000 gas
+        for (uint256 i = 0; i < 500; i++) {
+            counter += i;
+        }
+    }
+}

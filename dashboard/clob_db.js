@@ -141,6 +141,21 @@ function getDb(customPath = null) {
     );
     CREATE INDEX IF NOT EXISTS idx_bridge_reserves_checked ON bridge_reserves_log(checked_at);
 
+    CREATE TABLE IF NOT EXISTS bridge_cursors (
+      cursor_key TEXT PRIMARY KEY,
+      block_height INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS bridge_watched_forwarders (
+      sirius_address TEXT PRIMARY KEY,
+      forwarder_address TEXT NOT NULL,
+      network_env TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      last_swept_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_bridge_forwarders_env ON bridge_watched_forwarders(network_env);
+
     CREATE TABLE IF NOT EXISTS collected_fees (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       fee_type TEXT NOT NULL,
@@ -967,6 +982,73 @@ function getLatestBridgeReserveSnapshot(networkEnv = null, customDb = null) {
   return { ...row, solvent: Boolean(row.solvent), pausedOnBsc: Boolean(row.paused_on_bsc), snapshot: parsed };
 }
 
+function getBridgeCursor(cursorKey, customDb = null) {
+  const db = customDb || getDb();
+  const row = db.prepare('SELECT block_height FROM bridge_cursors WHERE cursor_key = ?').get(String(cursorKey || ''));
+  return row ? Number(row.block_height) : null;
+}
+
+function setBridgeCursor(cursorKey, blockHeight, customDb = null) {
+  const db = customDb || getDb();
+  const h = Number(blockHeight);
+  if (!Number.isFinite(h) || h < 0) return;
+  db.prepare(`
+    INSERT INTO bridge_cursors (cursor_key, block_height, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(cursor_key) DO UPDATE SET
+      block_height = MAX(bridge_cursors.block_height, excluded.block_height),
+      updated_at = excluded.updated_at
+  `).run(String(cursorKey), Math.floor(h), Date.now());
+}
+
+function registerWatchedBridgeForwarder({ siriusAddress, forwarderAddress, networkEnv }, customDb = null) {
+  const db = customDb || getDb();
+  const sir = String(siriusAddress || '').replace(/[- ]/g, '').trim().toUpperCase();
+  const fwd = String(forwarderAddress || '').trim();
+  if (!sir || !fwd) return null;
+  const now = Date.now();
+  db.prepare(`
+    INSERT INTO bridge_watched_forwarders (sirius_address, forwarder_address, network_env, created_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(sirius_address) DO UPDATE SET
+      forwarder_address = excluded.forwarder_address,
+      network_env = excluded.network_env
+  `).run(sir, fwd, String(networkEnv || 'testnet2'), now);
+  return db.prepare('SELECT * FROM bridge_watched_forwarders WHERE sirius_address = ?').get(sir);
+}
+
+function listWatchedBridgeForwarders(networkEnv = null, limit = 500, customDb = null) {
+  const db = customDb || getDb();
+  const safeLimit = Math.min(2000, Math.max(1, Number(limit) || 500));
+  if (networkEnv) {
+    return db.prepare('SELECT * FROM bridge_watched_forwarders WHERE network_env = ? ORDER BY created_at DESC LIMIT ?').all(String(networkEnv), safeLimit);
+  }
+  return db.prepare('SELECT * FROM bridge_watched_forwarders ORDER BY created_at DESC LIMIT ?').all(safeLimit);
+}
+
+function markForwarderSwept(siriusAddress, customDb = null) {
+  const db = customDb || getDb();
+  const sir = String(siriusAddress || '').replace(/[- ]/g, '').trim().toUpperCase();
+  db.prepare('UPDATE bridge_watched_forwarders SET last_swept_at = ? WHERE sirius_address = ?').run(Date.now(), sir);
+}
+
+function listBridgeTransfersByStatus({ direction = null, status, networkEnv = null, limit = 50 } = {}, customDb = null) {
+  const db = customDb || getDb();
+  const safeLimit = Math.min(200, Math.max(1, Number(limit) || 50));
+  const clauses = ['status = ?'];
+  const params = [String(status || '').toUpperCase()];
+  if (direction) {
+    clauses.push('direction = ?');
+    params.push(String(direction).toUpperCase());
+  }
+  if (networkEnv) {
+    clauses.push('network_env = ?');
+    params.push(String(networkEnv));
+  }
+  params.push(safeLimit);
+  return db.prepare(`SELECT * FROM bridge_transfers WHERE ${clauses.join(' AND ')} ORDER BY created_at ASC LIMIT ?`).all(...params);
+}
+
 function recordCollectedFee(feeRecord, customDb = null) {
   const db = customDb || getDb();
   const amtAtomic = BigInt(feeRecord.amountAtomic || 0);
@@ -1735,8 +1817,14 @@ module.exports = {
   getBridgeTransferBySourceTx,
   getBridgeTransferById,
   listBridgeTransfers,
+  listBridgeTransfersByStatus,
   recordBridgeReserveSnapshot,
   getLatestBridgeReserveSnapshot,
+  getBridgeCursor,
+  setBridgeCursor,
+  registerWatchedBridgeForwarder,
+  listWatchedBridgeForwarders,
+  markForwarderSwept,
   recordCollectedFee,
   getCollectedFeesSummary,
   recordFaucetClaim,

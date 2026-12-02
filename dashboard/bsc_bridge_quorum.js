@@ -726,7 +726,14 @@ async function processSiriusWithdrawalTx(
 
 async function _processSiriusWithdrawalTxInner(
   cleanHash,
-  { overrideSiriusTx = null, overrideChainHeight = null, overrideWallets = null, overrideConfig = null, customDb = null } = {}
+  {
+    overrideSiriusTx = null,
+    overrideChainHeight = null,
+    overrideWallets = null,
+    overrideConfig = null,
+    overrideDeadlineSec = null,
+    customDb = null,
+  } = {}
 ) {
   if (bridgeCircuitBreaker.tripped) {
     return { ok: false, code: 'CIRCUIT_BREAKER_TRIPPED', error: bridgeCircuitBreaker.reason };
@@ -909,6 +916,7 @@ async function _processSiriusWithdrawalTxInner(
       recipient: memoCheck.address,
       amountWei: quote.grossWei,
       feeWei: quote.feeWei,
+      deadline: overrideDeadlineSec || null,
     },
     { overrideWallets, overrideConfig: cfg }
   );
