@@ -887,5 +887,238 @@ async function testAsync(name, fn) {
     assert.strictEqual(fallbackEst.nextBlockInSec, 15);
   });
 
+  test('26. Audit F-03 & F-09: Mempool Ed25519 signature check, no txHash overwrite, per-signer cap & residualCostAtomic sync', () => {
+    l1.clearAllMempoolTxs();
+    const acc = sdk.Account.generateNewAccount(config.NETWORK_TYPE);
+    const dl = sdk.Deadline.create();
+    const addTx = sdk.AddExchangeOfferTransaction.create(
+      dl,
+      [new sdk.AddExchangeOffer(new sdk.MosaicId(pairCfg.quoteMosaicId), sdk.UInt64.fromUint(50_000), sdk.UInt64.fromUint(10_000_000), sdk.ExchangeOfferType.BUY_OFFER, sdk.UInt64.fromUint(57600))],
+      config.NETWORK_TYPE,
+      sdk.UInt64.fromUint(250_000)
+    );
+    const signed = acc.sign(addTx, config.GENERATION_HASH);
+
+    // Valid signature passes & canonical hash matches
+    assert.strictEqual(l1.verifyCatapultPayloadOuterSignature(signed.payload, config.GENERATION_HASH), true);
+    assert.strictEqual(l1.computeCanonicalCatapultTxHash(signed.payload, config.GENERATION_HASH), signed.hash.toUpperCase());
+
+    // Tampered 1-nibble payload MUST fail Ed25519 verification & be rejected from mempool overlay!
+    const badChar = signed.payload[220] === 'A' ? 'B' : 'A';
+    const tampered = signed.payload.slice(0, 220) + badChar + signed.payload.slice(221);
+    assert.strictEqual(l1.verifyCatapultPayloadOuterSignature(tampered, config.GENERATION_HASH), false);
+    const rejTamper = l1.registerPendingMempoolTx({ txHash: signed.hash, cleanPayload: tampered, pair: 'xpx_usdt' });
+    assert.strictEqual(rejTamper.registered, false);
+    assert.strictEqual(rejTamper.invalidSignature, true);
+
+    // Valid registration succeeds; duplicate txHash MUST NOT overwrite existing entry
+    const okReg = l1.registerPendingMempoolTx({ txHash: signed.hash, cleanPayload: signed.payload, pair: 'xpx_usdt' });
+    assert.strictEqual(okReg.registered, true);
+    const dupReg = l1.registerPendingMempoolTx({ txHash: signed.hash, cleanPayload: signed.payload, pair: 'xpx_usdt' });
+    assert.strictEqual(dupReg.registered, false);
+    assert.strictEqual(dupReg.duplicate, true);
+
+    // F-09: Partial mempool reserve decrements residualCostAtomic accurately
+    l1.clearAllMempoolTxs();
+    const makerAskWithResidual = l1.normalizeRawL1Offer({
+      owner: MAKER_A,
+      amount: '100000',
+      initialAmount: '100000',
+      initialCost: '20000000',
+      residualCost: '20000000',
+      deadline: 99999999,
+    }, l1.EXCHANGE_OFFER_TYPE.BUY_OFFER, pairCfg, 100);
+    const baseSnap = l1.aggregateOffersToDepth([], [makerAskWithResidual], pairCfg, 100);
+    l1.registerPendingMempoolTx({
+      txHash: 'A'.repeat(64),
+      pair: 'xpx_usdt',
+      actionsOverride: [{
+        kind: 'RESERVE',
+        ownerPublicKey: MAKER_A,
+        mosaicId: pairCfg.quoteMosaicId,
+        catapultType: l1.EXCHANGE_OFFER_TYPE.BUY_OFFER,
+        mosaicAmountAtomic: '40000',
+        costXpxAtomic: '8000000',
+      }],
+    });
+    const overlaid = l1.applyMempoolOverlayToDepth(baseSnap, pairCfg);
+    assert.strictEqual(overlaid.raw_asks.length, 1);
+    assert.strictEqual(overlaid.raw_asks[0].amountAtomic, '60000');
+    assert.strictEqual(overlaid.raw_asks[0].residualCostAtomic, '12000000');
+    l1.clearAllMempoolTxs();
+  });
+
+  await test('27. Audit F-04 & F-10: Gasless outer signature + mosaic allowlist + strict pending check + MM collar 5% hard clamp', async () => {
+    bft.resetGaslessRateLimitForTests();
+    const sponsor = sdk.Account.generateNewAccount(config.NETWORK_TYPE);
+    const user = sdk.Account.generateNewAccount(config.NETWORK_TYPE);
+    const maker = sdk.Account.generateNewAccount(config.NETWORK_TYPE);
+    const dl = sdk.Deadline.create();
+
+    // 1. Spoofed non-USDT/BNB mosaic in gasless swap -> REJECTED (UNSUPPORTED_SWAP_MOSAIC)
+    const t0 = sdk.TransferTransaction.create(dl, user.address, [], sdk.PlainMessage.create('SiriusDEX:GASLESS_SPONSOR'), config.NETWORK_TYPE, sdk.UInt64.fromUint(0));
+    const t1BadMosaic = sdk.ExchangeOfferTransaction.create(
+      dl,
+      [new sdk.ExchangeOffer(new sdk.MosaicId('DEADBEEFCAFEBABE'), sdk.UInt64.fromUint(10000), sdk.UInt64.fromUint(10_000_000), sdk.ExchangeOfferType.BUY_OFFER, maker.publicAccount)],
+      config.NETWORK_TYPE,
+      sdk.UInt64.fromUint(0)
+    );
+    const t2 = sdk.TransferTransaction.create(
+      dl,
+      sponsor.address,
+      [new sdk.Mosaic(new sdk.MosaicId(config.XPX_MOSAIC_ID), sdk.UInt64.fromUint(1_000_000))],
+      sdk.PlainMessage.create('SiriusDEX:GASLESS_REPAY'),
+      config.NETWORK_TYPE,
+      sdk.UInt64.fromUint(0)
+    );
+    const aggBadMosaic = sdk.AggregateTransaction.createCompleteV1(
+      dl,
+      [t0.toAggregateV1(sponsor.publicAccount), t1BadMosaic.toAggregateV1(user.publicAccount), t2.toAggregateV1(user.publicAccount)],
+      config.NETWORK_TYPE,
+      [],
+      sdk.UInt64.fromUint(400_000)
+    );
+    const signedBadMosaic = sponsor.sign(aggBadMosaic, config.GENERATION_HASH);
+    const vBadMosaic = bft.verifyGaslessSponsorPolicy({
+      aggregatePayloadHex: signedBadMosaic.payload,
+      sponsorPublicKey: sponsor.publicKey,
+      sponsorAddress: sponsor.address.plain(),
+      userPublicKey: user.publicKey,
+    });
+    assert.strictEqual(vBadMosaic.approved, false);
+    assert.strictEqual(vBadMosaic.code, 'UNSUPPORTED_SWAP_MOSAIC');
+
+    // 2. Forged outer signature (attacker flips signature byte while keeping Sponsor pubkey) -> REJECTED (INVALID_OUTER_SIGNATURE)
+    const t1Ok = sdk.ExchangeOfferTransaction.create(
+      dl,
+      [new sdk.ExchangeOffer(new sdk.MosaicId(config.USDT_MOSAIC_ID), sdk.UInt64.fromUint(10000), sdk.UInt64.fromUint(10_000_000), sdk.ExchangeOfferType.BUY_OFFER, maker.publicAccount)],
+      config.NETWORK_TYPE,
+      sdk.UInt64.fromUint(0)
+    );
+    const aggOk = sdk.AggregateTransaction.createCompleteV1(
+      dl,
+      [t0.toAggregateV1(sponsor.publicAccount), t1Ok.toAggregateV1(user.publicAccount), t2.toAggregateV1(user.publicAccount)],
+      config.NETWORK_TYPE,
+      [],
+      sdk.UInt64.fromUint(400_000)
+    );
+    const signedOk = sponsor.sign(aggOk, config.GENERATION_HASH);
+    const badSigChar = signedOk.payload[16] === '0' ? '1' : '0';
+    const forgedSigPayload = signedOk.payload.slice(0, 16) + badSigChar + signedOk.payload.slice(17);
+    const vForged = bft.verifyGaslessSponsorPolicy({
+      aggregatePayloadHex: forgedSigPayload,
+      sponsorPublicKey: sponsor.publicKey,
+      sponsorAddress: sponsor.address.plain(),
+      userPublicKey: user.publicKey,
+    });
+    assert.strictEqual(vForged.approved, false);
+    assert.strictEqual(vForged.code, 'INVALID_OUTER_SIGNATURE');
+
+    // 3. submitGaslessSponsoredTrade rejects unknown aggregateHash (no untrusted payload fallback in live mode)
+    const userCosig = sdk.CosignatureTransaction.signTransactionPayload(user, signedOk.payload, config.GENERATION_HASH);
+    await assert.rejects(
+      () => bft.submitGaslessSponsoredTrade({
+        aggregateHash: signedOk.hash,
+        aggregatePayload: signedOk.payload,
+        userCosignature: { signer: user.publicKey, signature: userCosig.signature },
+        overrideSponsorAccount: sponsor,
+        dryRun: false,
+      }),
+      /Unknown or expired gasless aggregateHash/
+    );
+
+    // 4. F-10: MM collar hard-clamps maxCollarPct=99 down to 5.0%, rejecting a 10% rogue quote!
+    const mmAcc = sdk.Account.generateNewAccount(config.NETWORK_TYPE);
+    const oracle = { markPrice: 0.000075 };
+    const tenPctOff = mm.buildSignedMmQuoteTx({
+      mmAccount: mmAcc,
+      pairCfg: usdtCfg,
+      side: 'BUY',
+      action: 'ADD',
+      targetPrice: 0.000075 * 0.90,
+      sizeXpx: 200,
+    });
+    const clampedVerdict = bft.verifyMmQuoteAgainstBftCollar({
+      signedPayloadHex: tenPctOff.signed.payload,
+      pair: 'xpx_usdt',
+      bftOracle: oracle,
+      maxCollarPct: 99, // Attempt to disable collar -> MUST clamp to 5% and REJECT!
+    });
+    assert.strictEqual(clampedVerdict.approved, false);
+    assert.strictEqual(clampedVerdict.code, 'PRICE_COLLAR_BREACH');
+  });
+
+  test('28. Audit F-07: 2-Hop Atomic Swap with UI fee reserves whole-XPX fee inside Hop1->Hop2 bridge invariant', () => {
+    const usdtCfg2 = l1.getPairConfig('xpx_usdt');
+    const bnbCfg2 = l1.getPairConfig('xpx_bnb');
+    const usdtAsk = l1.normalizeRawL1Offer({
+      owner: MAKER_A,
+      amount: '50000000',     // 50 USDT
+      initialAmount: '50000000',
+      initialCost: '500000000000', // 500,000 XPX @ $0.0001/XPX
+      deadline: 99999999,
+    }, l1.EXCHANGE_OFFER_TYPE.BUY_OFFER, usdtCfg2, 100);
+    const usdtBid = l1.normalizeRawL1Offer({
+      owner: MAKER_B,
+      amount: '50000000',
+      initialAmount: '50000000',
+      initialCost: '500000000000',
+      deadline: 99999999,
+    }, l1.EXCHANGE_OFFER_TYPE.SELL_OFFER, usdtCfg2, 100);
+    const bnbBid = l1.normalizeRawL1Offer({
+      owner: MAKER_C,
+      amount: '100000',      // 0.1 BNB
+      initialAmount: '100000',
+      initialCost: '500000000000', // 500,000 XPX
+      deadline: 99999999,
+    }, l1.EXCHANGE_OFFER_TYPE.SELL_OFFER, bnbCfg2, 100);
+    const bnbAsk = l1.normalizeRawL1Offer({
+      owner: MAKER_A,
+      amount: '100000',
+      initialAmount: '100000',
+      initialCost: '500000000000',
+      deadline: 99999999,
+    }, l1.EXCHANGE_OFFER_TYPE.BUY_OFFER, bnbCfg2, 100);
+
+    const uDepth = l1.aggregateOffersToDepth([usdtBid], [usdtAsk], usdtCfg2, 100);
+    const bDepth = l1.aggregateOffersToDepth([bnbBid], [bnbAsk], bnbCfg2, 100);
+
+    // 2-Hop BUY BNB with 1% UI fee -> Hop1 XPX received MUST >= Hop2 XPX spent + feeXpxAtomic!
+    const buyPlan = l1.compute2HopSweepPlan({
+      xpxUsdtDepth: uDepth,
+      xpxBnbDepth: bDepth,
+      side: 'BUY',
+      orderType: 'MARKET',
+      baseAmountAtomic: 1000n, // 0.001 BNB (~5,000 XPX)
+      takerPublicKey: TAKER,
+      uiFeeBps: 100,
+      feeCollectorAddress: 'VC6KLHP44DWYCD76TRTWTESAVVPC64SNPB7ADL57',
+    });
+    assert.strictEqual(buyPlan.ok, true);
+    assert.ok(buyPlan.uiFee && BigInt(buyPlan.uiFee.amountAtomic) >= 1_000_000n);
+    assert.ok(
+      BigInt(buyPlan.summary.bridgeXpxInAtomic) >= BigInt(buyPlan.summary.bridgeXpxOutAtomic) + BigInt(buyPlan.uiFee.amountAtomic),
+      '2-Hop BUY BNB Hop1 XPX must cover Hop2 XPX + UI fee'
+    );
+
+    // 2-Hop SELL BNB with 1% UI fee -> Hop1 XPX received MUST >= Hop2 XPX spent + feeXpxAtomic!
+    const sellPlan = l1.compute2HopSweepPlan({
+      xpxUsdtDepth: uDepth,
+      xpxBnbDepth: bDepth,
+      side: 'SELL',
+      orderType: 'MARKET',
+      baseAmountAtomic: 1000n,
+      takerPublicKey: TAKER,
+      uiFeeBps: 100,
+      feeCollectorAddress: 'VC6KLHP44DWYCD76TRTWTESAVVPC64SNPB7ADL57',
+    });
+    assert.strictEqual(sellPlan.ok, true);
+    assert.ok(sellPlan.uiFee && BigInt(sellPlan.uiFee.amountAtomic) >= 1_000_000n);
+    assert.ok(
+      BigInt(sellPlan.summary.bridgeXpxInAtomic) >= BigInt(sellPlan.summary.bridgeXpxOutAtomic) + BigInt(sellPlan.uiFee.amountAtomic),
+      '2-Hop SELL BNB Hop1 XPX must cover Hop2 XPX + UI fee'
+    );
+  });
+
   console.log(`\n🎉 Native Sirius L1 Exchange Suite: ${passed} tests passed.\n`);
 })();

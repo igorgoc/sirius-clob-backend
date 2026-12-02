@@ -129,8 +129,12 @@ function getValidatorNodeSigners(overrideSigners = null) {
         privateKey: String(acc.privateKey).toUpperCase(),
         account: acc,
       });
-    } catch (_) {
-      // Deterministic fallback for isolated unit-test environments without cluster/ files
+    } catch (err) {
+      // F-02: NEVER fall back to publicly reproducible deterministic keys on Sirius Mainnet!
+      if (config.NETWORK_TYPE === 184) {
+        throw new Error(`Fail-closed on Mainnet: validator keystore for ${name} unavailable (${err && err.message ? err.message : 'missing key'})`);
+      }
+      // Deterministic fallback strictly limited to Testnet 2 / isolated unit-test environments
       const seed = crypto
         .createHash('sha256')
         .update(`sirius-bft-l1-node:${config.NETWORK_TYPE}:${name}`)
@@ -665,6 +669,15 @@ function verifyGaslessSponsorPolicy({
     };
   }
 
+  // F-04: Cryptographically verify Sponsor's outer Ed25519 signature over the AggregateComplete bytes
+  if (!nativeL1.verifyCatapultPayloadOuterSignature(cleanHex, config.GENERATION_HASH)) {
+    return {
+      approved: false,
+      code: 'INVALID_OUTER_SIGNATURE',
+      reason: 'Outer Ed25519 signature on gasless AggregateComplete payload is invalid',
+    };
+  }
+
   const outerMaxFee = sdkU64ToBigInt(decoded.maxFee);
   if (outerMaxFee <= 0n || outerMaxFee > SPONSOR_HARD_MAX_FEE_ATOMIC) {
     return {
@@ -703,6 +716,10 @@ function verifyGaslessSponsorPolicy({
   if (offers.length === 0) {
     return { approved: false, code: 'EMPTY_SWAP_OFFERS', reason: 'User ExchangeOffer has no offers' };
   }
+  const allowedQuoteMosaics = new Set([
+    String(config.USDT_MOSAIC_ID || '').toUpperCase(),
+    String(config.BNB_MOSAIC_ID || '').toUpperCase(),
+  ].filter(Boolean));
   let totalBoughtXpx = 0n;
   for (const o of offers) {
     if (Number(o.type) !== nativeL1.EXCHANGE_OFFER_TYPE.BUY_OFFER) {
@@ -710,6 +727,15 @@ function verifyGaslessSponsorPolicy({
         approved: false,
         code: 'MUST_BUY_XPX',
         reason: 'Gasless onboarding requires buying XPX (matching Ask / BUY_OFFER) so Inner[2] can repay Sponsor',
+      };
+    }
+    // F-10: Enforce quote mosaic allowlist (USDT or BNB only — reject spoofed arbitrary mosaics)
+    const offerMosaicHex = o.mosaicId && typeof o.mosaicId.toHex === 'function' ? o.mosaicId.toHex().toUpperCase() : '';
+    if (!offerMosaicHex || !allowedQuoteMosaics.has(offerMosaicHex)) {
+      return {
+        approved: false,
+        code: 'UNSUPPORTED_SWAP_MOSAIC',
+        reason: `Gasless swap mosaic ${offerMosaicHex || 'unknown'} is not in allowed quote mosaics (USDT/BNB)`,
       };
     }
     const costXpx = sdkU64ToBigInt(o.cost);
@@ -1065,7 +1091,20 @@ async function submitGaslessSponsoredTrade({
   if (!sponsor) throw new Error('Gasless Fee Sponsor not configured');
 
   const cleanHash = String(aggregateHash || '').trim().toUpperCase();
+  if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
+    throw new Error('Valid 64-hex aggregateHash is required');
+  }
+
   const pending = gaslessPendingMap.get(cleanHash);
+  const now = Date.now();
+  const allowDirectTestPayload = Boolean(dryRun && overrideSponsorAccount && aggregatePayload);
+  if (!pending && !allowDirectTestPayload) {
+    throw new Error('Unknown or expired gasless aggregateHash. Please request a fresh quote.');
+  }
+  if (pending && now >= Number(pending.expiresAtMs || 0)) {
+    gaslessPendingMap.delete(cleanHash);
+    throw new Error('Gasless quote has expired. Please request a fresh quote.');
+  }
   const payloadHex = String((pending && pending.aggregatePayload) || aggregatePayload || '')
     .trim()
     .toUpperCase();
@@ -1082,9 +1121,12 @@ async function submitGaslessSponsoredTrade({
   if (!/^[0-9A-F]{64}$/.test(userPk) || !/^[0-9A-F]{128}$/.test(userSig)) {
     throw new Error('Malformed user cosignature: expected 64-hex signer publicKey and 128-hex signature');
   }
+  if (pending && pending.userPublicKey && pending.userPublicKey !== userPk) {
+    throw new Error('Cosigner publicKey does not match the quoted gasless account');
+  }
 
   // Re-verify daily rate limit right before broadcast
-  const rl = checkAndPruneGaslessRateLimit(userPk);
+  const rl = checkAndPruneGaslessRateLimit(userPk, now);
   if (!rl.allowed) {
     bftMetrics.gaslessPolicyRejections += 1;
     throw new Error(`Daily gasless sponsorship limit reached (${rl.usedToday}/${rl.limitPerDay})`);
@@ -1095,7 +1137,7 @@ async function submitGaslessSponsoredTrade({
     payloadHex,
     Array.from(Buffer.from(config.GENERATION_HASH, 'hex'))
   ).toUpperCase();
-  if (cleanHash && computedHash !== cleanHash) {
+  if (computedHash !== cleanHash) {
     throw new Error(`Aggregate hash mismatch: expected ${computedHash}, got ${cleanHash}`);
   }
   const cosigValid = KeyPair.verify(
@@ -1140,14 +1182,26 @@ async function submitGaslessSponsoredTrade({
     };
   }
 
-  const announceRes = await nativeL1.announceSignedL1Payload({
-    payload: completedSigned.payload,
-    hash: completedSigned.hash,
-    pair: (pending && pending.pair) || 'xpx_usdt',
-  });
+  // F-04: Atomically consume pending entry & reserve rate-limit slot BEFORE await (prevents concurrent TOCTOU race!)
+  if (pending) gaslessPendingMap.delete(computedHash);
+  const usageStamp = Date.now();
+  recordGaslessRateLimitUsage(userPk, usageStamp);
 
-  gaslessPendingMap.delete(computedHash);
-  recordGaslessRateLimitUsage(userPk);
+  let announceRes;
+  try {
+    announceRes = await nativeL1.announceSignedL1Payload({
+      payload: completedSigned.payload,
+      hash: completedSigned.hash,
+      pair: (pending && pending.pair) || 'xpx_usdt',
+    });
+  } catch (err) {
+    // Roll back reserved rate-limit slot on network announce failure
+    const list = (gaslessDailyUsage.get(userPk) || []).filter((ts) => ts !== usageStamp);
+    if (list.length === 0) gaslessDailyUsage.delete(userPk);
+    else gaslessDailyUsage.set(userPk, list);
+    throw err;
+  }
+
   bftMetrics.gaslessTradesBroadcasted += 1;
 
   return {
@@ -1210,6 +1264,9 @@ function verifyMmQuoteAgainstBftCollar({
     bftMetrics.mmQuotesRejected += 1;
     return { approved: false, code: 'MALFORMED_PAYLOAD', reason: 'Invalid signed Catapult payload hex' };
   }
+  // F-10: Hard-clamp maxCollarPct to [0.5%, 5.0%] so no caller can weaken or disable the BFT collar
+  const clampedCollarPct = Math.min(5.0, Math.max(0.5, Number(maxCollarPct) || DEFAULT_MM_COLLAR_PCT));
+  const clampedMaxOfferXpx = Math.min(DEFAULT_MM_MAX_OFFER_XPX, Math.max(10, Number(maxOfferXpx) || DEFAULT_MM_MAX_OFFER_XPX));
   const pairCfg = nativeL1.getPairConfig(pair);
   if (pairCfg.is2Hop) {
     bftMetrics.mmQuotesRejected += 1;
@@ -1278,23 +1335,23 @@ function verifyMmQuoteAgainstBftCollar({
         }
         const xpxFloat = Number(xpxAtomic) / baseScale;
         const quoteFloat = Number(quoteAtomic) / quoteScale;
-        if (xpxFloat > Number(maxOfferXpx)) {
+        if (xpxFloat > clampedMaxOfferXpx) {
           bftMetrics.mmQuotesRejected += 1;
           return {
             approved: false,
             code: 'MAX_SIZE_EXCEEDED',
-            reason: `Offer size ${xpxFloat.toFixed(2)} XPX exceeds BFT MM cap of ${maxOfferXpx} XPX`,
+            reason: `Offer size ${xpxFloat.toFixed(2)} XPX exceeds BFT MM cap of ${clampedMaxOfferXpx} XPX`,
           };
         }
 
         const offerPrice = quoteFloat / xpxFloat;
         const deviationPct = Math.abs((offerPrice - fairPrice) / fairPrice) * 100;
-        if (deviationPct > Number(maxCollarPct)) {
+        if (deviationPct > clampedCollarPct) {
           bftMetrics.mmQuotesRejected += 1;
           return {
             approved: false,
             code: 'PRICE_COLLAR_BREACH',
-            reason: `BFT ±${maxCollarPct}% Collar REJECTED offer price ${offerPrice.toPrecision(6)} (${deviationPct.toFixed(2)}% away from BFT Fair Price ${fairPrice.toPrecision(6)})`,
+            reason: `BFT ±${clampedCollarPct}% Collar REJECTED offer price ${offerPrice.toPrecision(6)} (${deviationPct.toFixed(2)}% away from BFT Fair Price ${fairPrice.toPrecision(6)})`,
             offerPrice,
             fairPrice,
             deviationPct: Number(deviationPct.toFixed(2)),
@@ -1320,7 +1377,7 @@ function verifyMmQuoteAgainstBftCollar({
   const signers = getValidatorNodeSigners(overrideSigners);
   const approvals = [];
   for (const s of signers) {
-    const msg = `SiriusBFT-MMCollar-v1:${config.NETWORK_TYPE}:${pairCfg.market}:${payloadHash}:${fairPrice.toFixed(10)}:${Number(maxCollarPct).toFixed(2)}`;
+    const msg = `SiriusBFT-MMCollar-v1:${config.NETWORK_TYPE}:${pairCfg.market}:${payloadHash}:${fairPrice.toFixed(10)}:${clampedCollarPct.toFixed(2)}`;
     const sig = signEd25519Message(s.privateKey, s.publicKey, msg);
     if (verifyEd25519Message(s.publicKey, msg, sig)) {
       approvals.push({

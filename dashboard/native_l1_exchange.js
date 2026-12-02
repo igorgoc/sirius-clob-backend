@@ -18,7 +18,8 @@
 'use strict';
 
 const WebSocket = require('ws');
-const { TransactionMapping } = require('tsjs-xpx-chain-sdk');
+const { TransactionMapping, KeyPair, DerivationScheme } = require('tsjs-xpx-chain-sdk');
+const { VerifiableTransaction } = require('tsjs-xpx-chain-sdk/dist/src/infrastructure/builders/VerifiableTransaction');
 const config = require('./testnet2_config');
 const l1Client = require('./testnet2_client');
 
@@ -1220,6 +1221,104 @@ function compute2HopSweepPlan({
     const rawFeeXpxAtomic = (hop1XpxReceived * BigInt(safeFeeBps)) / 10000n;
     const feeXpxAtomic = roundUpWholeXpxAtomic(rawFeeXpxAtomic);
     if (feeXpxAtomic > 0n) {
+      // F-07: Ensure Hop 1 XPX output covers BOTH Hop 2 XPX spend AND whole-XPX UI fee!
+      if (hop1XpxReceived < hop2XpxSpent + feeXpxAtomic) {
+        if (normSide === 'SELL') {
+          // Re-cap Hop 2 spend to leave exact room for feeXpxAtomic from Hop 1 XPX proceeds
+          const hop2Book = filterEligible(xpxUsdtDepth?.raw_bids);
+          const budgetAfterFee = hop1XpxReceived > feeXpxAtomic ? hop1XpxReceived - feeXpxAtomic : 0n;
+          if (budgetAfterFee <= 0n) {
+            return {
+              ok: false,
+              code: 'INSUFFICIENT_BRIDGE_FOR_FEE',
+              error: `2-Hop swap output (${(Number(hop1XpxReceived) / 1e6).toFixed(2)} XPX) is too small to cover the ${Number(feeXpxAtomic / ONE_XPX_ATOMIC)} XPX UI fee.`,
+              warnings,
+            };
+          }
+          const recappedLegs = [];
+          let remXpx = budgetAfterFee;
+          let newSpentXpx = 0n;
+          let newGotUsdt = 0n;
+          for (const o of hop2Book) {
+            if (remXpx <= 0n || recappedLegs.length >= MAX_MATCHED_OFFERS_PER_TX) break;
+            const res = solveMatchMosaicForTargetXpx(o, remXpx);
+            if (res.mosaicAmount <= 0n || res.costXpx <= 0n) continue;
+            recappedLegs.push({
+              hop: 2,
+              makerPublicKey: o.owner,
+              catapultOfferType: o.catapultType,
+              mosaicId: SUPPORTED_PAIRS.xpx_usdt.quoteMosaicId,
+              mosaicAmountAtomic: res.mosaicAmount.toString(),
+              costXpxAtomic: res.costXpx.toString(),
+              makerPriceQuotePerXpx: o.priceQuotePerXpx,
+            });
+            newSpentXpx += res.costXpx;
+            newGotUsdt += res.mosaicAmount;
+            remXpx -= res.costXpx;
+          }
+          if (recappedLegs.length === 0 || newGotUsdt <= 0n || newSpentXpx + feeXpxAtomic > hop1XpxReceived) {
+            return {
+              ok: false,
+              code: 'INSUFFICIENT_BRIDGE_FOR_FEE',
+              error: `Unable to reserve ${Number(feeXpxAtomic / ONE_XPX_ATOMIC)} XPX UI fee from 2-Hop SELL BNB bridge proceeds.`,
+              warnings,
+            };
+          }
+          hop2Legs = recappedLegs;
+          hop2XpxSpent = newSpentXpx;
+          totalUsdtAtomic = newGotUsdt;
+          txDescriptors[1].offers = hop2Legs.map((l) => ({
+            mosaicId: l.mosaicId,
+            mosaicAmount: l.mosaicAmountAtomic,
+            cost: l.costXpxAtomic,
+            type: l.catapultOfferType,
+            ownerPublicKey: l.makerPublicKey,
+          }));
+        } else {
+          // BUY BNB: expand Hop 1 (USDT -> XPX) to acquire at least hop2XpxSpent + feeXpxAtomic
+          const hop1Book = filterEligible(xpxUsdtDepth?.raw_asks);
+          const neededWithFee = hop2XpxSpent + feeXpxAtomic;
+          const expandedLegs = [];
+          let gotXpx = 0n;
+          let spentUsdt = 0n;
+          for (const o of hop1Book) {
+            if (gotXpx >= neededWithFee || expandedLegs.length >= MAX_MATCHED_OFFERS_PER_TX) break;
+            const res = solveMinMosaicForAtLeastXpx(o, neededWithFee - gotXpx);
+            if (res.mosaicAmount <= 0n || res.costXpx <= 0n) continue;
+            expandedLegs.push({
+              hop: 1,
+              makerPublicKey: o.owner,
+              catapultOfferType: o.catapultType,
+              mosaicId: SUPPORTED_PAIRS.xpx_usdt.quoteMosaicId,
+              mosaicAmountAtomic: res.mosaicAmount.toString(),
+              costXpxAtomic: res.costXpx.toString(),
+              makerPriceQuotePerXpx: o.priceQuotePerXpx,
+            });
+            gotXpx += res.costXpx;
+            spentUsdt += res.mosaicAmount;
+          }
+          if (expandedLegs.length > 0 && gotXpx >= neededWithFee) {
+            hop1Legs = expandedLegs;
+            hop1XpxReceived = gotXpx;
+            totalUsdtAtomic = spentUsdt;
+            txDescriptors[0].offers = hop1Legs.map((l) => ({
+              mosaicId: l.mosaicId,
+              mosaicAmount: l.mosaicAmountAtomic,
+              cost: l.costXpxAtomic,
+              type: l.catapultOfferType,
+              ownerPublicKey: l.makerPublicKey,
+            }));
+          } else {
+            return {
+              ok: false,
+              code: 'INSUFFICIENT_BRIDGE_FOR_FEE',
+              error: `Insufficient XPX/USDT depth to cover both 2-Hop BUY BNB and the ${Number(feeXpxAtomic / ONE_XPX_ATOMIC)} XPX UI fee.`,
+              warnings,
+            };
+          }
+        }
+      }
+
       uiFeeDescriptor = {
         kind: 'TRANSFER_UI_FEE',
         entityType: TX_TYPE.TRANSFER,
@@ -1386,6 +1485,72 @@ const TRADES_CACHE_TTL_MS = 8000;
 const BLOCK_TS_CACHE_MAX = 500;
 const MEMPOOL_TX_TTL_MS = 45000; // Auto-expire pending reservation if not confirmed within 45s (~3 blocks)
 const MAX_MEMPOOL_ENTRIES = 2000;
+const MAX_MEMPOOL_TXS_PER_SIGNER = 4; // Anti-DoS cap per signer publicKey
+
+/**
+ * Cryptographically verify the outer Ed25519 (SHA3-512) signature of a signed Catapult payload
+ * (supports both standalone transactions and AggregateComplete transactions with or without cosignatures).
+ */
+function verifyCatapultPayloadOuterSignature(payloadHex, generationHashHex = config.GENERATION_HASH) {
+  try {
+    const cleanHex = String(payloadHex || '').trim().toUpperCase();
+    const genHex = String(generationHashHex || '').trim().toUpperCase();
+    if (!/^[0-9A-F]{216,}$/.test(cleanHex) || cleanHex.length % 2 !== 0) return false;
+    if (!/^[0-9A-F]{64}$/.test(genHex)) return false;
+
+    const buf = Buffer.from(cleanHex, 'hex');
+    const declaredSize = buf.readUInt32LE(0);
+    if (declaredSize !== buf.length) return false;
+
+    const signature = buf.subarray(4, 68);
+    const signerPubKey = buf.subarray(68, 100);
+    const txType = buf.readUInt16LE(104);
+
+    let signingBody;
+    if (txType === TX_TYPE.AGGREGATE_COMPLETE) {
+      if (buf.length < 126) return false;
+      const innerPayloadSize = buf.readUInt32LE(122);
+      const baseLen = 126 + innerPayloadSize;
+      if (baseLen > buf.length) return false;
+      signingBody = buf.subarray(100, baseLen);
+    } else {
+      signingBody = buf.subarray(100);
+    }
+
+    const msg = Buffer.concat([Buffer.from(genHex, 'hex'), signingBody]);
+    return KeyPair.verify(signerPubKey, msg, signature, DerivationScheme.Ed25519Sha3);
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Compute the canonical Catapult transaction hash directly from the signed binary payload
+ * (strips trailing cosignatures on AggregateComplete so hash matches Sirius L1 /transactionStatus/{hash}).
+ */
+function computeCanonicalCatapultTxHash(payloadHex, generationHashHex = config.GENERATION_HASH) {
+  const cleanHex = String(payloadHex || '').trim().toUpperCase();
+  const genHex = String(generationHashHex || '').trim().toUpperCase();
+  const buf = Buffer.from(cleanHex, 'hex');
+  if (buf.length < 108) {
+    throw new Error('Signed Catapult payload too short to compute canonical hash');
+  }
+  const txType = buf.readUInt16LE(104);
+  let hashInputHex = cleanHex;
+  if (txType === TX_TYPE.AGGREGATE_COMPLETE && buf.length >= 126) {
+    const innerPayloadSize = buf.readUInt32LE(122);
+    const baseLen = 126 + innerPayloadSize;
+    if (baseLen <= buf.length && buf.length > baseLen) {
+      const baseBuf = Buffer.from(buf.subarray(0, baseLen));
+      baseBuf.writeUInt32LE(baseLen, 0);
+      hashInputHex = baseBuf.toString('hex').toUpperCase();
+    }
+  }
+  return VerifiableTransaction.createTransactionHash(
+    hashInputHex,
+    Array.from(Buffer.from(genHex, 'hex'))
+  ).toUpperCase();
+}
 
 const depthCache = new Map();          // market -> { ts, data (confirmed) }
 const depthInFlight = new Map();       // market -> Promise
@@ -1531,11 +1696,39 @@ function pruneExpiredMempoolTxs(nowMs = Date.now()) {
   return pruned;
 }
 
-function registerPendingMempoolTx({ txHash, cleanPayload, pair = null, actionsOverride = null }) {
+function registerPendingMempoolTx({ txHash, cleanPayload, pair = null, actionsOverride = null, skipSignatureCheck = false }) {
   pruneExpiredMempoolTxs();
   const key = (txHash && String(txHash).trim().toUpperCase()) || `MEM_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
+
+  // F-03: Never allow overwriting an existing live mempool entry with the same txHash
+  if (mempoolTxMap.has(key)) {
+    return { registered: false, duplicate: true, actionsCount: 0, actions: [] };
+  }
+
+  // F-03: Verify Ed25519 signature when registering from raw binary payload (unless internal test override)
+  if (!Array.isArray(actionsOverride) && !skipSignatureCheck) {
+    if (!verifyCatapultPayloadOuterSignature(cleanPayload, config.GENERATION_HASH)) {
+      return { registered: false, invalidSignature: true, actionsCount: 0, actions: [] };
+    }
+  }
+
   const actions = Array.isArray(actionsOverride) ? actionsOverride : decodeSignedExchangePayload(cleanPayload, key);
-  if (actions.length === 0) return { registered: false, actionsCount: 0 };
+  if (actions.length === 0) return { registered: false, actionsCount: 0, actions: [] };
+
+  // Per-signer DoS cap: prevent a single pubkey from flooding mempoolTxMap
+  const signerKey =
+    (cleanPayload && cleanPayload.length >= 200 ? normalizePubKey(cleanPayload.slice(136, 200)) : null) ||
+    (actions[0] && (actions[0].takerPublicKey || actions[0].ownerPublicKey)) ||
+    null;
+  if (signerKey) {
+    let signerEntries = 0;
+    for (const existing of mempoolTxMap.values()) {
+      if (existing.signerPublicKey === signerKey) signerEntries += 1;
+    }
+    if (signerEntries >= MAX_MEMPOOL_TXS_PER_SIGNER) {
+      return { registered: false, rateLimited: true, actionsCount: 0, actions: [] };
+    }
+  }
 
   if (mempoolTxMap.size >= MAX_MEMPOOL_ENTRIES) {
     const oldestKey = mempoolTxMap.keys().next().value;
@@ -1544,6 +1737,7 @@ function registerPendingMempoolTx({ txHash, cleanPayload, pair = null, actionsOv
   const now = Date.now();
   mempoolTxMap.set(key, {
     txHash: key,
+    signerPublicKey: signerKey,
     pair: pair ? sanitizePair(pair) : null,
     createdAtMs: now,
     expiresAtMs: now + MEMPOOL_TX_TTL_MS,
@@ -1620,6 +1814,13 @@ function applyMempoolOverlayToDepth(confirmedDepth, pairCfg, nowMs = Date.now())
               target.remainingXpxAtomic = nextXpx.toString();
               target.remainingXpxFloat = Number(nextXpx) / Math.pow(10, pairCfg.baseDecimals);
               target.remainingQuoteFloat = Number(nextAmt) / Math.pow(10, pairCfg.quoteDecimals);
+              // F-09: Keep residualCostAtomic in sync after partial mempool reservation!
+              if (target.residualCostAtomic !== null && target.residualCostAtomic !== undefined) {
+                const curRes = BigInt(target.residualCostAtomic);
+                const subCost = BigInt(act.costXpxAtomic || '0');
+                const nextRes = curRes > subCost ? curRes - subCost : 0n;
+                target.residualCostAtomic = nextRes.toString();
+              }
               target.mempoolReserved = true;
             }
           }
@@ -2231,9 +2432,18 @@ async function announceSignedL1Payload({ payload, hash = null, pair = null }) {
   if (!/^[0-9A-F]{120,65536}$/.test(cleanPayload) || cleanPayload.length % 2 !== 0) {
     throw new Error('Invalid signed Catapult transaction hex payload');
   }
-  const cleanHash = hash ? String(hash).trim().toUpperCase() : null;
-  if (cleanHash && !/^[0-9A-F]{64}$/.test(cleanHash)) {
+  const suppliedHash = hash ? String(hash).trim().toUpperCase() : null;
+  if (suppliedHash && !/^[0-9A-F]{64}$/.test(suppliedHash)) {
     throw new Error('Invalid transaction hash format');
+  }
+
+  // F-03: Cryptographically verify outer Ed25519 signature & derive canonical Catapult txHash server-side!
+  if (!verifyCatapultPayloadOuterSignature(cleanPayload, config.GENERATION_HASH)) {
+    throw new Error('Invalid Ed25519 signature on signed Catapult transaction payload');
+  }
+  const cleanHash = computeCanonicalCatapultTxHash(cleanPayload, config.GENERATION_HASH);
+  if (suppliedHash && suppliedHash !== cleanHash) {
+    throw new Error(`Transaction hash mismatch: supplied ${suppliedHash} does not match payload hash ${cleanHash}`);
   }
 
   const startMs = Date.now();
@@ -2289,8 +2499,29 @@ async function announceSignedL1Payload({ payload, hash = null, pair = null }) {
 
   // Immediately decode signed Catapult binary & register Optimistic Mempool Overlay + Anti-Collision Reservation!
   const overlayStartMs = Date.now();
-  const reg = registerPendingMempoolTx({ txHash: cleanHash, cleanPayload, pair });
+  const reg = registerPendingMempoolTx({ txHash: cleanHash, cleanPayload, pair, skipSignatureCheck: true });
   const overlayLatencyMs = Date.now() - overlayStartMs;
+
+  // F-03: Fast-purge guard — Catapult PUT /transactions returns 202 async before balance checks.
+  // Check /transactionStatus/{hash} at +1500ms so unfunded/rejected txs never hide the book for 45s!
+  if (reg.registered && cleanHash) {
+    const purgeTimer = setTimeout(async () => {
+      try {
+        if (!mempoolTxMap.has(cleanHash)) return;
+        const st = await l1Client.withNodeFailover(async (_, nodeUrl) => {
+          return await l1Client.fetchJson(`${nodeUrl}/transactionStatus/${cleanHash}`, 3000);
+        });
+        if (st && (st.group === 'failed' || st.group === 'confirmed')) {
+          clearPendingMempoolTx(cleanHash);
+          if (pair) depthCache.delete(sanitizePair(pair));
+          if (typeof onUpdateCallback === 'function') {
+            try { onUpdateCallback(pair ? sanitizePair(pair) : 'xpx_usdt'); } catch (_) {}
+          }
+        }
+      } catch (_) {}
+    }, 1500);
+    if (purgeTimer.unref) purgeTimer.unref();
+  }
 
   // Push instant optimistic depth update (<50ms) to all connected /ws/clob?mode=l1 clients!
   if (reg.registered && typeof onUpdateCallback === 'function') {
@@ -2860,6 +3091,8 @@ module.exports = {
   computeSweepPlan,
   buildSynthetic2HopDepth,
   compute2HopSweepPlan,
+  verifyCatapultPayloadOuterSignature,
+  computeCanonicalCatapultTxHash,
   decodeSignedExchangePayload,
   registerPendingMempoolTx,
   clearPendingMempoolTx,

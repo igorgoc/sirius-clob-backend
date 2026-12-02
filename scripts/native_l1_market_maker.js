@@ -48,7 +48,11 @@ const DEFAULT_HALF_SPREAD_PCT = Number(process.env.SIRIUS_L1_MM_HALF_SPREAD_PCT 
 const DEFAULT_COLLAR_PCT = Number(process.env.SIRIUS_MM_MAX_COLLAR_PCT || 3.0);
 const DEFAULT_MIN_REMAINING_RATIO = Number(process.env.SIRIUS_L1_MM_MIN_REMAINING_RATIO || 0.5);
 const DEFAULT_OFFER_DURATION_BLOCKS = 57600;
-const ESTIMATED_XPX_PER_REQUOTE = 0.2;
+const ESTIMATED_XPX_PER_REQUOTE = 0.28;
+const MM_ADD_MAX_FEE_ATOMIC = 250000;
+const MM_REPLACE_MAX_FEE_ATOMIC = 380000;
+const MM_IN_FLIGHT_COOLDOWN_MS = Number(process.env.SIRIUS_L1_MM_COOLDOWN_MS || 90000);
+const mmInFlightByKey = new Map(); // "pair:side" -> { txHash, sentAtMs }
 
 const mmTelemetry = {
   startedAt: Date.now(),
@@ -149,16 +153,18 @@ function loadMarketMakerAccount(overrideAccount = null) {
     return Account.createFromPrivateKey(envPriv, config.NETWORK_TYPE, 1);
   }
 
-  // Testnet 2 default: use load_test_accounts[11] (funded with XPX + USDT + BNB, separate from top-of-book seeders!)
-  const loadAccsPath = path.join(config.STATE_DIR, 'load_test_accounts.json');
-  if (fs.existsSync(loadAccsPath)) {
-    try {
-      const arr = JSON.parse(fs.readFileSync(loadAccsPath, 'utf8'));
-      const accObj = Array.isArray(arr) ? (arr[11] || arr[0]) : null;
-      if (accObj && /^[0-9a-fA-F]{64}$/.test(String(accObj.privateKey || ''))) {
-        return Account.createFromPrivateKey(accObj.privateKey, config.NETWORK_TYPE, 1);
-      }
-    } catch (_) {}
+  // F-05: Testnet 2 ONLY fallback — NEVER load load_test_accounts.json on Sirius Mainnet!
+  if (config.NETWORK_TYPE === 168) {
+    const loadAccsPath = path.join(config.STATE_DIR, 'load_test_accounts.json');
+    if (fs.existsSync(loadAccsPath)) {
+      try {
+        const arr = JSON.parse(fs.readFileSync(loadAccsPath, 'utf8'));
+        const accObj = Array.isArray(arr) ? (arr[11] || arr[0]) : null;
+        if (accObj && /^[0-9a-fA-F]{64}$/.test(String(accObj.privateKey || ''))) {
+          return Account.createFromPrivateKey(accObj.privateKey, config.NETWORK_TYPE, 1);
+        }
+      } catch (_) {}
+    }
   }
   return null;
 }
@@ -195,7 +201,7 @@ function buildSignedMmQuoteTx({
       ),
     ],
     config.NETWORK_TYPE,
-    action === 'REPLACE' ? UInt64.fromUint(0) : UInt64.fromUint(120000)
+    action === 'REPLACE' ? UInt64.fromUint(0) : UInt64.fromUint(MM_ADD_MAX_FEE_ATOMIC)
   );
 
   let finalTx = addTx;
@@ -211,7 +217,7 @@ function buildSignedMmQuoteTx({
       [remTx.toAggregateV1(mmAccount.publicAccount), addTx.toAggregateV1(mmAccount.publicAccount)],
       config.NETWORK_TYPE,
       [],
-      UInt64.fromUint(200000)
+      UInt64.fromUint(MM_REPLACE_MAX_FEE_ATOMIC)
     );
   }
 
@@ -241,8 +247,10 @@ async function runMarketMakerStep(options = {}) {
   const sides = Array.isArray(options.sides) && options.sides.length > 0 ? options.sides : ['BUY', 'SELL'];
   const halfSpreadPct = options.halfSpreadPct !== undefined ? Number(options.halfSpreadPct) : DEFAULT_HALF_SPREAD_PCT;
   const deadbandPct = options.deadbandPct !== undefined ? Number(options.deadbandPct) : DEFAULT_DEADBAND_PCT;
-  const maxCollarPct = options.maxCollarPct !== undefined ? Number(options.maxCollarPct) : DEFAULT_COLLAR_PCT;
-  const sizeByPair = options.sizeByPair || { xpx_usdt: 250, xpx_bnb: 250 };
+  // F-10: Hard-clamp maxCollarPct to [0.5%, 5.0%]
+  const maxCollarPct = Math.min(5.0, Math.max(0.5, options.maxCollarPct !== undefined ? Number(options.maxCollarPct) : DEFAULT_COLLAR_PCT));
+  // F-11: Default xpx_bnb size >= 1000 XPX to prevent micro-BNB quantization error (>150 micro-BNB)
+  const sizeByPair = options.sizeByPair || { xpx_usdt: 250, xpx_bnb: 1000 };
   const dryRun = Boolean(options.dryRun);
 
   const stepResults = [];
@@ -258,6 +266,37 @@ async function runMarketMakerStep(options = {}) {
     mmTelemetry.lastOracleFairPrices[pair] = bftOracle.markPrice;
 
     for (const side of sides) {
+      // F-06: Skip side while a previous re-quote tx is still in-flight (prevents duplicate broadcast storms)
+      const flightKey = `${pair}:${side}`;
+      const prevFlight = mmInFlightByKey.get(flightKey);
+      if (!dryRun && prevFlight) {
+        const ageMs = Date.now() - prevFlight.sentAtMs;
+        if (ageMs < MM_IN_FLIGHT_COOLDOWN_MS) {
+          let stillPending = true;
+          try {
+            const st = await nativeL1.getL1TransactionStatus(prevFlight.txHash, pair);
+            if (st && (st.stage === 'confirmed' || st.stage === 'failed')) {
+              mmInFlightByKey.delete(flightKey);
+              stillPending = false;
+            }
+          } catch (_) {}
+          if (stillPending) {
+            stepResults.push({
+              pair,
+              side,
+              action: 'SKIP',
+              reason: 'PREVIOUS_REQUOTE_IN_FLIGHT',
+              inFlightTxHash: prevFlight.txHash,
+              ageSec: Number((ageMs / 1000).toFixed(1)),
+              gasSpentXpx: 0,
+            });
+            continue;
+          }
+        } else {
+          mmInFlightByKey.delete(flightKey);
+        }
+      }
+
       const existing = acctOffers.offers.find((o) => o.pair === pair && o.dexSide === side) || null;
       const decision = evaluateDeadbandDecision({
         existingOffer: existing,
@@ -339,6 +378,7 @@ async function runMarketMakerStep(options = {}) {
         hash: built.signed.hash,
         pair,
       });
+      mmInFlightByKey.set(flightKey, { txHash: built.signed.hash.toUpperCase(), sentAtMs: Date.now() });
       mmTelemetry.txsSent += 1;
       stepResults.push({
         pair,
