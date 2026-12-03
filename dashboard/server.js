@@ -2486,7 +2486,26 @@ const server = http.createServer((req, res) => {
     parseJsonBody(req)
       .then(async (body) => {
         try {
-          const result = await nativeL1Exchange.buildOrderQuote(body || {});
+          const b = body && typeof body === 'object' ? body : {};
+          // Strictly whitelist client-controllable fields (never let clients override uiFeeBps or disable mempool overlay)
+          const result = await nativeL1Exchange.buildOrderQuote({
+            pair: b.pair,
+            market: b.market,
+            symbol: b.symbol,
+            side: b.side,
+            orderType: b.orderType,
+            baseAmount: b.baseAmount,
+            amount: b.amount,
+            baseAmountAtomic: b.baseAmountAtomic,
+            limitPrice: b.limitPrice,
+            price: b.price,
+            takerPublicKey: b.takerPublicKey,
+            publicKey: b.publicKey,
+            maxSlippagePct: b.maxSlippagePct,
+            replaceExisting: b.replaceExisting,
+            durationBlocks: b.durationBlocks,
+            forceRefresh: Boolean(b.forceRefresh),
+          });
           // Attach Pillar 1 BFT Fat-Finger Guard telemetry when a limit price is provided
           const lp = body && (body.limitPrice ?? body.price);
           if (lp !== undefined && lp !== null && String(lp).trim() !== '' && result && result.pair && result.side) {
@@ -2641,7 +2660,21 @@ const server = http.createServer((req, res) => {
     parseJsonBody(req)
       .then(async (body) => {
         try {
-          const result = await bftL1Services.buildGaslessSponsoredQuote(body || {});
+          const b = body && typeof body === 'object' ? body : {};
+          // Security: NEVER pass skipBalanceCheck, overrideSponsorAccount, or overrideSigners from untrusted HTTP body!
+          const result = await bftL1Services.buildGaslessSponsoredQuote({
+            pair: b.pair,
+            side: b.side,
+            orderType: b.orderType,
+            baseAmount: b.baseAmount,
+            amount: b.amount,
+            baseAmountAtomic: b.baseAmountAtomic,
+            limitPrice: b.limitPrice,
+            price: b.price,
+            takerPublicKey: b.takerPublicKey,
+            publicKey: b.publicKey,
+            maxSlippagePct: b.maxSlippagePct,
+          });
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));
         } catch (err) {
@@ -2660,7 +2693,13 @@ const server = http.createServer((req, res) => {
     parseJsonBody(req)
       .then(async (body) => {
         try {
-          const result = await bftL1Services.submitGaslessSponsoredTrade(body || {});
+          const b = body && typeof body === 'object' ? body : {};
+          // Security: NEVER pass dryRun, overrideSponsorAccount, or overrideSigners from untrusted HTTP body!
+          const result = await bftL1Services.submitGaslessSponsoredTrade({
+            aggregateHash: b.aggregateHash,
+            aggregatePayload: b.aggregatePayload,
+            userCosignature: b.userCosignature,
+          });
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));
         } catch (err) {
@@ -2693,7 +2732,16 @@ const server = http.createServer((req, res) => {
     parseJsonBody(req)
       .then(async (body) => {
         try {
-          const result = await nativeL1MarketMaker.runMarketMakerStep(body || {});
+          const b = body && typeof body === 'object' ? body : {};
+          const result = await nativeL1MarketMaker.runMarketMakerStep({
+            pairs: b.pairs,
+            sides: b.sides,
+            halfSpreadPct: b.halfSpreadPct,
+            deadbandPct: b.deadbandPct,
+            maxCollarPct: b.maxCollarPct,
+            sizeByPair: b.sizeByPair,
+            dryRun: Boolean(b.dryRun),
+          });
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));
         } catch (err) {
@@ -2723,10 +2771,21 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // SiriusCLOB DEX Endpoint: Set or Get Active Wallet Account for Auto-Bridge Routing
+  // SiriusCLOB DEX Endpoint: Set or Get Active Wallet Account for Auto-Bridge Routing (Admin Protected; disabled on Mainnet)
   if (pathname === '/api/swap/active-account' && req.method === 'POST') {
+    if (testnet2Config.NETWORK_TYPE === 184 && process.env.ENABLE_LEGACY_SWAP_API !== 'true') {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Legacy swap API is disabled on Mainnet. Use /api/bridge/* instead.' }));
+      return;
+    }
     parseJsonBody(req)
       .then((body) => {
+        const auth = verifyAdminAuth(req, body, 'SWAP_ACTIVE_ACCOUNT');
+        if (!auth.authorized) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: auth.reason || 'Admin authorization required' }));
+          return;
+        }
         if (body && body.address) {
           swapApi.setActiveUserAccount(body.address);
         }
@@ -2779,6 +2838,11 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname.startsWith('/api/swap/sirius/') && pathname.endsWith('/transfer') && req.method === 'POST') {
+    if (testnet2Config.NETWORK_TYPE === 184 && process.env.ENABLE_LEGACY_SWAP_API !== 'true') {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Legacy /api/swap transfer endpoint is disabled on Mainnet. Use /api/bridge/* instead.' }));
+      return;
+    }
     parseJsonBody(req)
       .then(async (body) => {
         const result = await swapApi.processTransfer(body);

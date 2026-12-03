@@ -925,6 +925,38 @@ function getBridgeTransferBySourceTx(sourceTxHash, customDb = null) {
   return db.prepare('SELECT * FROM bridge_transfers WHERE source_tx_hash = ?').get(String(sourceTxHash || '').trim().toLowerCase());
 }
 
+/**
+ * Atomic SQLite Compare-And-Swap status claim for crash-safe & multi-process bridge settlement.
+ * Returns true ONLY for the single caller whose UPDATE transitioned the row from allowedFromStatuses -> nextStatus.
+ */
+function claimBridgeTransferTransition(
+  { sourceTxHash, allowedFromStatuses, nextStatus, confirmations = null },
+  customDb = null
+) {
+  const db = customDb || getDb();
+  const cleanHash = String(sourceTxHash || '').trim().toLowerCase();
+  const normNext = String(nextStatus || '').trim().toUpperCase();
+  const allowed = (Array.isArray(allowedFromStatuses) ? allowedFromStatuses : [])
+    .map((s) => String(s || '').trim().toUpperCase())
+    .filter((s) => Boolean(BRIDGE_TRANSFER_RANK[s]));
+  if (!cleanHash || !BRIDGE_TRANSFER_RANK[normNext] || allowed.length === 0) {
+    return false;
+  }
+  const placeholders = allowed.map(() => '?').join(', ');
+  const now = Date.now();
+  const confVal = confirmations != null ? Number(confirmations) : null;
+  const info = db
+    .prepare(
+      `UPDATE bridge_transfers
+         SET status = ?,
+             confirmations = CASE WHEN ? IS NOT NULL THEN MAX(confirmations, ?) ELSE confirmations END,
+             updated_at = ?
+       WHERE source_tx_hash = ? AND status IN (${placeholders}) AND dest_tx_hash IS NULL`
+    )
+    .run(normNext, confVal, confVal, now, cleanHash, ...allowed);
+  return info.changes === 1;
+}
+
 function getBridgeTransferById(transferId, customDb = null) {
   const db = customDb || getDb();
   return db.prepare('SELECT * FROM bridge_transfers WHERE transfer_id = ?').get(String(transferId || '').trim());
@@ -1817,6 +1849,7 @@ module.exports = {
   getBridgeSwapRecord,
   getBridgeRolling24hVolume,
   upsertBridgeTransfer,
+  claimBridgeTransferTransition,
   getBridgeTransferBySourceTx,
   getBridgeTransferById,
   listBridgeTransfers,

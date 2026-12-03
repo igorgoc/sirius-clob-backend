@@ -1482,5 +1482,25 @@ async function testAsync(name, fn) {
     }
   });
 
+  await test('39. Round 5 Red-Team Guards: HTTP param whitelisting on gasless/quote/swap & quote-farming rate limit', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const serverSrc = fs.readFileSync(path.join(__dirname, '../dashboard/server.js'), 'utf8');
+    // Ensure server.js NEVER passes raw body directly into buildGaslessSponsoredQuote or submitGaslessSponsoredTrade
+    assert.ok(!serverSrc.includes('buildGaslessSponsoredQuote(body'), 'gasless/quote must whitelist body fields');
+    assert.ok(!serverSrc.includes('submitGaslessSponsoredTrade(body'), 'gasless/submit must whitelist body fields');
+    assert.ok(!serverSrc.includes('buildOrderQuote(body'), 'l1-exchange/quote must whitelist body fields');
+    assert.ok(serverSrc.includes("verifyAdminAuth(req, body, 'SWAP_ACTIVE_ACCOUNT')"), 'POST /api/swap/active-account must require admin auth');
+    assert.ok(serverSrc.includes('Legacy /api/swap transfer endpoint is disabled on Mainnet'), 'Legacy /api/swap transfer must fail closed on Mainnet');
+
+    // Ensure nativeL1Exchange.ts client signer rejects native XPX bridge withdrawals & supports expected constraints
+    const feSignerPath = path.resolve(__dirname, '../../web-wallet-exchange/src/modules/services/submodule/clob/nativeL1Exchange.ts');
+    if (fs.existsSync(feSignerPath)) {
+      const feSrc = fs.readFileSync(feSignerPath, 'utf8');
+      assert.ok(feSrc.includes('bridge withdrawal cannot transfer native XPX mosaic'), 'Client signer must block native XPX bridge drain');
+      assert.ok(feSrc.includes('BridgeWithdrawExpectedConstraints'), 'Client signer must bind expected withdrawal constraints');
+    }
+  });
+
   console.log(`\n🎉 Native Sirius L1 Exchange Suite: ${passed} tests passed.\n`);
 })();

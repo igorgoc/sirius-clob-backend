@@ -310,6 +310,16 @@ function quoteWithdrawal({ token, amount, overrideConfig = null }) {
     return { ok: false, error: `Unsupported bridge token: ${token}` };
   }
 
+  if (typeof amount !== 'bigint') {
+    const rawStr = String(amount ?? '').trim();
+    if (/^\d+\.\d{7,}$/.test(rawStr)) {
+      return {
+        ok: false,
+        code: 'TOO_MANY_DECIMALS',
+        error: `Amount supports at most 6 decimal places (got "${rawStr}")`,
+      };
+    }
+  }
   const grossAtomic = typeof amount === 'bigint' ? amount : parseDecimalToSiriusAtomic(amount);
   if (grossAtomic <= 0n) {
     return { ok: false, error: 'Withdrawal amount must be greater than zero' };
@@ -492,6 +502,9 @@ async function signWithdrawalQuorum(
   }
 
   const cfg = overrideConfig || getActiveBridgeConfig();
+  if (cfg.isMainnet && !cfg.ready) {
+    return { ok: false, code: 'MAINNET_BRIDGE_DISABLED', error: 'BSC Mainnet bridge is not enabled yet.' };
+  }
   if (!ethers.isAddress(cfg.vaultAddress)) {
     return { ok: false, code: 'VAULT_NOT_CONFIGURED', error: 'BSC bridge vaultAddress is not configured' };
   }
@@ -810,6 +823,10 @@ async function _processSiriusWithdrawalTxInner(
   if (!tx || !meta) {
     return { ok: false, code: 'TX_NOT_FOUND', error: 'Sirius transaction not found on-chain' };
   }
+  const metaHash = String(meta.hash || '').trim().toUpperCase();
+  if (metaHash && metaHash !== cleanHash) {
+    return { ok: false, code: 'TX_HASH_MISMATCH', error: `Transaction hash mismatch: expected ${cleanHash}, got ${metaHash}` };
+  }
   // Catapult TransferTransaction type = 16724 (0x4154)
   if (Number(tx.type) !== 16724) {
     return { ok: false, code: 'NOT_TRANSFER_TX', error: 'Expected confirmed Sirius TransferTransaction (16724)' };
@@ -844,9 +861,9 @@ async function _processSiriusWithdrawalTxInner(
     return { ok: false, code: 'INVALID_WITHDRAW_MEMO', error: memoCheck.error };
   }
 
-  // Find bridged mosaic (wUSDT or wBNB) in tx.mosaics
-  let matchedSym = null;
-  let amountAtomic = 0n;
+  // Find bridged mosaic (wUSDT or wBNB) in tx.mosaics — strictly reject dual-mosaic mixing attacks!
+  let usdtAtomic = 0n;
+  let bnbAtomic = 0n;
   for (const m of tx.mosaics || []) {
     const idHex = Array.isArray(m.id)
       ? (((m.id[1] >>> 0).toString(16).padStart(8, '0')) + ((m.id[0] >>> 0).toString(16).padStart(8, '0'))).toUpperCase()
@@ -854,20 +871,25 @@ async function _processSiriusWithdrawalTxInner(
     const amtBi = Array.isArray(m.amount)
       ? (BigInt(m.amount[1] >>> 0) << 32n) | BigInt(m.amount[0] >>> 0)
       : BigInt(m.amount || 0);
+    if (amtBi <= 0n) continue;
     if (idHex === cfg.tokens.USDT.siriusMosaicId) {
-      matchedSym = 'USDT';
-      amountAtomic += amtBi;
+      usdtAtomic += amtBi;
     } else if (idHex === cfg.tokens.BNB.siriusMosaicId) {
-      matchedSym = 'BNB';
-      amountAtomic += amtBi;
+      bnbAtomic += amtBi;
     }
   }
+  if (usdtAtomic > 0n && bnbAtomic > 0n) {
+    return {
+      ok: false,
+      code: 'MULTIPLE_BRIDGED_MOSAICS',
+      error: 'Withdrawal transaction cannot mix multiple bridged mosaics (wUSDT and wBNB) in a single transfer',
+    };
+  }
+  const matchedSym = usdtAtomic > 0n ? 'USDT' : (bnbAtomic > 0n ? 'BNB' : null);
+  const amountAtomic = usdtAtomic > 0n ? usdtAtomic : bnbAtomic;
   if (!matchedSym || amountAtomic <= 0n) {
     return { ok: false, code: 'NO_BRIDGED_MOSAIC', error: 'Transaction does not contain wUSDT or wBNB mosaic' };
   }
-
-  const quote = quoteWithdrawal({ token: matchedSym, amount: amountAtomic, overrideConfig: cfg });
-  if (!quote.ok) return quote;
 
   let senderPlain = '';
   try {
@@ -876,6 +898,16 @@ async function _processSiriusWithdrawalTxInner(
       senderPlain = Address.createFromPublicKey(tx.signer, cfg.siriusNetworkType).plain();
     }
   } catch (_) {}
+  if (senderPlain && senderPlain === cfg.siriusBridgeAddress) {
+    return {
+      ok: false,
+      code: 'SELF_TRANSFER_REJECTED',
+      error: 'Bridge self-transfers are not eligible for cross-chain withdrawal',
+    };
+  }
+
+  const quote = quoteWithdrawal({ token: matchedSym, amount: amountAtomic, overrideConfig: cfg });
+  if (!quote.ok) return quote;
 
   const transferId = `OUT:${cleanHash}`;
   if (confirmations < cfg.minSiriusConfirmations) {

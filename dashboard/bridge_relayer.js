@@ -230,11 +230,19 @@ async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn 
 
 /**
  * On-chain Sirius L1 idempotency lookup: checks whether a deposit with deterministic memo
- * `BRIDGE:IN:<transferId>` was already delivered to `destAddress` before ever re-broadcasting.
+ * `BRIDGE:IN:<transferId>` was already delivered to `destAddress` by our bridge delivery account
+ * with the exact mosaicId and >= expectedAmountAtomic (blocks 0-mosaic memo-spoofing griefing).
  */
-async function findExistingSiriusDepositDelivery(destAddress, transferId) {
+async function findExistingSiriusDepositDelivery(
+  destAddress,
+  transferId,
+  { expectedSenderPubKey = null, expectedMosaicId = null, expectedAmountAtomic = null } = {}
+) {
   const cleanAddr = String(destAddress || '').replace(/[- ]/g, '').trim().toUpperCase();
   const needle = `BRIDGE:IN:${transferId}`;
+  const reqSender = expectedSenderPubKey ? String(expectedSenderPubKey).trim().toUpperCase() : null;
+  const reqMosaic = expectedMosaicId ? String(expectedMosaicId).replace(/^0x/i, '').trim().toUpperCase() : null;
+  const reqAmount = expectedAmountAtomic !== null && expectedAmountAtomic !== undefined ? BigInt(expectedAmountAtomic) : null;
   if (!cleanAddr || !transferId) return null;
   try {
     const resp = await l1Client.withNodeFailover(async (_, nodeUrl) => {
@@ -245,14 +253,33 @@ async function findExistingSiriusDepositDelivery(destAddress, transferId) {
       const tx = row && row.transaction;
       const meta = row && row.meta;
       if (!tx || !meta || Number(tx.type) !== 16724) continue;
+      if (reqSender) {
+        const txSigner = String(tx.signer || '').trim().toUpperCase();
+        if (txSigner !== reqSender) continue;
+      }
       const hex = String(tx.message?.payload || '');
       const text = /^[0-9a-fA-F]+$/.test(hex) && hex.length % 2 === 0
         ? Buffer.from(hex, 'hex').toString('utf8')
         : hex;
-      if (text.includes(needle)) {
-        const h = String(meta.hash || '').trim().toUpperCase();
-        if (/^[0-9A-F]{64}$/.test(h)) return h;
+      if (!text.includes(needle)) continue;
+
+      if (reqMosaic && reqAmount !== null) {
+        let matchedAmt = 0n;
+        for (const m of tx.mosaics || []) {
+          const idHex = Array.isArray(m.id)
+            ? (((m.id[1] >>> 0).toString(16).padStart(8, '0')) + ((m.id[0] >>> 0).toString(16).padStart(8, '0'))).toUpperCase()
+            : String(m.id || '').replace(/^0x/i, '').toUpperCase();
+          if (idHex !== reqMosaic) continue;
+          const amtBi = Array.isArray(m.amount)
+            ? (BigInt(m.amount[1] >>> 0) << 32n) | BigInt(m.amount[0] >>> 0)
+            : BigInt(m.amount || 0);
+          if (amtBi > 0n) matchedAmt += amtBi;
+        }
+        if (matchedAmt < reqAmount) continue;
       }
+
+      const h = String(meta.hash || '').trim().toUpperCase();
+      if (/^[0-9A-F]{64}$/.test(h)) return h;
     }
   } catch (_) {}
   return null;
@@ -321,7 +348,14 @@ async function scanAndSettleBscDeposits({
 
       // Crash-recovery path: if a previous run claimed QUORUM_SIGNED before crashing, check Sirius L1 first!
       if (existing && existing.status === 'QUORUM_SIGNED') {
-        const alreadyOnSirius = await findExistingFn(existing.dest_address, existing.transfer_id);
+        let expectedSenderPubKey = null;
+        try { expectedSenderPubKey = getSiriusDeliveryAccount(cfg).publicKey; } catch (_) {}
+        const tokMeta = cfg.tokens[String(existing.token || '').toUpperCase()] || null;
+        const alreadyOnSirius = await findExistingFn(existing.dest_address, existing.transfer_id, {
+          expectedSenderPubKey,
+          expectedMosaicId: tokMeta ? tokMeta.siriusMosaicId : null,
+          expectedAmountAtomic: existing.amount_atomic,
+        });
         if (alreadyOnSirius) {
           clobDb.upsertBridgeTransfer(
             {
@@ -366,26 +400,19 @@ async function scanAndSettleBscDeposits({
       const transfer = verified.transfer;
       if (transfer.status === 'COMPLETED' || transfer.dest_tx_hash) continue;
 
-      // Phase 1 (durable claim BEFORE Sirius L1 broadcast): transition to QUORUM_SIGNED
-      clobDb.upsertBridgeTransfer(
+      // Phase 1 (atomic SQLite CAS claim BEFORE Sirius L1 broadcast): only ONE process can win QUORUM_SIGNED!
+      const claimed = clobDb.claimBridgeTransferTransition(
         {
-          transferId: transfer.transfer_id,
-          direction: 'BSC_TO_SIRIUS',
-          networkEnv: cfg.networkEnv,
-          token: transfer.token,
-          amountAtomic: transfer.amount_atomic,
-          amountWei: transfer.amount_wei,
-          feeWei: '0',
-          netPayoutWei: transfer.amount_wei,
           sourceTxHash: bscTxHash,
-          sourceBlock: transfer.source_block,
+          allowedFromStatuses: ['DETECTED', 'CONFIRMING'],
+          nextStatus: 'QUORUM_SIGNED',
           confirmations: verified.confirmations,
-          sourceAddress: transfer.source_address,
-          destAddress: transfer.dest_address,
-          status: 'QUORUM_SIGNED',
         },
         customDb
       );
+      if (!claimed) {
+        continue;
+      }
 
       // Phase 2: Deliver exact 6-decimal atomic units on Sirius L1
       const delivery = await deliverFn({ cfg, transfer });

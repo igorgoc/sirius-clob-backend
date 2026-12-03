@@ -85,6 +85,8 @@ const SPONSOR_OUTER_MAX_FEE_ATOMIC = 400_000n;     // 0.40 XPX max Catapult fee 
 const SPONSOR_HARD_MAX_FEE_ATOMIC = 600_000n;      // Hard BFT validator ceiling on outer fee
 const SPONSOR_MIN_BOUGHT_XPX_ATOMIC = 2_000_000n;  // User must buy at least 2 XPX (covers 1 XPX sponsor fee + >= 1 XPX net)
 const SPONSOR_DAILY_LIMIT_PER_ACCOUNT = Number(process.env.SIRIUS_GASLESS_DAILY_LIMIT || 5);
+const SPONSOR_QUOTE_DAILY_LIMIT_PER_ACCOUNT = Number(process.env.SIRIUS_GASLESS_QUOTE_DAILY_LIMIT || 10);
+const SPONSOR_QUOTE_GLOBAL_PER_MINUTE = Number(process.env.SIRIUS_GASLESS_QUOTE_GLOBAL_PER_MIN || 30);
 const SPONSOR_MAX_ELIGIBLE_XPX_FLOAT = Number(process.env.SIRIUS_GASLESS_MAX_USER_XPX || 1.0);
 const GASLESS_PENDING_TTL_MS = 5 * 60 * 1000;    // 5 min cosign window
 
@@ -98,6 +100,8 @@ const MAX_GASLESS_DAILY_USAGE_ENTRIES = 10000;
 const oracleCache = new Map(); // pair -> { ts, data }
 const gaslessPendingMap = new Map(); // aggregateHash -> { ... }
 const gaslessDailyUsage = new Map(); // userPubKey -> [timestampMs, ...]
+const gaslessQuoteDailyUsage = new Map(); // userPubKey -> [timestampMs, ...] (prevents quote farming & direct L1 bypass)
+const gaslessGlobalQuoteTimestamps = []; // rolling 60s window across all accounts
 const bftMetrics = {
   oracleConsensusCalls: 0,
   oracleQuorumFailures: 0,
@@ -958,8 +962,9 @@ async function buildGaslessSponsoredQuote(params = {}) {
     throw new Error('Valid 64-hex takerPublicKey is required for gasless sponsorship');
   }
 
-  // Enforce per-account daily sponsorship rate limit
-  const rl = checkAndPruneGaslessRateLimit(userPublicKey);
+  // Enforce per-account daily sponsorship rate limit AND quote-issuance rate limit (prevents sponsor-signed quote farming)
+  const nowQuoteMs = Date.now();
+  const rl = checkAndPruneGaslessRateLimit(userPublicKey, nowQuoteMs);
   if (!rl.allowed) {
     bftMetrics.gaslessPolicyRejections += 1;
     return {
@@ -969,6 +974,40 @@ async function buildGaslessSponsoredQuote(params = {}) {
       rateLimit: rl,
     };
   }
+  const dayCutoff = nowQuoteMs - 24 * 60 * 60 * 1000;
+  const userQuotes = (gaslessQuoteDailyUsage.get(userPublicKey) || []).filter((ts) => ts >= dayCutoff);
+  if (userQuotes.length === 0) gaslessQuoteDailyUsage.delete(userPublicKey);
+  else gaslessQuoteDailyUsage.set(userPublicKey, userQuotes);
+  if (userQuotes.length >= SPONSOR_QUOTE_DAILY_LIMIT_PER_ACCOUNT) {
+    bftMetrics.gaslessPolicyRejections += 1;
+    return {
+      ok: false,
+      code: 'GASLESS_QUOTE_RATE_LIMIT',
+      error: `Daily gasless quote limit reached (${userQuotes.length}/${SPONSOR_QUOTE_DAILY_LIMIT_PER_ACCOUNT} per 24h).`,
+      rateLimit: rl,
+    };
+  }
+  const minCutoff = nowQuoteMs - 60 * 1000;
+  while (gaslessGlobalQuoteTimestamps.length > 0 && gaslessGlobalQuoteTimestamps[0] < minCutoff) {
+    gaslessGlobalQuoteTimestamps.shift();
+  }
+  if (gaslessGlobalQuoteTimestamps.length >= SPONSOR_QUOTE_GLOBAL_PER_MINUTE) {
+    bftMetrics.gaslessPolicyRejections += 1;
+    return {
+      ok: false,
+      code: 'GASLESS_GLOBAL_RATE_LIMIT',
+      error: 'Gasless sponsorship is temporarily busy. Please try again in a minute.',
+      rateLimit: rl,
+    };
+  }
+  // Reserve quote-issuance rate-limit slot synchronously BEFORE any await (eliminates concurrent TOCTOU race!)
+  userQuotes.push(nowQuoteMs);
+  if (gaslessQuoteDailyUsage.size >= MAX_GASLESS_DAILY_USAGE_ENTRIES && !gaslessQuoteDailyUsage.has(userPublicKey)) {
+    const oldestUser = gaslessQuoteDailyUsage.keys().next().value;
+    if (oldestUser !== undefined) gaslessQuoteDailyUsage.delete(oldestUser);
+  }
+  gaslessQuoteDailyUsage.set(userPublicKey, userQuotes);
+  gaslessGlobalQuoteTimestamps.push(nowQuoteMs);
 
   // Check user's on-chain XPX balance (unless bypassed by explicit test flag)
   const userXpxBalance = params.skipBalanceCheck
@@ -1092,10 +1131,10 @@ async function buildGaslessSponsoredQuote(params = {}) {
     throw new Error(`2-of-3 BFT Sponsor policy rejected bundle: ${bftCheck.reason}`);
   }
 
-  // Prune expired pending bundles and enforce max size cap before caching this verified bundle
+  // Prune expired pending bundles and cap at 1 active quote per account before caching this verified bundle
   const now = Date.now();
   for (const [k, v] of gaslessPendingMap.entries()) {
-    if (now >= v.expiresAtMs) gaslessPendingMap.delete(k);
+    if (now >= v.expiresAtMs || v.userPublicKey === userPublicKey) gaslessPendingMap.delete(k);
   }
   while (gaslessPendingMap.size >= MAX_GASLESS_PENDING_ENTRIES) {
     const oldestKey = gaslessPendingMap.keys().next().value;

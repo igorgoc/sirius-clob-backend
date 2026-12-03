@@ -474,5 +474,151 @@ function createTempDb() {
     }
   });
 
+  await test('11. Round 5 Red-Team Coin-Theft Guards: dual-mosaic mixing, self-transfer, mainnet fail-closed, atomic CAS & memo spoof', async () => {
+    const db = createTempDb();
+    const relayer = require('../dashboard/bridge_relayer');
+    const l1Client = require('../dashboard/testnet2_client');
+    const attackerAcc = sdk.Account.generateNewAccount(168);
+    const bridgeAcc = sdk.Account.generateNewAccount(168);
+    const cfg = {
+      ...baseCfg,
+      siriusBridgeAddress: bridgeAcc.address.plain(),
+      minSiriusConfirmations: 2,
+    };
+    const memoHex = Buffer.from(`BSC:${SAMPLE_BSC_USER}`, 'utf8').toString('hex');
+
+    // (a) CRITICAL: Dual-mosaic mixing (10 wUSDT + 0.000001 wBNB in one transfer) MUST be rejected!
+    const dualHash = 'D1'.repeat(32);
+    const dualRes = await bridge.processSiriusWithdrawalTx(dualHash, {
+      overrideConfig: cfg,
+      overrideChainHeight: 500,
+      overrideSiriusTx: {
+        meta: { hash: dualHash, height: [490, 0] },
+        transaction: {
+          type: 16724,
+          signer: attackerAcc.publicKey,
+          recipient: bridgeAcc.address.plain(),
+          message: { type: 0, payload: memoHex },
+          mosaics: [
+            { id: cfg.tokens.USDT.siriusMosaicId, amount: '10000000' }, // 10 USDT
+            { id: cfg.tokens.BNB.siriusMosaicId, amount: '1' },         // 0.000001 BNB
+          ],
+        },
+      },
+      customDb: db,
+    });
+    assert.strictEqual(dualRes.ok, false);
+    assert.strictEqual(dualRes.code, 'MULTIPLE_BRIDGED_MOSAICS', 'Dual-mosaic mixing drain MUST be blocked');
+
+    // (b) Bridge self-transfer MUST be rejected
+    const selfHash = 'D2'.repeat(32);
+    const selfRes = await bridge.processSiriusWithdrawalTx(selfHash, {
+      overrideConfig: cfg,
+      overrideChainHeight: 500,
+      overrideSiriusTx: {
+        meta: { hash: selfHash, height: [490, 0] },
+        transaction: {
+          type: 16724,
+          signer: bridgeAcc.publicKey,
+          recipient: bridgeAcc.address.plain(),
+          message: { type: 0, payload: memoHex },
+          mosaics: [{ id: cfg.tokens.USDT.siriusMosaicId, amount: '20000000' }],
+        },
+      },
+      customDb: db,
+    });
+    assert.strictEqual(selfRes.ok, false);
+    assert.strictEqual(selfRes.code, 'SELF_TRANSFER_REJECTED');
+
+    // (c) Direct signWithdrawalQuorum on Mainnet with ready=false MUST fail closed
+    const mainRes = await bridge.signWithdrawalQuorum(
+      {
+        siriusTxHash: 'D3'.repeat(32),
+        token: 'USDT',
+        recipient: SAMPLE_BSC_USER,
+        amountWei: (20_000_000n * bridge.BSC_TO_SIRIUS_SCALE).toString(),
+        feeWei: (1_000_000n * bridge.BSC_TO_SIRIUS_SCALE).toString(),
+      },
+      { overrideConfig: { ...cfg, isMainnet: true, ready: false } }
+    );
+    assert.strictEqual(mainRes.ok, false);
+    assert.strictEqual(mainRes.code, 'MAINNET_BRIDGE_DISABLED');
+
+    // (d) >6 decimal withdrawal input MUST be rejected instead of silently truncated
+    const decRes = bridge.quoteWithdrawal({ token: 'USDT', amount: '10.123456789', overrideConfig: cfg });
+    assert.strictEqual(decRes.ok, false);
+    assert.strictEqual(decRes.code, 'TOO_MANY_DECIMALS');
+
+    // (e) Atomic SQLite CAS claim: strictly ONE process wins DETECTED -> QUORUM_SIGNED
+    const depHash = '0x' + 'e'.repeat(64);
+    clobDb.upsertBridgeTransfer({
+      transferId: 'IN:97:55',
+      direction: 'BSC_TO_SIRIUS',
+      networkEnv: 'testnet2',
+      token: 'USDT',
+      amountAtomic: '25000000',
+      amountWei: (25_000_000n * bridge.BSC_TO_SIRIUS_SCALE).toString(),
+      feeWei: '0',
+      netPayoutWei: (25_000_000n * bridge.BSC_TO_SIRIUS_SCALE).toString(),
+      sourceTxHash: depHash,
+      destAddress: VALID_TESTNET_SIRIUS,
+      status: 'DETECTED',
+    }, db);
+    const win1 = clobDb.claimBridgeTransferTransition({
+      sourceTxHash: depHash,
+      allowedFromStatuses: ['DETECTED', 'CONFIRMING'],
+      nextStatus: 'QUORUM_SIGNED',
+      confirmations: 15,
+    }, db);
+    const win2 = clobDb.claimBridgeTransferTransition({
+      sourceTxHash: depHash,
+      allowedFromStatuses: ['DETECTED', 'CONFIRMING'],
+      nextStatus: 'QUORUM_SIGNED',
+      confirmations: 15,
+    }, db);
+    assert.strictEqual(win1, true, 'First worker must win atomic claim');
+    assert.strictEqual(win2, false, 'Second concurrent worker must NOT double-mint');
+
+    // (f) Crash-recovery memo spoofing: 0-mosaic attacker tx with matching memo MUST be ignored!
+    const origFailover = l1Client.withNodeFailover;
+    try {
+      const realDeliveryAcc = sdk.Account.generateNewAccount(168);
+      const fakeTxHash = 'F1'.repeat(32);
+      const realTxHash = 'F2'.repeat(32);
+      const deliveryMemoHex = Buffer.from('BRIDGE:IN:IN:97:55:0xeeeeeeeeeeee', 'utf8').toString('hex');
+      l1Client.withNodeFailover = async () => ({
+        data: [
+          {
+            meta: { hash: fakeTxHash },
+            transaction: {
+              type: 16724,
+              signer: attackerAcc.publicKey, // attacker spoofing memo!
+              message: { type: 0, payload: deliveryMemoHex },
+              mosaics: [],
+            },
+          },
+          {
+            meta: { hash: realTxHash },
+            transaction: {
+              type: 16724,
+              signer: realDeliveryAcc.publicKey,
+              message: { type: 0, payload: deliveryMemoHex },
+              mosaics: [{ id: cfg.tokens.USDT.siriusMosaicId, amount: '10000000' }], // underpaid!
+            },
+          },
+        ],
+      });
+      const spoofCheck = await relayer.findExistingSiriusDepositDelivery(VALID_TESTNET_SIRIUS, 'IN:97:55', {
+        expectedSenderPubKey: realDeliveryAcc.publicKey,
+        expectedMosaicId: cfg.tokens.USDT.siriusMosaicId,
+        expectedAmountAtomic: '25000000',
+      });
+      assert.strictEqual(spoofCheck, null, 'Spoofed attacker or underpaid delivery tx must NEVER mark deposit completed');
+    } finally {
+      l1Client.withNodeFailover = origFailover;
+      db.close();
+    }
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();
