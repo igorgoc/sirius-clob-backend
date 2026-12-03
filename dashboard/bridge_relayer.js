@@ -19,9 +19,13 @@
  *     AND is protected on-chain by `processedWithdrawals[siriusTxHash]`.
  */
 const { ethers } = require('ethers');
+const sdk = require('tsjs-xpx-chain-sdk');
 const l1Client = require('./testnet2_client');
 const clobDb = require('./clob_db');
 const bridgeQuorum = require('./bsc_bridge_quorum');
+const bridgeAlerts = require('./bridge_alerts');
+
+const verifiedHotFloatNonOwner = new Set(); // mosaicIdHex:pubKey -> verified not mosaic creator
 
 const RELAYER_INTERVAL_MS = Math.max(5_000, Number(process.env.BRIDGE_RELAYER_INTERVAL_MS || 20_000));
 const MAX_BSC_LOG_SPAN = Math.max(50, Math.min(2000, Number(process.env.BRIDGE_RELAYER_LOG_SPAN || 500)));
@@ -139,22 +143,70 @@ async function sweepWatchedForwarders({
 }
 
 /**
- * Default Sirius L1 deposit settlement dispatcher (Testnet Treasury transfer; Mainnet requires explicit multisig hook).
+ * Verify on Sirius L1 that the Mainnet hot-float wallet is NOT the mosaic creator/mint owner.
+ * Prevents accidental operator misconfiguration where a cold mint key is placed on the hot server.
  */
-async function defaultDeliverSiriusDeposit({ cfg, transfer }) {
+async function assertHotFloatNotMosaicOwner(mosaicIdHex, hotFloatPublicKey, overrideMosaicResp = null) {
+  const cleanId = String(mosaicIdHex || '').replace(/^0x/i, '').trim().toUpperCase();
+  const cleanPk = String(hotFloatPublicKey || '').trim().toUpperCase();
+  const cacheKey = `${cleanId}:${cleanPk}`;
+  if (!overrideMosaicResp && verifiedHotFloatNonOwner.has(cacheKey)) return true;
+
+  const resp =
+    overrideMosaicResp ||
+    (await l1Client.withNodeFailover(async (_, nodeUrl) => {
+      return await l1Client.fetchJson(`${nodeUrl}/mosaic/${cleanId}`, 5000);
+    }));
+  const mosaicOwnerPk = String(resp?.mosaic?.owner || '').trim().toUpperCase();
+  if (!mosaicOwnerPk) {
+    throw new Error(`Unable to verify mosaic owner for ${cleanId} on Sirius L1 (fail-closed)`);
+  }
+  if (mosaicOwnerPk === cleanPk) {
+    throw new Error(
+      `SECURITY REFUSAL: SIRIUS_BRIDGE_HOT_FLOAT_PK matches mosaic ${cleanId} minting owner! Keep minting authority on your offline cold wallet and use a separate capped hot-float wallet on the server.`
+    );
+  }
+  if (!overrideMosaicResp) verifiedHotFloatNonOwner.add(cacheKey);
+  return true;
+}
+
+function getSiriusDeliveryAccount(cfg) {
+  const hotFloatPk = String(process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK || '').trim();
+  if (hotFloatPk) {
+    return sdk.Account.createFromPrivateKey(hotFloatPk, cfg.siriusNetworkType, 1);
+  }
   if (cfg.isMainnet) {
-    throw new Error('FAIL-CLOSED ON MAINNET: automated single-key Sirius mint/delivery is disabled; configure 2-of-3 Sirius Multisig Mint executor');
+    throw new Error(
+      'FAIL-CLOSED ON MAINNET: set SIRIUS_BRIDGE_HOT_FLOAT_PK to a separate capped hot-float wallet (never your cold mosaic minting key)'
+    );
   }
   const treasury = l1Client.getOrInitTreasuryAccount();
   if (!treasury) {
     throw new Error('Testnet treasury account unavailable for Sirius deposit delivery');
   }
+  return treasury;
+}
+
+/**
+ * Default Sirius L1 deposit settlement dispatcher.
+ * - Testnet: uses SIRIUS_BRIDGE_HOT_FLOAT_PK or Testnet treasury account.
+ * - Mainnet: uses a strictly separate capped hot-float account (SIRIUS_BRIDGE_HOT_FLOAT_PK)
+ *   verified NOT to be the mosaic creator/minter (zero infinite-mint risk on server compromise).
+ */
+async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn = null, overrideMosaicResp = null }) {
+  const deliveryAccount = getSiriusDeliveryAccount(cfg);
   const tok = cfg.tokens[String(transfer.token || '').toUpperCase()];
   if (!tok) throw new Error(`Unsupported token ${transfer.token}`);
+
+  if (cfg.isMainnet) {
+    await assertHotFloatNotMosaicOwner(tok.siriusMosaicId, deliveryAccount.publicKey, overrideMosaicResp);
+  }
+
   const amountAtomic = BigInt(transfer.amount_atomic);
   const memo = `BRIDGE:IN:${transfer.transfer_id}:${String(transfer.source_tx_hash).slice(0, 14)}`;
-  const res = await l1Client.broadcastVaultTransfer(
-    treasury,
+  const broadcastFn = overrideBroadcastFn || l1Client.broadcastVaultTransfer;
+  const res = await broadcastFn(
+    deliveryAccount,
     transfer.dest_address,
     tok.siriusMosaicId,
     amountAtomic,
@@ -163,6 +215,16 @@ async function defaultDeliverSiriusDeposit({ cfg, transfer }) {
   if (!res || !res.txHash) {
     throw new Error('Sirius node did not return txHash for deposit delivery');
   }
+
+  const amtFloat = (Number(amountAtomic) / 1e6).toFixed(tok.symbol === 'BNB' ? 4 : 2);
+  bridgeAlerts
+    .sendBridgeAlert(
+      `Deposit Settled (${cfg.networkEnv})`,
+      `+${amtFloat} ${tok.symbol} -> ${transfer.dest_address}\nSirius Tx: ${String(res.txHash).toUpperCase()}`,
+      { key: `dep:${transfer.source_tx_hash}`, cooldownMs: 300_000 }
+    )
+    .catch(() => {});
+
   return { siriusTxHash: String(res.txHash).toUpperCase() };
 }
 
@@ -550,9 +612,26 @@ async function relaySignedBscWithdrawals({
         );
         relayed += 1;
         relayerMetrics.withdrawalsRelayed += 1;
+        const netFloat = (Number(BigInt(row.net_payout_wei || '0') / bridgeQuorum.BSC_TO_SIRIUS_SCALE) / 1e6).toFixed(row.token === 'BNB' ? 4 : 2);
+        bridgeAlerts
+          .sendBridgeAlert(
+            `Withdrawal Paid on BSC (${cfg.networkEnv})`,
+            `${netFloat} ${row.token} -> ${row.dest_address}\nBSC Tx: ${rec.hash}`,
+            { key: `wd:${siriusHash}`, cooldownMs: 300_000 }
+          )
+          .catch(() => {});
       }
     } catch (err) {
       relayerMetrics.lastError = `relayWithdraw(${siriusHash.slice(0, 10)}): ${err.message}`;
+      if (/InsufficientBackingReserve|DailyWithdrawCapExceeded|SingleWithdrawCapExceeded/i.test(err.message || '')) {
+        bridgeAlerts
+          .sendBridgeAlert(
+            `Withdrawal Cap/Reserve Attention (${cfg.networkEnv})`,
+            `Sirius Tx ${siriusHash.slice(0, 12)}... (${row.token}): ${err.message}`,
+            { key: `wd_err:${siriusHash}`, cooldownMs: 600_000 }
+          )
+          .catch(() => {});
+      }
     } finally {
       relayingWithdrawHashes.delete(siriusHash);
     }
@@ -617,6 +696,9 @@ function stopBridgeRelayer() {
 }
 
 module.exports = {
+  assertHotFloatNotMosaicOwner,
+  getSiriusDeliveryAccount,
+  defaultDeliverSiriusDeposit,
   findExistingSiriusDepositDelivery,
   sweepWatchedForwarders,
   scanAndSettleBscDeposits,

@@ -13,6 +13,7 @@ const { ethers } = require('ethers');
 const l1Client = require('./testnet2_client');
 const clobDb = require('./clob_db');
 const bridgeQuorum = require('./bsc_bridge_quorum');
+const bridgeAlerts = require('./bridge_alerts');
 
 const WATCHTOWER_INTERVAL_MS = Number(process.env.BRIDGE_WATCHTOWER_INTERVAL_MS || 60_000);
 const MAINNET_MISSING_TELEMETRY_PAUSE_STREAK = 3;
@@ -167,6 +168,9 @@ async function runReservesAudit({
       : `Proof-of-Reserves supply telemetry unavailable on ${cfg.networkEnv} (streak=${consecutiveMissingStreak}) — fail-closed halt`;
     bridgeQuorum.setBridgeCircuitBreaker(true, reason);
     console.error(`[Watchtower] 🚨 ${reason}`);
+    bridgeAlerts
+      .sendBridgeAlert(`WATCHTOWER ALERT (${cfg.networkEnv})`, reason, { key: `wt:${cfg.networkEnv}`, cooldownMs: 120_000 })
+      .catch(() => {});
 
     // Broadcast on-chain vault.pause() immediately on confirmed deficit, OR after 3 consecutive blind Mainnet cycles
     const shouldPauseOnChain =

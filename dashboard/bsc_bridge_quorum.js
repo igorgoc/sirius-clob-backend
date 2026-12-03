@@ -107,7 +107,10 @@ function getActiveBridgeConfig() {
     .trim()
     .toUpperCase();
 
-  const threshold = Math.max(2, Number(process.env.BSC_BRIDGE_THRESHOLD || manifest.threshold || 2));
+  const hasSingleSignerEnv = Boolean(String(process.env.BSC_BRIDGE_SIGNER_PK || '').trim());
+  const defaultThreshold = hasSingleSignerEnv ? 1 : (manifest.threshold || 2);
+  const parsedThreshold = Number(process.env.BSC_BRIDGE_THRESHOLD || defaultThreshold);
+  const threshold = Number.isInteger(parsedThreshold) && parsedThreshold >= 1 ? parsedThreshold : 1;
 
   const tokens = {
     USDT: {
@@ -121,8 +124,12 @@ function getActiveBridgeConfig() {
       minDepositAtomic: 10_000_000n,
       minWithdrawFloat: 5,
       minWithdrawAtomic: 5_000_000n,
-      maxSingleWithdrawAtomic: isMainnet ? 500_000_000n : 1_000_000_000n,
-      maxDailyWithdrawAtomic: isMainnet ? 2_000_000_000n : 5_000_000_000n,
+      maxSingleWithdrawAtomic: isMainnet
+        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_USDT_MAX_SINGLE || '250') || 250_000_000n
+        : 1_000_000_000n,
+      maxDailyWithdrawAtomic: isMainnet
+        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_USDT_MAX_DAILY || '1000') || 1_000_000_000n
+        : 5_000_000_000n,
       minFeeAtomic: 1_000_000n, // $1.00 USDT
       feeBps: 15, // 0.15%
     },
@@ -137,8 +144,12 @@ function getActiveBridgeConfig() {
       minDepositAtomic: 10_000n,
       minWithdrawFloat: 0.01,
       minWithdrawAtomic: 10_000n,
-      maxSingleWithdrawAtomic: isMainnet ? 1_000_000n : 10_000_000n,
-      maxDailyWithdrawAtomic: isMainnet ? 5_000_000n : 50_000_000n,
+      maxSingleWithdrawAtomic: isMainnet
+        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_BNB_MAX_SINGLE || '0.5') || 500_000n
+        : 10_000_000n,
+      maxDailyWithdrawAtomic: isMainnet
+        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_BNB_MAX_DAILY || '2') || 2_000_000n
+        : 50_000_000n,
       minFeeAtomic: 2_000n, // 0.002 BNB
       feeBps: 15, // 0.15%
     },
@@ -419,7 +430,9 @@ function getEvmValidatorWallets(overrideWallets = null, overrideConfig = null) {
   }
 
   const cfg = overrideConfig || getActiveBridgeConfig();
+  const singleSignerPk = String(process.env.BSC_BRIDGE_SIGNER_PK || '').trim();
   const envKeys = [
+    singleSignerPk,
     process.env.BSC_BRIDGE_VALIDATOR_1_PK,
     process.env.BSC_BRIDGE_VALIDATOR_2_PK,
     process.env.BSC_BRIDGE_VALIDATOR_3_PK,
@@ -427,21 +440,30 @@ function getEvmValidatorWallets(overrideWallets = null, overrideConfig = null) {
     .map((k) => String(k || '').trim())
     .filter(Boolean);
 
-  const cacheKey = `${cfg.bscChainId}:${cfg.isMainnet ? 'main' : 'test'}:${envKeys.length}`;
+  // Deduplicate identical private keys if someone sets both BSC_BRIDGE_SIGNER_PK and VALIDATOR_1_PK
+  const uniqueEnvKeys = Array.from(new Set(envKeys));
+  const keyFingerprint = uniqueEnvKeys.length > 0
+    ? crypto.createHash('sha256').update(uniqueEnvKeys.join('|')).digest('hex').slice(0, 16)
+    : 'none';
+  const cacheKey = `${cfg.bscChainId}:${cfg.isMainnet ? 'main' : 'test'}:${uniqueEnvKeys.length}:${keyFingerprint}`;
   if (cachedEvmValidators && cachedEvmValidatorsKey === cacheKey) return cachedEvmValidators;
 
-  if (envKeys.length > 0) {
-    cachedEvmValidators = envKeys.map((pk, idx) => {
+  if (uniqueEnvKeys.length > 0) {
+    cachedEvmValidators = uniqueEnvKeys.map((pk, idx) => {
       const normalized = pk.startsWith('0x') ? pk : `0x${pk}`;
       const w = new ethers.Wallet(normalized);
-      return { nodeName: `node${idx + 1}`, address: w.address, wallet: w };
+      return {
+        nodeName: uniqueEnvKeys.length === 1 ? 'bridge-signer' : `node${idx + 1}`,
+        address: w.address,
+        wallet: w,
+      };
     });
     cachedEvmValidatorsKey = cacheKey;
     return cachedEvmValidators;
   }
 
   if (cfg.isMainnet) {
-    throw new Error('FAIL-CLOSED ON MAINNET: BSC_BRIDGE_VALIDATOR_*_PK / encrypted HSM validator signers are required');
+    throw new Error('FAIL-CLOSED ON MAINNET: set BSC_BRIDGE_SIGNER_PK (1-server capped mode) or BSC_BRIDGE_VALIDATOR_*_PK');
   }
 
   // Deterministic Testnet-only EVM validator keys (NEVER used on Mainnet!)
@@ -1006,6 +1028,7 @@ function getPublicBridgeInfo(overrideConfig = null) {
       minConfirmations: cfg.minSiriusConfirmations,
     },
     quorum: {
+      mode: cfg.threshold === 1 ? 'single_signer_capped' : 'quorum',
       threshold: cfg.threshold,
       validators: validatorAddresses,
     },

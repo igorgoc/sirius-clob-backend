@@ -28,15 +28,15 @@ const NETWORK_DEFAULTS = {
     usdtAddress: process.env.BSC_MAINNET_USDT_CONTRACT || "0x55d398326f99059fF775485246999027B3197955",
     bnb: {
       minDepositWei: ethers.parseEther("0.01"),
-      maxSingleWithdrawWei: ethers.parseEther("1"),     // Conservative canary cap
-      maxDailyWithdrawWei: ethers.parseEther("5"),      // Conservative canary cap
+      maxSingleWithdrawWei: ethers.parseEther(process.env.BSC_MAINNET_BNB_MAX_SINGLE || "0.5"),  // Safe 1-server capped auto limit
+      maxDailyWithdrawWei: ethers.parseEther(process.env.BSC_MAINNET_BNB_MAX_DAILY || "2"),      // Safe 1-server capped daily limit
       minFeeWei: ethers.parseEther("0.002"),
       feeBps: 15,
     },
     usdt: {
       minDepositWei: ethers.parseEther("10"),
-      maxSingleWithdrawWei: ethers.parseEther("500"),   // Conservative canary cap
-      maxDailyWithdrawWei: ethers.parseEther("2000"),   // Conservative canary cap
+      maxSingleWithdrawWei: ethers.parseEther(process.env.BSC_MAINNET_USDT_MAX_SINGLE || "250"), // Safe 1-server capped auto limit
+      maxDailyWithdrawWei: ethers.parseEther(process.env.BSC_MAINNET_USDT_MAX_DAILY || "1000"),  // Safe 1-server capped daily limit
       minFeeWei: ethers.parseEther("1"),
       feeBps: 15,
     },
@@ -60,19 +60,21 @@ async function main() {
   const preset = isMainnet ? NETWORK_DEFAULTS.bscMainnet : NETWORK_DEFAULTS.bscTestnet;
 
   const admin = String(process.env.BSC_BRIDGE_ADMIN_ADDRESS || (isMainnet ? "" : deployer.address)).trim();
-  const guardian = String(process.env.BSC_BRIDGE_GUARDIAN_ADDRESS || (isMainnet ? "" : deployer.address)).trim();
-  const rawValidators = String(process.env.BSC_BRIDGE_VALIDATORS || "")
+  const guardian = String(process.env.BSC_BRIDGE_GUARDIAN_ADDRESS || (isMainnet ? admin : deployer.address)).trim();
+  const singleSigner = String(process.env.BSC_BRIDGE_SIGNER_ADDRESS || "").trim();
+  const rawValidators = String(process.env.BSC_BRIDGE_VALIDATORS || singleSigner || "")
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
-  const threshold = Number(process.env.BSC_BRIDGE_THRESHOLD || 2);
+  const defaultThreshold = rawValidators.length <= 1 ? 1 : Math.min(2, rawValidators.length);
+  const threshold = Number(process.env.BSC_BRIDGE_THRESHOLD || defaultThreshold);
 
   if (!ethers.isAddress(admin) || !ethers.isAddress(guardian)) {
-    throw new Error("FAIL-CLOSED: admin and guardian must be valid EVM addresses");
+    throw new Error("FAIL-CLOSED: admin (cold hardware wallet / Safe) and guardian must be valid EVM addresses");
   }
   for (const v of rawValidators) {
     if (!ethers.isAddress(v)) {
-      throw new Error(`FAIL-CLOSED: invalid validator address "${v}" in BSC_BRIDGE_VALIDATORS`);
+      throw new Error(`FAIL-CLOSED: invalid signer/validator address "${v}"`);
     }
   }
   if (!ethers.isAddress(preset.usdtAddress)) {
@@ -80,11 +82,14 @@ async function main() {
   }
 
   if (isMainnet) {
-    if (rawValidators.length < 3 || threshold < 2 || threshold > rawValidators.length) {
-      throw new Error("FAIL-CLOSED ON MAINNET: at least 3 distinct BSC_BRIDGE_VALIDATORS and valid BSC_BRIDGE_THRESHOLD >= 2 are required");
+    if (rawValidators.length < 1 || !Number.isInteger(threshold) || threshold < 1 || threshold > rawValidators.length) {
+      throw new Error("FAIL-CLOSED ON MAINNET: set BSC_BRIDGE_SIGNER_ADDRESS (1-of-1 capped mode) or BSC_BRIDGE_VALIDATORS with valid BSC_BRIDGE_THRESHOLD");
     }
     if (admin.toLowerCase() === deployer.address.toLowerCase()) {
-      throw new Error("FAIL-CLOSED ON MAINNET: admin must be a Gnosis Safe / Timelock, not the hot deployer EOA");
+      throw new Error("FAIL-CLOSED ON MAINNET: admin must be your cold hardware wallet / Safe, not the hot deployer EOA");
+    }
+    if (rawValidators.some((v) => v.toLowerCase() === admin.toLowerCase())) {
+      throw new Error("FAIL-CLOSED ON MAINNET: hot bridge signer cannot be the same address as cold admin wallet");
     }
   }
 

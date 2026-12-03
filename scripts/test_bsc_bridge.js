@@ -345,5 +345,96 @@ function createTempDb() {
     db.close();
   });
 
+  await test('9. 1-Server Capped Hot-Float mode: 1-of-1 EIP-712 signer, cold mint-key separation guard & Telegram alerts', async () => {
+    const relayer = require('../dashboard/bridge_relayer');
+    const alerts = require('../dashboard/bridge_alerts');
+
+    // (a) 1-of-1 single hot signer signs valid EIP-712 proof when threshold=1
+    const singleWallet = ethers.Wallet.createRandom();
+    const singleCfg = { ...baseCfg, threshold: 1 };
+    const q1 = await bridge.signWithdrawalQuorum(
+      {
+        siriusTxHash: '9'.repeat(64),
+        token: 'USDT',
+        recipient: SAMPLE_BSC_USER,
+        amountWei: ethers.parseEther('50').toString(),
+        feeWei: ethers.parseEther('1').toString(),
+      },
+      {
+        overrideWallets: [{ nodeName: 'bridge-signer', address: singleWallet.address, wallet: singleWallet }],
+        overrideConfig: singleCfg,
+      }
+    );
+    assert.strictEqual(q1.ok, true);
+    assert.strictEqual(q1.quorumCount, 1);
+    assert.strictEqual(q1.threshold, 1);
+    assert.strictEqual(q1.signers[0].address, singleWallet.address);
+
+    // (b) Mainnet hot-float guard MUST REFUSE if hot-float key === mosaic creator/mint owner!
+    const coldOwner = sdk.Account.generateNewAccount(184);
+    const hotFloat = sdk.Account.generateNewAccount(184);
+    await assert.rejects(
+      () => relayer.assertHotFloatNotMosaicOwner('7525381A171D1E44', coldOwner.publicKey, { mosaic: { owner: coldOwner.publicKey } }),
+      /SECURITY REFUSAL/
+    );
+    assert.strictEqual(
+      await relayer.assertHotFloatNotMosaicOwner('7525381A171D1E44', hotFloat.publicKey, { mosaic: { owner: coldOwner.publicKey } }),
+      true
+    );
+
+    // (c) Mainnet defaultDeliverSiriusDeposit succeeds with separate SIRIUS_BRIDGE_HOT_FLOAT_PK & fails closed without it
+    const prevHotPk = process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK;
+    try {
+      delete process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK;
+      const mainnetCfg = { ...singleCfg, isMainnet: true, networkEnv: 'mainnet', siriusNetworkType: 184 };
+      await assert.rejects(
+        () => relayer.defaultDeliverSiriusDeposit({
+          cfg: mainnetCfg,
+          transfer: { transfer_id: 'IN:56:1', source_tx_hash: '0x' + 'a'.repeat(64), token: 'USDT', amount_atomic: '25000000', dest_address: VALID_MAINNET_SIRIUS },
+        }),
+        /SIRIUS_BRIDGE_HOT_FLOAT_PK/
+      );
+
+      process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK = hotFloat.privateKey;
+      const delivered = await relayer.defaultDeliverSiriusDeposit({
+        cfg: mainnetCfg,
+        transfer: { transfer_id: 'IN:56:1', source_tx_hash: '0x' + 'a'.repeat(64), token: 'USDT', amount_atomic: '25000000', dest_address: VALID_MAINNET_SIRIUS },
+        overrideMosaicResp: { mosaic: { owner: coldOwner.publicKey } },
+        overrideBroadcastFn: async (acc, dest, mosaicId, amt) => {
+          assert.strictEqual(acc.publicKey, hotFloat.publicKey);
+          assert.strictEqual(dest, VALID_MAINNET_SIRIUS);
+          assert.strictEqual(amt, 25_000_000n);
+          return { txHash: 'AB'.repeat(32) };
+        },
+      });
+      assert.strictEqual(delivered.siriusTxHash, 'AB'.repeat(32));
+    } finally {
+      if (prevHotPk === undefined) delete process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK;
+      else process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK = prevHotPk;
+    }
+
+    // (d) Optional Telegram alert sends when configured and respects cooldown
+    const prevTok = process.env.BRIDGE_TELEGRAM_BOT_TOKEN;
+    const prevChat = process.env.BRIDGE_TELEGRAM_CHAT_ID;
+    try {
+      alerts.resetAlertCooldownsForTests();
+      process.env.BRIDGE_TELEGRAM_BOT_TOKEN = 'test-bot-token';
+      process.env.BRIDGE_TELEGRAM_CHAT_ID = '123456';
+      let calls = 0;
+      const mockFetch = async () => { calls++; return { ok: true, status: 200 }; };
+      const a1 = await alerts.sendBridgeAlert('Test', 'Hello', { key: 'k1', cooldownMs: 60000, fetchImpl: mockFetch });
+      const a2 = await alerts.sendBridgeAlert('Test', 'Hello', { key: 'k1', cooldownMs: 60000, fetchImpl: mockFetch });
+      assert.strictEqual(a1.sent, true);
+      assert.strictEqual(a2.sent, false);
+      assert.strictEqual(a2.reason, 'cooldown');
+      assert.strictEqual(calls, 1);
+    } finally {
+      if (prevTok === undefined) delete process.env.BRIDGE_TELEGRAM_BOT_TOKEN;
+      else process.env.BRIDGE_TELEGRAM_BOT_TOKEN = prevTok;
+      if (prevChat === undefined) delete process.env.BRIDGE_TELEGRAM_CHAT_ID;
+      else process.env.BRIDGE_TELEGRAM_CHAT_ID = prevChat;
+    }
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();
