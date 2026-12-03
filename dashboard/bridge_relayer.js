@@ -114,6 +114,10 @@ async function sweepWatchedForwarders({
           swept += 1;
           relayerMetrics.forwardersSwept += 1;
           clobDb.markForwarderSwept(siriusAddr, customDb);
+          // Immediately index the swept deposit in SQLite so Worker 2 settles it even if eth_getLogs lags
+          await bridgeQuorum
+            .verifyAndIndexBscVaultDeposit(rec.hash, { overrideProvider: provider, overrideConfig: cfg, customDb })
+            .catch(() => {});
         }
       }
     } catch (err) {
@@ -246,7 +250,10 @@ async function findExistingSiriusDepositDelivery(
   if (!cleanAddr || !transferId) return null;
   try {
     const resp = await l1Client.withNodeFailover(async (_, nodeUrl) => {
-      return await l1Client.fetchJson(`${nodeUrl}/account/${cleanAddr}/transactions/incoming?pageSize=50`, 5000);
+      return await l1Client.fetchJson(
+        `${nodeUrl}/transactions/confirmed?recipientAddress=${cleanAddr}&type[]=16724&pageSize=50&order=desc`,
+        5000
+      );
     });
     const rows = Array.isArray(resp) ? resp : Array.isArray(resp?.data) ? resp.data : [];
     for (const row of rows) {
@@ -302,42 +309,87 @@ async function scanAndSettleBscDeposits({
     return { scannedBlocks: 0, settled: 0, skipped: true };
   }
 
-  const provider =
-    overrideProvider ||
-    (cfg.bscRpcUrls[0]
-      ? new ethers.JsonRpcProvider(cfg.bscRpcUrls[0], cfg.bscChainId, { staticNetwork: true })
-      : null);
-  if (!provider) return { scannedBlocks: 0, settled: 0, skipped: true };
+  let provider = overrideProvider || null;
+  let latestBlock = null;
+  let fromBlock = 0;
+  let toBlock = 0;
+  let events = [];
 
-  const latestBlock = Number(await provider.getBlockNumber());
-  const safeLatest = latestBlock - cfg.minBscConfirmations + 1;
-  if (safeLatest < 0) return { scannedBlocks: 0, settled: 0, skipped: false };
+  const candidateProviders = overrideProvider
+    ? [overrideProvider]
+    : (cfg.bscRpcUrls || []).map((u) => new ethers.JsonRpcProvider(u, cfg.bscChainId, { staticNetwork: true }));
+  if (candidateProviders.length === 0) return { scannedBlocks: 0, settled: 0, skipped: true };
 
   const cursorKey = `bsc_deposits:${cfg.networkEnv}:${cfg.vaultAddress.toLowerCase()}`;
   const savedCursor = clobDb.getBridgeCursor(cursorKey, customDb);
-  let fromBlock;
-  if (savedCursor === null) {
-    fromBlock = Math.max(0, safeLatest - Math.min(200, MAX_BSC_LOG_SPAN));
-  } else if (safeLatest < savedCursor - BSC_REORG_LOOKBACK) {
-    // Handle RPC lag or deep reorg gracefully without stalling the scanner
-    console.warn(`[BridgeRelayer] ⚠️ safeLatest (${safeLatest}) < savedCursor (${savedCursor}) - ${BSC_REORG_LOOKBACK}; rescanning from ${Math.max(0, safeLatest - Math.min(200, MAX_BSC_LOG_SPAN))}`);
-    fromBlock = Math.max(0, safeLatest - Math.min(200, MAX_BSC_LOG_SPAN));
-  } else {
-    fromBlock = Math.max(0, savedCursor - BSC_REORG_LOOKBACK);
-  }
-  const toBlock = Math.min(safeLatest, fromBlock + MAX_BSC_LOG_SPAN);
-  if (toBlock < fromBlock) return { scannedBlocks: 0, settled: 0, skipped: false };
 
-  const vault = new ethers.Contract(cfg.vaultAddress, bridgeQuorum.BRIDGE_ABI.vaultAbi, provider);
-  const events = await vault.queryFilter(vault.filters.Deposited(), fromBlock, toBlock);
+  let scanErr = null;
+  for (const cand of candidateProviders) {
+    try {
+      const lb = Number(await cand.getBlockNumber());
+      const safeLatest = lb - cfg.minBscConfirmations + 1;
+      if (safeLatest < 0) return { scannedBlocks: 0, settled: 0, skipped: false };
+
+      let fb;
+      if (savedCursor === null) {
+        fb = Math.max(0, safeLatest - Math.min(200, MAX_BSC_LOG_SPAN));
+      } else if (safeLatest < savedCursor - BSC_REORG_LOOKBACK) {
+        console.warn(`[BridgeRelayer] ⚠️ safeLatest (${safeLatest}) < savedCursor (${savedCursor}) - ${BSC_REORG_LOOKBACK}; rescanning from ${Math.max(0, safeLatest - Math.min(200, MAX_BSC_LOG_SPAN))}`);
+        fb = Math.max(0, safeLatest - Math.min(200, MAX_BSC_LOG_SPAN));
+      } else {
+        fb = Math.max(0, savedCursor - BSC_REORG_LOOKBACK);
+      }
+      const tb = Math.min(safeLatest, fb + MAX_BSC_LOG_SPAN);
+      if (tb < fb) {
+        provider = cand;
+        latestBlock = lb;
+        fromBlock = fb;
+        toBlock = tb;
+        events = [];
+        scanErr = null;
+        break;
+      }
+
+      const vault = new ethers.Contract(cfg.vaultAddress, bridgeQuorum.BRIDGE_ABI.vaultAbi, cand);
+      const evs = await vault.queryFilter(vault.filters.Deposited(), fb, tb);
+      provider = cand;
+      latestBlock = lb;
+      fromBlock = fb;
+      toBlock = tb;
+      events = evs;
+      scanErr = null;
+      break;
+    } catch (err) {
+      scanErr = err;
+    }
+  }
+  if (scanErr && !provider) {
+    throw scanErr;
+  }
+
+  // Also include any pending/indexed BSC_TO_SIRIUS deposits already in SQLite (e.g. from /deposit/verify or Worker 1 sweeps)
+  const txHashSet = new Set();
+  for (const ev of events) {
+    const h = String(ev.transactionHash || '').toLowerCase();
+    if (h) txHashSet.add(h);
+  }
+  for (const st of ['DETECTED', 'CONFIRMING', 'QUORUM_SIGNED']) {
+    const rows = clobDb.listBridgeTransfersByStatus(
+      { direction: 'BSC_TO_SIRIUS', status: st, networkEnv: cfg.networkEnv, limit: 25 },
+      customDb
+    );
+    for (const r of rows) {
+      const h = String(r.source_tx_hash || '').toLowerCase();
+      if (h) txHashSet.add(h);
+    }
+  }
 
   const deliverFn = overrideDeliverSiriusFn || defaultDeliverSiriusDeposit;
   const findExistingFn = overrideFindExistingDeliveryFn || findExistingSiriusDepositDelivery;
   let settled = 0;
   let allEventsClean = true;
 
-  for (const ev of events) {
-    const bscTxHash = String(ev.transactionHash || '').toLowerCase();
+  for (const bscTxHash of txHashSet) {
     if (!bscTxHash || settlingDepositHashes.has(bscTxHash)) continue;
     settlingDepositHashes.add(bscTxHash);
     try {
@@ -449,11 +501,11 @@ async function scanAndSettleBscDeposits({
   }
 
   // Only advance block cursor if every event in [fromBlock, toBlock] succeeded without error
-  if (allEventsClean) {
+  if (allEventsClean && toBlock >= fromBlock) {
     clobDb.setBridgeCursor(cursorKey, toBlock, customDb);
   }
 
-  return { scannedBlocks: toBlock - fromBlock + 1, eventsFound: events.length, settled, skipped: false };
+  return { scannedBlocks: toBlock >= fromBlock ? toBlock - fromBlock + 1 : 0, eventsFound: events.length, settled, skipped: false };
 }
 
 /**
@@ -479,7 +531,7 @@ async function scanSiriusBurnWithdrawals({
     try {
       const resp = await l1Client.withNodeFailover(async (_, nodeUrl) => {
         return await l1Client.fetchJson(
-          `${nodeUrl}/account/${cfg.siriusBridgeAddress}/transactions/incoming?pageSize=50`,
+          `${nodeUrl}/transactions/confirmed?recipientAddress=${cfg.siriusBridgeAddress}&type[]=16724&pageSize=50&order=desc`,
           6000
         );
       });
@@ -674,11 +726,20 @@ async function runRelayerTick(opts = {}) {
   if (tickInFlight) return { skipped: true, reason: 'tick_in_flight' };
   tickInFlight = true;
   const t0 = Date.now();
+  const safeRun = async (label, fn) => {
+    try {
+      return await fn();
+    } catch (err) {
+      relayerMetrics.lastError = `${label}: ${err.message}`;
+      console.error(`[BridgeRelayer] ⚠️ ${label} error:`, err.message);
+      return { error: err.message, skipped: false };
+    }
+  };
   try {
-    const w1 = await sweepWatchedForwarders(opts);
-    const w2 = await scanAndSettleBscDeposits(opts);
-    const w3 = await scanSiriusBurnWithdrawals(opts);
-    const w4 = await relaySignedBscWithdrawals(opts);
+    const w1 = await safeRun('sweepWatchedForwarders', () => sweepWatchedForwarders(opts));
+    const w2 = await safeRun('scanAndSettleBscDeposits', () => scanAndSettleBscDeposits(opts));
+    const w3 = await safeRun('scanSiriusBurnWithdrawals', () => scanSiriusBurnWithdrawals(opts));
+    const w4 = await safeRun('relaySignedBscWithdrawals', () => relaySignedBscWithdrawals(opts));
 
     relayerMetrics.lastTickAt = Date.now();
     relayerMetrics.lastTickDurationMs = Date.now() - t0;

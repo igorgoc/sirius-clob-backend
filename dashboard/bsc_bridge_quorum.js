@@ -75,6 +75,7 @@ function getActiveBridgeConfig() {
     : isMainnet
       ? [] // Mainnet MUST explicitly provide paid/independent HTTPS RPC URLs
       : [
+          'https://bsc-testnet-rpc.publicnode.com',
           'https://data-seed-prebsc-1-s1.binance.org:8545/',
           'https://data-seed-prebsc-2-s1.binance.org:8545/',
           'https://data-seed-prebsc-1-s2.binance.org:8545/',
@@ -806,7 +807,7 @@ async function _processSiriusWithdrawalTxInner(
   let currentHeight = overrideChainHeight;
   if (!txData) {
     txData = await l1Client.withNodeFailover(async (_, nodeUrl) => {
-      return await l1Client.fetchJson(`${nodeUrl}/transaction/${cleanHash}`, 6000);
+      return await l1Client.fetchJson(`${nodeUrl}/transactions/confirmed/${cleanHash}`, 6000);
     });
   }
   if (!currentHeight) {
