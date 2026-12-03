@@ -162,7 +162,10 @@ async function runReservesAudit({
   }
 
   let autoPauseTxHash = null;
-  if (bscVaultReachable && (!allSolvent || (cfg.isMainnet && anyDataMissing)) && autoPauseOnDeficit) {
+  const allowAutoPause = cfg.isMainnet
+    ? Boolean(autoPauseOnDeficit) // Mainnet ALWAYS enforces auto-pause when enabled (cannot be disabled via env)
+    : Boolean(autoPauseOnDeficit && String(process.env.BRIDGE_WATCHTOWER_AUTO_PAUSE || 'true').toLowerCase() !== 'false');
+  if (bscVaultReachable && (!allSolvent || (cfg.isMainnet && anyDataMissing)) && allowAutoPause) {
     const reason = !allSolvent
       ? `Proof-of-Reserves deficit detected on ${cfg.networkEnv} — halting bridge`
       : `Proof-of-Reserves supply telemetry unavailable on ${cfg.networkEnv} (streak=${consecutiveMissingStreak}) — fail-closed halt`;

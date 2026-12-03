@@ -48,6 +48,7 @@ function createTempDb() {
     ...bridge.getActiveBridgeConfig(),
     vaultAddress: SAMPLE_VAULT,
     factoryAddress: SAMPLE_FACTORY,
+    threshold: 2,
     contractsDeployed: true,
     ready: true,
   };

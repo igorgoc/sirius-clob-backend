@@ -1,0 +1,15 @@
+{
+  "network": "bscTestnet",
+  "chainId": 97,
+  "siriusAddressPrefix": "V",
+  "vaultAddress": "0x232583a83B7863C8128661Ba9F436f9BA7eF7914",
+  "factoryAddress": "0x379FF7f062a65829287fFbAAD73e9134EdCc0319",
+  "usdtAddress": "0x337610d27c682E347C9cD60BD4b3b107C9d34dDd",
+  "admin": "0x2a35e52f92a5B573ebC8f704C08d86eb66525365",
+  "guardian": "0x2a35e52f92a5B573ebC8f704C08d86eb66525365",
+  "validators": [
+    "0x2a35e52f92a5B573ebC8f704C08d86eb66525365"
+  ],
+  "threshold": 1,
+  "deployedAt": "2026-12-03T21:23:49.321Z"
+}
