@@ -779,6 +779,9 @@ function saveBridgeSwapRecord(record, customDb = null) {
   const normHash = (record.txnHash || '').toLowerCase();
   const statusRank = { PENDING: 1, CONFIRMED: 2, DELIVERED: 3, FAUCET_DELIVERED: 3 };
   const nextStatus = String(record.status || 'CONFIRMED').toUpperCase();
+  if (!statusRank[nextStatus]) {
+    throw new Error(`Invalid bridge swap status: ${nextStatus}`);
+  }
 
   const saveTx = db.transaction(() => {
     const existing = db.prepare('SELECT status FROM bridge_swaps WHERE txn_hash = ?').get(normHash);

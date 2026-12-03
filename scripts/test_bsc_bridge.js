@@ -436,5 +436,43 @@ function createTempDb() {
     }
   });
 
+  await test('10. Round 4 Audit: saveBridgeSwapRecord rejects unknown status & Watchtower cache invalidates on circuit breaker flip', async () => {
+    const db = createTempDb();
+    assert.throws(
+      () => clobDb.saveBridgeSwapRecord({
+        txnHash: '0x' + 'c'.repeat(64),
+        swapId: 'swap-bad',
+        token: 'USDT',
+        amount: '10',
+        recipient: VALID_TESTNET_SIRIUS,
+        status: 'BOGUS_STATUS',
+      }, db),
+      /Invalid bridge swap status/
+    );
+
+    // Prime Watchtower cache with breaker OFF, then flip breaker ON -> getPublicReservesReport must NOT serve stale breaker=false!
+    bridge.setBridgeCircuitBreaker(false, null);
+    await watchtower.runReservesAudit({
+      overrideConfig: {
+        ...bridge.getActiveBridgeConfig(),
+        contractsDeployed: false,
+        vaultAddress: '',
+      },
+      autoPauseOnDeficit: false,
+      customDb: db,
+    });
+    const r1 = await watchtower.getPublicReservesReport();
+    assert.strictEqual(r1.circuitBreaker.tripped, false);
+
+    bridge.setBridgeCircuitBreaker(true, 'Round 4 test trip');
+    try {
+      const r2 = await watchtower.getPublicReservesReport();
+      assert.strictEqual(r2.circuitBreaker.tripped, true, 'Circuit breaker trip must immediately bypass 30s reserves cache');
+    } finally {
+      bridge.setBridgeCircuitBreaker(false, null);
+      db.close();
+    }
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();

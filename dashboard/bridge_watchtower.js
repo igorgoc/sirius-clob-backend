@@ -15,7 +15,7 @@ const clobDb = require('./clob_db');
 const bridgeQuorum = require('./bsc_bridge_quorum');
 const bridgeAlerts = require('./bridge_alerts');
 
-const WATCHTOWER_INTERVAL_MS = Number(process.env.BRIDGE_WATCHTOWER_INTERVAL_MS || 60_000);
+const WATCHTOWER_INTERVAL_MS = Math.max(5_000, Number(process.env.BRIDGE_WATCHTOWER_INTERVAL_MS) || 60_000);
 const MAINNET_MISSING_TELEMETRY_PAUSE_STREAK = 3;
 let watchtowerTimer = null;
 let lastReport = null;
@@ -233,7 +233,14 @@ async function runReservesAudit({
 }
 
 async function getPublicReservesReport({ forceRefresh = false } = {}) {
-  if (!forceRefresh && lastReport && Date.now() - lastReport.checkedAt < 30_000) {
+  const liveBreakerTripped = Boolean(bridgeQuorum.getBridgeCircuitBreakerStatus()?.tripped);
+  const cachedBreakerTripped = Boolean(lastReport?.circuitBreaker?.tripped);
+  if (
+    !forceRefresh &&
+    lastReport &&
+    Date.now() - lastReport.checkedAt < 30_000 &&
+    liveBreakerTripped === cachedBreakerTripped
+  ) {
     return lastReport;
   }
   return await runReservesAudit({ autoPauseOnDeficit: false });

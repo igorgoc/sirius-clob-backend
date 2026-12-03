@@ -1271,8 +1271,10 @@ async function submitGaslessSponsoredTrade({
       pair: (pending && pending.pair) || 'xpx_usdt',
     });
   } catch (err) {
-    // Roll back reserved rate-limit slot on network announce failure
-    const list = (gaslessDailyUsage.get(userPk) || []).filter((ts) => ts !== usageStamp);
+    // Roll back ONLY this single reserved rate-limit slot on network announce failure (safe even within same ms)
+    const list = (gaslessDailyUsage.get(userPk) || []).slice();
+    const idx = list.indexOf(usageStamp);
+    if (idx !== -1) list.splice(idx, 1);
     if (list.length === 0) gaslessDailyUsage.delete(userPk);
     else gaslessDailyUsage.set(userPk, list);
     throw err;

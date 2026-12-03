@@ -1638,8 +1638,12 @@ function computeCanonicalCatapultTxHash(payloadHex, generationHashHex = config.G
 
 const depthCache = new Map();          // market -> { ts, data (confirmed) }
 const depthInFlight = new Map();       // market -> Promise
+const depthSeqCounter = new Map();     // market -> monotonic request seq
+const depthCommittedSeq = new Map();   // market -> last committed seq (prevents stale overwrite)
 const tradesCache = new Map();         // market -> { ts, trades }
 const tradesInFlight = new Map();      // market -> Promise
+const tradesSeqCounter = new Map();    // market -> monotonic request seq
+const tradesCommittedSeq = new Map();  // market -> last committed seq (prevents stale overwrite)
 const blockTimestampCache = new Map(); // height -> immutable on-chain unixMs
 const blockTimestampInFlight = new Map(); // height -> Promise<number|null>
 const mempoolTxMap = new Map();        // txHash -> { txHash, createdAtMs, expiresAtMs, pair, actions: [...] }
@@ -2049,10 +2053,13 @@ async function getL1MarketDepth(rawPair, { forceRefresh = false, includeMempoolO
   if (!forceRefresh && cached && Date.now() - cached.ts < DEPTH_CACHE_TTL_MS) {
     return includeMempoolOverlay ? applyMempoolOverlayToDepth(cached.data, pairCfg) : cached.data;
   }
-  if (depthInFlight.has(pairCfg.market)) {
+  if (!forceRefresh && depthInFlight.has(pairCfg.market)) {
     const confirmed = await depthInFlight.get(pairCfg.market);
     return includeMempoolOverlay ? applyMempoolOverlayToDepth(confirmed, pairCfg) : confirmed;
   }
+
+  const reqSeq = (depthSeqCounter.get(pairCfg.market) || 0) + 1;
+  depthSeqCounter.set(pairCfg.market, reqSeq);
 
   const p = (async () => {
     try {
@@ -2082,13 +2089,22 @@ async function getL1MarketDepth(rawPair, { forceRefresh = false, includeMempoolO
         .filter(Boolean);
 
       const snapshot = aggregateOffersToDepth(rawBids, rawAsks, pairCfg, result.currentHeight);
-      depthCache.set(pairCfg.market, { ts: Date.now(), data: snapshot });
-      return snapshot;
+      const committedSeq = depthCommittedSeq.get(pairCfg.market) || 0;
+      if (reqSeq >= committedSeq) {
+        depthCommittedSeq.set(pairCfg.market, reqSeq);
+        depthCache.set(pairCfg.market, { ts: Date.now(), data: snapshot });
+        return snapshot;
+      }
+      const newer = depthCache.get(pairCfg.market);
+      return (newer && newer.data) || snapshot;
     } catch (err) {
-      if (cached && cached.data) return cached.data;
+      const latestCached = depthCache.get(pairCfg.market);
+      if (latestCached && latestCached.data) return latestCached.data;
       return aggregateOffersToDepth([], [], pairCfg, 0);
     } finally {
-      depthInFlight.delete(pairCfg.market);
+      if (depthInFlight.get(pairCfg.market) === p) {
+        depthInFlight.delete(pairCfg.market);
+      }
     }
   })();
 
@@ -2206,16 +2222,28 @@ async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } 
     for (const [txHash, uLegs] of usdtByHash.entries()) {
       const bLegs = bnbByHash.get(txHash);
       if (!bLegs || bLegs.length === 0) continue;
-      const totalUsdt = uLegs.reduce((s, x) => s + Number(x.quoteAmount || 0), 0);
-      const totalBnb = bLegs.reduce((s, x) => s + Number(x.quoteAmount || 0), 0);
-      if (!(totalUsdt > 0) || !(totalBnb > 0)) continue;
+      let usdtAtomicBi = 0n;
+      for (const x of uLegs) {
+        const raw = x.quoteAmountAtomic !== undefined ? String(x.quoteAmountAtomic) : String(Math.round(Number(x.quoteAmount || 0) * 1e6));
+        if (/^\d+$/.test(raw)) usdtAtomicBi += BigInt(raw);
+      }
+      let bnbAtomicBi = 0n;
+      for (const x of bLegs) {
+        const raw = x.quoteAmountAtomic !== undefined ? String(x.quoteAmountAtomic) : String(Math.round(Number(x.quoteAmount || 0) * 1e6));
+        if (/^\d+$/.test(raw)) bnbAtomicBi += BigInt(raw);
+      }
+      if (usdtAtomicBi <= 0n || bnbAtomicBi <= 0n) continue;
+      const totalUsdt = Number(usdtAtomicBi) / 1e6;
+      const totalBnb = Number(bnbAtomicBi) / 1e6;
       const price = totalUsdt / totalBnb;
+      if (!Number.isFinite(price) || !(price > 0)) continue;
       // If taker bought XPX with USDT on leg 1 (uLegs[0].side === 'BUY'), then taker BOUGHT BNB with USDT!
-      const side = uLegs[0].side === 'BUY' ? 'BUY' : 'SELL';
+      const rawLegSide = String(uLegs[0].side || '').toUpperCase();
+      if (rawLegSide !== 'BUY' && rawLegSide !== 'SELL') continue;
+      const side = rawLegSide;
       const tsMs = uLegs[0].timestamp || bLegs[0].timestamp || null;
-      const bnbAtomic = Math.round(totalBnb * 1e6);
-      const usdtAtomic = Math.round(totalUsdt * 1e6);
-      if (bnbAtomic <= 0 || usdtAtomic <= 0) continue;
+      const bnbAtomic = Number(bnbAtomicBi);
+      const usdtAtomic = Number(usdtAtomicBi);
       syntheticTrades.push({
         id: `${txHash}_2hop`,
         maker_order_id: `${txHash.slice(0, 12)}_2hop`,
@@ -2231,8 +2259,8 @@ async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } 
         quoteAmount: totalUsdt,
         base_amount: bnbAtomic,
         quote_amount: usdtAtomic,
-        baseAmountAtomic: String(bnbAtomic),
-        quoteAmountAtomic: String(usdtAtomic),
+        baseAmountAtomic: bnbAtomicBi.toString(),
+        quoteAmountAtomic: usdtAtomicBi.toString(),
         makerPublicKey: bLegs[0].makerPublicKey || '',
         takerPublicKey: uLegs[0].takerPublicKey || '',
         maker_pubkey: bLegs[0].makerPublicKey || '',
@@ -2249,10 +2277,13 @@ async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } 
   if (!forceRefresh && cached && Date.now() - cached.ts < TRADES_CACHE_TTL_MS) {
     return cached.trades.slice(0, safeLimit);
   }
-  if (tradesInFlight.has(pairCfg.market)) {
+  if (!forceRefresh && tradesInFlight.has(pairCfg.market)) {
     const all = await tradesInFlight.get(pairCfg.market);
     return all.slice(0, safeLimit);
   }
+
+  const reqSeq = (tradesSeqCounter.get(pairCfg.market) || 0) + 1;
+  tradesSeqCounter.set(pairCfg.market, reqSeq);
 
   const p = (async () => {
     try {
@@ -2328,12 +2359,21 @@ async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } 
       }
 
       parsed.sort((a, b) => (b.blockHeight - a.blockHeight) || ((b.timestamp || 0) - (a.timestamp || 0)));
-      tradesCache.set(pairCfg.market, { ts: Date.now(), trades: parsed });
-      return parsed;
+      const committedSeq = tradesCommittedSeq.get(pairCfg.market) || 0;
+      if (reqSeq >= committedSeq) {
+        tradesCommittedSeq.set(pairCfg.market, reqSeq);
+        tradesCache.set(pairCfg.market, { ts: Date.now(), trades: parsed });
+        return parsed;
+      }
+      const newer = tradesCache.get(pairCfg.market);
+      return (newer && newer.trades) || parsed;
     } catch (err) {
-      return (cached && cached.trades) || [];
+      const latestCached = tradesCache.get(pairCfg.market);
+      return (latestCached && latestCached.trades) || [];
     } finally {
-      tradesInFlight.delete(pairCfg.market);
+      if (tradesInFlight.get(pairCfg.market) === p) {
+        tradesInFlight.delete(pairCfg.market);
+      }
     }
   })();
 

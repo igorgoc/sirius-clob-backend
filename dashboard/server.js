@@ -840,14 +840,20 @@ const server = http.createServer((req, res) => {
     }
     activeLogStreams++;
     let streamClosed = false;
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive',
-    });
+    try {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive',
+      });
+    } catch (e) {
+      activeLogStreams = Math.max(0, activeLogStreams - 1);
+      throw e;
+    }
 
     const node = sanitizeLogNode(parsedUrl.searchParams.get('node'));
     let lastLength = 0;
+    let lastIno = null;
 
     const interval = setInterval(() => {
       if (streamClosed) return;
@@ -857,18 +863,26 @@ const server = http.createServer((req, res) => {
       if (fs.existsSync(logFile)) {
         try {
           const stats = fs.statSync(logFile);
+          if ((lastIno !== null && stats.ino !== lastIno) || stats.size < lastLength) {
+            lastLength = 0;
+          }
+          lastIno = stats.ino;
           if (stats.size > lastLength) {
+            const readEnd = stats.size;
             const stream = fs.createReadStream(logFile, {
               start: Math.max(0, lastLength),
-              end: stats.size
+              end: readEnd
             });
             let chunk = '';
+            stream.on('error', () => {});
             stream.on('data', d => chunk += d);
             stream.on('end', () => {
               if (!streamClosed && chunk.length > 0) {
-                res.write(`data: ${JSON.stringify({ log: chunk })}\n\n`);
+                try {
+                  res.write(`data: ${JSON.stringify({ log: chunk })}\n\n`);
+                } catch (_) {}
               }
-              lastLength = stats.size;
+              lastLength = readEnd;
             });
           }
         } catch (e) {}
@@ -1592,7 +1606,7 @@ const server = http.createServer((req, res) => {
             delete body.allowWideCollar;
           }
           const result = await clobApi.placeOrder(body);
-          if (clobWsHub) {
+          if (clobWsHub && result && result.ok !== false && result.success !== false) {
             clobWsHub.broadcastMarketUpdate(body?.pair || body?.market || 'xpx_usdt', { force: true });
             if (body?.publicKey || body?.callerPublicKey) {
               clobWsHub.notifyUserEvent(body.publicKey || body.callerPublicKey, 'order_updated', { orderId: result?.orderId });
@@ -2490,7 +2504,10 @@ const server = http.createServer((req, res) => {
                 limitPrice: Number(lp),
                 bftOracle: oracle,
               });
-            } catch (_) {}
+            } catch (oracleErr) {
+              console.warn('[L1_EXCHANGE] BFT oracle check unavailable for quote:', oracleErr && oracleErr.message);
+              result.bftWarning = 'BFT oracle temporarily unavailable';
+            }
           }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));

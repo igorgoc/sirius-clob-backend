@@ -1414,5 +1414,73 @@ async function testAsync(name, fn) {
     assert.strictEqual(r1, r2, 'Unfetched block timestamp must never drift with Date.now()');
   });
 
+  await test('38. Round 4 Audit: MM uint64 overflow & non-finite quote guard + forceRefresh depth monotonicity', async () => {
+    const mm = require('./native_l1_market_maker');
+    const l1Client = require('../dashboard/testnet2_client');
+    const usdtCfg = l1.getPairConfig('xpx_usdt');
+    const { Account } = require('tsjs-xpx-chain-sdk');
+    const dummyAcc = Account.generateNewAccount(config.NETWORK_TYPE);
+
+    assert.throws(
+      () => mm.buildSignedMmQuoteTx({
+        mmAccount: dummyAcc,
+        pairCfg: usdtCfg,
+        side: 'BUY',
+        action: 'ADD',
+        targetPrice: Infinity,
+        sizeXpx: 100,
+      }),
+      /Invalid MM quote parameters/
+    );
+    assert.throws(
+      () => mm.buildSignedMmQuoteTx({
+        mmAccount: dummyAcc,
+        pairCfg: usdtCfg,
+        side: 'BUY',
+        action: 'ADD',
+        targetPrice: 0.0001,
+        sizeXpx: -50,
+      }),
+      /Invalid MM quote parameters/
+    );
+    assert.throws(
+      () => mm.buildSignedMmQuoteTx({
+        mmAccount: dummyAcc,
+        pairCfg: usdtCfg,
+        side: 'BUY',
+        action: 'ADD',
+        targetPrice: 0.0001,
+        sizeXpx: 100,
+        durationBlocks: 0,
+      }),
+      /Invalid MM offer durationBlocks/
+    );
+
+    // Regression: slow older depth fetch must NOT overwrite a newer forceRefresh fetch!
+    const origFailover = l1Client.withNodeFailover;
+    let callCount = 0;
+    let releaseSlow = null;
+    try {
+      l1Client.withNodeFailover = async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          await new Promise((r) => { releaseSlow = r; });
+          return { currentHeight: 100, rawSellDtos: [], rawBuyDtos: [] };
+        }
+        return { currentHeight: 205, rawSellDtos: [], rawBuyDtos: [] };
+      };
+      const slowReq = l1.getL1MarketDepth('xpx_usdt', { forceRefresh: true });
+      await new Promise((r) => setTimeout(r, 10));
+      const fastReq = l1.getL1MarketDepth('xpx_usdt', { forceRefresh: true });
+      const fastRes = await fastReq;
+      assert.strictEqual(fastRes.block_height, 205, 'Newer forceRefresh must bypass older in-flight fetch');
+      if (releaseSlow) releaseSlow();
+      const slowRes = await slowReq;
+      assert.strictEqual(slowRes.block_height, 205, 'Older slow fetch must return newer committed snapshot instead of regressing cache');
+    } finally {
+      l1Client.withNodeFailover = origFailover;
+    }
+  });
+
   console.log(`\n🎉 Native Sirius L1 Exchange Suite: ${passed} tests passed.\n`);
 })();

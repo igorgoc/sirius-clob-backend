@@ -67,8 +67,14 @@ const mmTelemetry = {
   lastActions: [],
 };
 
+const MAX_UINT64 = (1n << 64n) - 1n;
+let mmStepInFlight = false;
+
 function uint64FromBigInt(bi) {
   const v = BigInt(bi);
+  if (v < 0n || v > MAX_UINT64) {
+    throw new Error(`uint64 out of range: ${v.toString()}`);
+  }
   return new UInt64([Number(v & 0xffffffffn), Number((v >> 32n) & 0xffffffffn)]);
 }
 
@@ -183,10 +189,22 @@ function buildSignedMmQuoteTx({
 }) {
   const normSide = String(side || '').toUpperCase();
   const catapultType = normSide === 'BUY' ? ExchangeOfferType.SELL_OFFER : ExchangeOfferType.BUY_OFFER;
-  const xpxAtomic = BigInt(Math.max(1_000_000, Math.round(Number(sizeXpx) * Math.pow(10, pairCfg.baseDecimals))));
-  const quoteAtomic = BigInt(
-    Math.max(1, Math.round(Number(sizeXpx) * Number(targetPrice) * Math.pow(10, pairCfg.quoteDecimals)))
-  );
+  const numSize = Number(sizeXpx);
+  const numPrice = Number(targetPrice);
+  const numDur = Number(durationBlocks);
+  if (!Number.isFinite(numSize) || numSize <= 0 || !Number.isFinite(numPrice) || numPrice <= 0) {
+    throw new Error(`Invalid MM quote parameters (sizeXpx=${sizeXpx}, targetPrice=${targetPrice})`);
+  }
+  if (!Number.isFinite(numDur) || numDur <= 0) {
+    throw new Error(`Invalid MM offer durationBlocks: ${durationBlocks}`);
+  }
+  const rawXpx = Math.max(1_000_000, Math.round(numSize * Math.pow(10, pairCfg.baseDecimals)));
+  const rawQuote = Math.max(1, Math.round(numSize * numPrice * Math.pow(10, pairCfg.quoteDecimals)));
+  if (!Number.isFinite(rawXpx) || !Number.isFinite(rawQuote)) {
+    throw new Error(`MM atomic quote overflow (sizeXpx=${numSize}, targetPrice=${numPrice})`);
+  }
+  const xpxAtomic = BigInt(rawXpx);
+  const quoteAtomic = BigInt(rawQuote);
 
   const deadline = Deadline.create();
   const addTx = AddExchangeOfferTransaction.create(
@@ -252,18 +270,30 @@ async function runMarketMakerStep(options = {}) {
   // F-11: Default xpx_bnb size >= 1000 XPX to prevent micro-BNB quantization error (>150 micro-BNB)
   const sizeByPair = options.sizeByPair || { xpx_usdt: 250, xpx_bnb: 1000 };
   const dryRun = Boolean(options.dryRun);
+  if (!dryRun && mmStepInFlight) {
+    return { ok: true, skipped: true, reason: 'MM_STEP_ALREADY_IN_FLIGHT', results: [], telemetry: getMarketMakerStatus() };
+  }
+  if (!dryRun) mmStepInFlight = true;
 
   const stepResults = [];
   mmTelemetry.totalSteps += 1;
   mmTelemetry.lastRunAt = Date.now();
 
+  try {
   // Fetch current active L1 offers for our MM account
   const acctOffers = await nativeL1.getAccountL1Offers(mmAccount.publicKey);
 
   for (const pair of pairs) {
     const pairCfg = nativeL1.getPairConfig(pair);
     const bftOracle = options.overrideOracle?.[pair] || (await bftServices.getVerifiedBftOraclePrice(pair));
-    mmTelemetry.lastOracleFairPrices[pair] = bftOracle.markPrice;
+    const oracleMark = Number(bftOracle?.markPrice);
+    if (!bftOracle || !Number.isFinite(oracleMark) || oracleMark <= 0) {
+      for (const side of sides) {
+        stepResults.push({ pair, side, action: 'SKIP', reason: 'INVALID_FAIR_PRICE', gasSpentXpx: 0 });
+      }
+      continue;
+    }
+    mmTelemetry.lastOracleFairPrices[pair] = oracleMark;
 
     for (const side of sides) {
       // F-06: Skip side while a previous re-quote tx is still in-flight (prevents duplicate broadcast storms)
@@ -410,6 +440,9 @@ async function runMarketMakerStep(options = {}) {
     results: stepResults,
     telemetry: getMarketMakerStatus(),
   };
+  } finally {
+    if (!dryRun) mmStepInFlight = false;
+  }
 }
 
 function getMarketMakerStatus() {

@@ -145,7 +145,7 @@ async function fetchPancakeSwapPriceInternal(now, reqSeq = ++oracleFetchSeqCount
         const liqUsd = resDex.pair.liquidity ? Number(resDex.pair.liquidity.usd) : NaN;
         const vol24h = resDex.pair.volume ? Number(resDex.pair.volume.h24) : 0;
         const chg24h = resDex.pair.priceChange ? Number(resDex.pair.priceChange.h24) : 0;
-        const impliedBnbUsd = parsedUsd / priceBnbPerXpx;
+        const impliedBnbUsd = priceBnbPerXpx > 0 ? (parsedUsd / priceBnbPerXpx) : 0;
         const guarded = applyOracleJumpGuard({
           ok: true,
           source: 'PancakeSwap V2 (BSC On-Chain + DexScreener)',
@@ -163,9 +163,7 @@ async function fetchPancakeSwapPriceInternal(now, reqSeq = ++oracleFetchSeqCount
           stale: false,
           timestamp: now
         });
-        cachedPancakeOracle = guarded;
-        if (!guarded.spikeRejected) lastPancakeOracleFetch = now;
-        return cachedPancakeOracle;
+        return commitOracleCache(reqSeq, now, guarded);
       }
     } catch (_) {}
 
@@ -237,7 +235,7 @@ async function fetchPancakeSwapPriceInternal(now, reqSeq = ++oracleFetchSeqCount
       return { ...cachedPancakeOracle, stale: true };
     }
 
-    cachedPancakeOracle = {
+    const staticFallback = {
       ok: true,
       source: 'Static Baseline (Fallback)',
       pairAddress: PAIR_ADDRESS,
@@ -252,8 +250,12 @@ async function fetchPancakeSwapPriceInternal(now, reqSeq = ++oracleFetchSeqCount
       stale: true,
       timestamp: now
     };
-    lastPancakeOracleFetch = now;
-    return cachedPancakeOracle;
+    if (reqSeq >= latestCommittedOracleSeq && !cachedPancakeOracle) {
+      latestCommittedOracleSeq = reqSeq;
+      cachedPancakeOracle = staticFallback;
+      if (now >= lastPancakeOracleFetch) lastPancakeOracleFetch = now;
+    }
+    return cachedPancakeOracle || staticFallback;
   }
 }
 
