@@ -1550,6 +1550,15 @@ async function main() {
     }
   });
 
+  await test('P1-5: clob_api.normalizeKey rejects missing/short keys with 400 instead of falling back to ALICE', () => {
+    assert.throws(() => clobApi.normalizeKey(undefined), (err) => err && err.statusCode === 400);
+    assert.throws(() => clobApi.normalizeKey(''), (err) => err && err.statusCode === 400);
+    assert.throws(() => clobApi.normalizeKey('short_key'), (err) => err && err.statusCode === 400);
+    assert.throws(() => clobApi.getOpenOrders('short_key'), (err) => err && err.statusCode === 400);
+    const valid = 'A'.repeat(64);
+    assert.strictEqual(clobApi.normalizeKey(valid), valid.toLowerCase());
+  });
+
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
 
   if (failed > 0 || process.exitCode) {

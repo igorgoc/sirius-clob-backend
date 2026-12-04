@@ -1905,12 +1905,33 @@ function saveBalances(balances, onlyKeys = null) {
 }
 
 function normalizeKey(pubKey) {
-  if (!pubKey || typeof pubKey !== 'string') return ALICE_KEY_HEX;
+  if (!pubKey || typeof pubKey !== 'string') {
+    const err = new Error('Invalid or missing public key');
+    err.statusCode = 400;
+    throw err;
+  }
   const clean = pubKey.trim().toLowerCase().replace(/-/g, '');
   if (clean.includes('xbd4snfylgnl4ashgt4x4nhcyg5gcjjuwqi4kf4v') || clean.includes('vbd4snfylgnl4ashgt4x4nhcyg5gcjjuwqsnsjcp')) {
     return 'fb5ec2ab272bb2615257a6189b41083edbeb5afee32a679a211c86d53daee0a5';
   }
-  return clean.length >= 40 ? clean : ALICE_KEY_HEX;
+  if (clean.length < 40) {
+    const err = new Error(`Invalid public key or address: expected >= 40 characters, got ${clean.length}`);
+    err.statusCode = 400;
+    throw err;
+  }
+  return clean;
+}
+
+function tryNormalizeKey(pubKey) {
+  try {
+    return normalizeKey(pubKey);
+  } catch (_) {
+    return '';
+  }
+}
+
+function getAccountLockKey(pubKey) {
+  return tryNormalizeKey(pubKey) || 'global';
 }
 
 function getDriveBalances(publicKey) {
@@ -3392,7 +3413,7 @@ function isMainnetNonCustodialOnly() {
  * Handle Order Placement from Web Wallet (serialized per callerKey via withAccountLock)
  */
 async function placeOrder(orderReq) {
-  const lockKey = normalizeKey((orderReq && (orderReq.publicKey || orderReq.callerPublicKey)) || 'global');
+  const lockKey = getAccountLockKey(orderReq && (orderReq.publicKey || orderReq.callerPublicKey));
   return withAccountLock(lockKey, () => _placeOrderUnlocked(orderReq));
 }
 
@@ -4395,7 +4416,7 @@ async function _placeOrderUnlocked(orderReq) {
  * Handle Order Cancellation (serialized per callerKey via withAccountLock)
  */
 async function cancelOrder(cancelReq) {
-  const lockKey = normalizeKey((cancelReq && (cancelReq.publicKey || cancelReq.callerPublicKey)) || 'global');
+  const lockKey = getAccountLockKey(cancelReq && (cancelReq.publicKey || cancelReq.callerPublicKey));
   return withAccountLock(lockKey, () => _cancelOrderUnlocked(cancelReq));
 }
 
@@ -4480,7 +4501,7 @@ async function _cancelOrderUnlocked(cancelReq) {
  * Handle Batch Order Cancellation (OP_BATCH_CANCEL = 7, serialized per callerKey)
  */
 async function batchCancelOrders(batchReq) {
-  const lockKey = normalizeKey((batchReq && (batchReq.publicKey || batchReq.callerPublicKey)) || 'global');
+  const lockKey = getAccountLockKey(batchReq && (batchReq.publicKey || batchReq.callerPublicKey));
   return withAccountLock(lockKey, () => _batchCancelOrdersUnlocked(batchReq));
 }
 
@@ -4556,7 +4577,7 @@ async function _batchCancelOrdersUnlocked(batchReq) {
  * Handle Cancel All Orders (OP_CANCEL_ALL = 6, serialized per callerKey)
  */
 async function cancelAllOrders(cancelAllReq) {
-  const lockKey = normalizeKey((cancelAllReq && (cancelAllReq.publicKey || cancelAllReq.callerPublicKey)) || 'global');
+  const lockKey = getAccountLockKey(cancelAllReq && (cancelAllReq.publicKey || cancelAllReq.callerPublicKey));
   return withAccountLock(lockKey, () => _cancelAllOrdersUnlocked(cancelAllReq));
 }
 
@@ -5043,7 +5064,7 @@ async function recoverPendingWithdrawals() {
   for (const [key, record] of withdrawals.entries()) {
     if (record.status === 'debited') {
       const res = await withAccountLock(
-        normalizeKey(record.callerKey || 'global'),
+        getAccountLockKey(record.callerKey),
         () => resumeBroadcastAndConfirm(record, { waitForConfirmation: true })
       );
       recovered.push(res);
@@ -5069,7 +5090,7 @@ async function recoverPendingWithdrawals() {
  * Serialized per callerKey via withAccountLock to eliminate concurrent withdrawal races.
  */
 async function withdrawTokens(withdrawReq) {
-  const lockKey = normalizeKey((withdrawReq && (withdrawReq.publicKey || withdrawReq.callerPublicKey)) || 'global');
+  const lockKey = getAccountLockKey(withdrawReq && (withdrawReq.publicKey || withdrawReq.callerPublicKey));
   return withAccountLock(lockKey, () => _withdrawTokensUnlocked(withdrawReq));
 }
 
@@ -5086,7 +5107,7 @@ function getVerifiedVaultDepositedBalance(callerKey, mosaicId) {
 
   let totalDeposited = 0n;
   for (const dep of processedDeposits.values()) {
-    const depKey = normalizeKey(dep.senderPublicKey || dep.callerKey || '').toLowerCase();
+    const depKey = tryNormalizeKey(dep.senderPublicKey || dep.callerKey).toLowerCase();
     const depAddr = (dep.senderAddress || '').replace(/[- ]/g, '').toUpperCase();
     if (depKey !== normKey && (!senderAddr || depAddr !== senderAddr)) continue;
 
@@ -5102,7 +5123,7 @@ function getVerifiedVaultDepositedBalance(callerKey, mosaicId) {
 
   let totalWithdrawn = 0n;
   for (const w of withdrawals.values()) {
-    const wKey = normalizeKey(w.callerKey || '').toLowerCase();
+    const wKey = tryNormalizeKey(w.callerKey).toLowerCase();
     if (wKey !== normKey) continue;
     if (w.status === 'failed') continue;
 
@@ -5679,7 +5700,7 @@ async function _emergencyUnlockUnlocked(req, callerKey) {
  */
 async function cosignTradingAccountWithdrawal(reqBody) {
   checkAndEnforceCircuitBreaker('Trading Account Withdrawal', { isNonCustodialTradingAccount: true });
-  const lockKey = normalizeKey((reqBody && (reqBody.callerPublicKey || reqBody.publicKey)) || 'global');
+  const lockKey = getAccountLockKey(reqBody && (reqBody.callerPublicKey || reqBody.publicKey));
   return withAccountLock(lockKey, async () => {
     const getLocks = (ownerPk) => {
       const local = loadBalances()[normalizeKey(ownerPk).toLowerCase()] || {};
@@ -5803,4 +5824,5 @@ module.exports = {
   getWithdrawalFee,
   withAccountLock,
   _placeOrderUnlocked,
+  normalizeKey,
 };

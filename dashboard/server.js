@@ -1832,9 +1832,14 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/clob/orders/open' && req.method === 'GET') {
     const publicKey = parsedUrl.searchParams.get('publicKey') || parsedUrl.searchParams.get('key');
     const pair = parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market');
-    const orders = clobApi.getOpenOrders(publicKey, pair);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, orders }));
+    try {
+      const orders = clobApi.getOpenOrders(publicKey, pair);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, orders }));
+    } catch (err) {
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: err.message }));
+    }
     return;
   }
 
