@@ -394,13 +394,17 @@ function getOrInitVaultAccount() {
     return Account.createFromPrivateKey(process.env.SIRIUS_VAULT_PRIVATE_KEY.trim(), config.NETWORK_TYPE, 1);
   }
 
-  if (fs.existsSync(config.VAULT_KEY_FILE)) {
+  if (config.NETWORK_TYPE === 168 && fs.existsSync(config.VAULT_KEY_FILE)) {
     const raw = fs.readFileSync(config.VAULT_KEY_FILE, 'utf8');
     const data = JSON.parse(raw);
     if (!data || !data.privateKey || !/^[0-9a-fA-F]{64}$/.test(data.privateKey)) {
       throw new Error(`CRITICAL: Vault key file ${config.VAULT_KEY_FILE} exists but is malformed. Refusing to overwrite.`);
     }
     return Account.createFromPrivateKey(data.privateKey, config.NETWORK_TYPE, 1);
+  }
+
+  if (config.NETWORK_TYPE === 184) {
+    throw new Error('CRITICAL: SIRIUS_VAULT_PRIVATE_KEY env var is required on Sirius Mainnet (184); refusing to load or generate local cluster keyfiles.');
   }
 
   // Generate fresh vault account ONLY if no vault_account.json exists and not configured via env
@@ -426,12 +430,15 @@ function getOrInitTreasuryAccount() {
     return Account.createFromPrivateKey(process.env.SIRIUS_TREASURY_PRIVATE_KEY.trim(), config.NETWORK_TYPE, 1);
   }
 
-  const treasuryFile = config.TREASURY_KEY_FILE || path.join(config.STATE_DIR, 'treasury_account.json');
-  if (fs.existsSync(treasuryFile)) {
-    const raw = fs.readFileSync(treasuryFile, 'utf8');
-    const data = JSON.parse(raw);
-    if (data && data.privateKey && /^[0-9a-fA-F]{64}$/.test(data.privateKey)) {
-      return Account.createFromPrivateKey(data.privateKey, config.NETWORK_TYPE, 1);
+  // Local cluster/treasury_account.json fallback is strictly Testnet 2 only (never load on Mainnet 184!)
+  if (config.NETWORK_TYPE === 168) {
+    const treasuryFile = config.TREASURY_KEY_FILE || path.join(config.STATE_DIR, 'treasury_account.json');
+    if (fs.existsSync(treasuryFile)) {
+      const raw = fs.readFileSync(treasuryFile, 'utf8');
+      const data = JSON.parse(raw);
+      if (data && data.privateKey && /^[0-9a-fA-F]{64}$/.test(data.privateKey)) {
+        return Account.createFromPrivateKey(data.privateKey, config.NETWORK_TYPE, 1);
+      }
     }
   }
   return null;
@@ -445,12 +452,15 @@ function getOrInitFeeCollectorAccount() {
     return Account.createFromPrivateKey(process.env.SIRIUS_FEE_COLLECTOR_PRIVATE_KEY.trim(), config.NETWORK_TYPE, 1);
   }
 
-  const feeFile = config.FEE_COLLECTOR_FILE || path.join(config.STATE_DIR, 'fee_collector_account.json');
-  if (fs.existsSync(feeFile)) {
-    const raw = fs.readFileSync(feeFile, 'utf8');
-    const data = JSON.parse(raw);
-    if (data && data.privateKey && /^[0-9a-fA-F]{64}$/.test(data.privateKey)) {
-      return Account.createFromPrivateKey(data.privateKey, config.NETWORK_TYPE, 1);
+  // Local cluster/fee_collector_account.json fallback is strictly Testnet 2 only (never load on Mainnet 184!)
+  if (config.NETWORK_TYPE === 168) {
+    const feeFile = config.FEE_COLLECTOR_FILE || path.join(config.STATE_DIR, 'fee_collector_account.json');
+    if (fs.existsSync(feeFile)) {
+      const raw = fs.readFileSync(feeFile, 'utf8');
+      const data = JSON.parse(raw);
+      if (data && data.privateKey && /^[0-9a-fA-F]{64}$/.test(data.privateKey)) {
+        return Account.createFromPrivateKey(data.privateKey, config.NETWORK_TYPE, 1);
+      }
     }
   }
   return null;

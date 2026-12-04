@@ -8,6 +8,7 @@
 const fs = require('fs');
 const path = require('path');
 const { WebSocketServer, WebSocket } = require('ws');
+const testnet2Config = require('./testnet2_config');
 
 const VALID_MARKETS = new Set(['xpx_usdt', 'xpx_bnb', 'bnb_usdt']);
 const MAX_WS_CLIENTS = Math.max(20, Number(process.env.CLOB_MAX_WS_CLIENTS || 250));
@@ -87,9 +88,12 @@ function attachClobWebSocketHub(httpServer, { clusterDir, clobApi, nativeL1Excha
         return parsed;
       }
     } catch (_) {}
+    const baseHex = testnet2Config.XPX_MOSAIC_ID ? `0x${testnet2Config.XPX_MOSAIC_ID}` : '0x0DC67FBE1CAD29E3';
+    const quoteRaw = market === 'xpx_bnb' ? testnet2Config.BNB_MOSAIC_ID : testnet2Config.USDT_MOSAIC_ID;
+    const quoteHex = quoteRaw ? `0x${quoteRaw}` : '';
     return {
-      base_mosaic_hex: '0x0DC67FBE1CAD29E3',
-      quote_mosaic_hex: market === 'xpx_bnb' ? '0x1E5C5FADEC7B34DD' : '0x10112CBA1E7B9037',
+      base_mosaic_hex: baseHex,
+      quote_mosaic_hex: quoteHex,
       best_bid: null,
       best_ask: null,
       bids: [],

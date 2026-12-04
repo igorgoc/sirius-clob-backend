@@ -621,5 +621,158 @@ function createTempDb() {
     }
   });
 
+  await test('16. 1-Server Capped Hot-Float Watchtower circulating-supply math & fail-closed RPC', async () => {
+    bridge.setBridgeCircuitBreaker(false);
+    const db = createTempDb();
+    const iface = new ethers.Interface(bridge.BRIDGE_ABI.vaultAbi);
+
+    const makeMockProvider = (usdtAtomic, bnbAtomic) => ({
+      call: async (tx) => {
+        const parsed = iface.parseTransaction({ data: tx.data });
+        const tokAddr = String(parsed.args[0] || '').toLowerCase();
+        const isBnb = tokAddr === ethers.ZeroAddress.toLowerCase();
+        const amtAtomic = isBnb ? bnbAtomic : usdtAtomic;
+        const amtWei = amtAtomic * bridge.BSC_TO_SIRIUS_SCALE;
+        return iface.encodeFunctionResult('getReserveSnapshot', [
+          amtWei,
+          0n,
+          amtWei,
+          amtAtomic,
+          ethers.parseEther('5000'),
+          false,
+        ]);
+      },
+    });
+
+    // (a) Day-1 pre-minted unissued float: totalSupply = 1000 USDT & 2 BNB all sitting in hot-float, 0 in BSC vault
+    //     => userCirculating = 0 => 100% Backed, NO false circuit-breaker trip!
+    const day1 = await watchtower.runReservesAudit({
+      overrideConfig: baseCfg,
+      overrideBscProvider: makeMockProvider(0n, 0n),
+      overrideSiriusSupply: { USDT: 1_000_000_000n, BNB: 2_000_000n },
+      overrideSiriusInventory: { USDT: 1_000_000_000n, BNB: 2_000_000n },
+      autoPauseOnDeficit: true,
+      customDb: db,
+    });
+    assert.strictEqual(day1.allSolvent, true);
+    assert.strictEqual(day1.assets.USDT.siriusTotalSupplyFloat, 1000);
+    assert.strictEqual(day1.assets.USDT.siriusBridgeInventoryFloat, 1000);
+    assert.strictEqual(day1.assets.USDT.siriusCirculatingFloat, 0);
+    assert.strictEqual(bridge.getBridgeCircuitBreakerStatus().tripped, false);
+
+    // (b) User deposits 100 USDT on BSC; hot-float delivers 100 USDT to user
+    //     => totalSupply = 1000, hotFloat = 900, userCirculating = 100, bscReserve = 100 => 100% Backed!
+    const afterDep = await watchtower.runReservesAudit({
+      overrideConfig: baseCfg,
+      overrideBscProvider: makeMockProvider(100_000_000n, 0n),
+      overrideSiriusSupply: { USDT: 1_000_000_000n, BNB: 2_000_000n },
+      overrideSiriusInventory: { USDT: 900_000_000n, BNB: 2_000_000n },
+      autoPauseOnDeficit: true,
+      customDb: db,
+    });
+    assert.strictEqual(afterDep.allSolvent, true);
+    assert.strictEqual(afterDep.assets.USDT.siriusCirculatingFloat, 100);
+    assert.strictEqual(afterDep.assets.USDT.coveragePct, 100);
+    assert.strictEqual(bridge.getBridgeCircuitBreakerStatus().tripped, false);
+
+    // (c) Attacker steals 1 micro-unit (0.000001 USDT) from hot-float (inventory drops to 899.999999)
+    //     => userCirculating = 100.000001 > bscReserve 100.000000 => IMMEDIATE DEFICIT_ALERT + breaker trip!
+    const stolen = await watchtower.runReservesAudit({
+      overrideConfig: baseCfg,
+      overrideBscProvider: makeMockProvider(100_000_000n, 0n),
+      overrideSiriusSupply: { USDT: 1_000_000_000n, BNB: 2_000_000n },
+      overrideSiriusInventory: { USDT: 899_999_999n, BNB: 2_000_000n },
+      autoPauseOnDeficit: true,
+      customDb: db,
+    });
+    assert.strictEqual(stolen.allSolvent, false);
+    assert.strictEqual(stolen.assets.USDT.status, 'DEFICIT_ALERT');
+    assert.strictEqual(stolen.assets.USDT.surplusAtomic, '-1');
+    assert.strictEqual(bridge.getBridgeCircuitBreakerStatus().tripped, true);
+
+    // (d) fetchSiriusAccountMosaicBalances: 404 => 0n, valid mosaics => exact BigInt, bad DTO => null
+    const zero404 = await watchtower.fetchSiriusAccountMosaicBalances(
+      VALID_TESTNET_SIRIUS,
+      ['4430AEFEF7E15D0C'],
+      { __notFound: true }
+    );
+    assert.strictEqual(zero404['4430AEFEF7E15D0C'], 0n);
+
+    const parsedBal = await watchtower.fetchSiriusAccountMosaicBalances(
+      VALID_TESTNET_SIRIUS,
+      ['4430AEFEF7E15D0C', '3CC1D3CE7447B6F9'],
+      {
+        account: {
+          mosaics: [
+            { id: '4430AEFEF7E15D0C', amount: [500_000_000, 0] },
+            { id: [0x7447b6f9, 0x3cc1d3ce], amount: '1250000' },
+          ],
+        },
+      }
+    );
+    assert.strictEqual(parsedBal['4430AEFEF7E15D0C'], 500_000_000n);
+    assert.strictEqual(parsedBal['3CC1D3CE7447B6F9'], 1_250_000n);
+
+    // u64DtoToBigInt rejects out-of-range 32-bit limbs
+    assert.strictEqual(watchtower.u64DtoToBigInt([0x1_0000_0000, 0]), null);
+    assert.strictEqual(watchtower.u64DtoToBigInt([0, 0x1_0000_0000]), null);
+
+    bridge.setBridgeCircuitBreaker(false);
+    db.close();
+  });
+
+  await test('17. Mainnet bridge config rejects placeholder/Testnet mosaics and requires explicit real mosaics', () => {
+    const { execFileSync } = require('child_process');
+    const runCfgCheck = (extraEnv) => {
+      const out = execFileSync(
+        process.execPath,
+        [
+          '-e',
+          'const b = require("./dashboard/bsc_bridge_quorum"); const c = b.getActiveBridgeConfig(); console.log(JSON.stringify({ isMainnet: c.isMainnet, ready: c.ready, mainnetMosaicsConfigured: c.mainnetMosaicsConfigured, bscChainId: c.bscChainId }));',
+        ],
+        {
+          cwd: path.resolve(__dirname, '..'),
+          env: {
+            ...process.env,
+            SIRIUS_NETWORK: 'mainnet',
+            SIRIUS_NETWORK_TYPE: '184',
+            BSC_MAINNET_BRIDGE_ENABLED: 'true',
+            BSC_MAINNET_VAULT_ADDRESS: '0x1111111111111111111111111111111111111111',
+            BSC_MAINNET_FACTORY_ADDRESS: '0x2222222222222222222222222222222222222222',
+            BSC_MAINNET_USDT_CONTRACT: '0x55d398326f99059fF775485246999027B3197955',
+            BSC_MAINNET_RPC_URLS: 'https://bsc-dataseed.binance.org',
+            SIRIUS_MAINNET_BRIDGE_ADDRESS: 'XAEKLE3WB6XJLFW75JGJJ7Y3DVQWCWX775NQNWPP',
+            ...extraEnv,
+          },
+          encoding: 'utf8',
+        }
+      ).trim();
+      return JSON.parse(out.split('\n').pop());
+    };
+
+    // Placeholder Mainnet mosaics (default 7525381A171D1E44 / 1E5C5FADEC7B34DD) MUST keep ready=false!
+    const withPlaceholders = runCfgCheck({ SIRIUS_USDT_MOSAIC_ID: '', SIRIUS_BNB_MOSAIC_ID: '' });
+    assert.strictEqual(withPlaceholders.isMainnet, true);
+    assert.strictEqual(withPlaceholders.bscChainId, 56);
+    assert.strictEqual(withPlaceholders.mainnetMosaicsConfigured, false);
+    assert.strictEqual(withPlaceholders.ready, false);
+
+    // Testnet mosaics explicitly passed on Mainnet MUST STILL keep ready=false!
+    const withTestnetMosaics = runCfgCheck({
+      SIRIUS_USDT_MOSAIC_ID: '4430AEFEF7E15D0C',
+      SIRIUS_BNB_MOSAIC_ID: '3CC1D3CE7447B6F9',
+    });
+    assert.strictEqual(withTestnetMosaics.mainnetMosaicsConfigured, false);
+    assert.strictEqual(withTestnetMosaics.ready, false);
+
+    // Real newly minted 16-hex Mainnet mosaics flip mainnetMosaicsConfigured=true & ready=true!
+    const withRealMainnetMosaics = runCfgCheck({
+      SIRIUS_USDT_MOSAIC_ID: 'AABBCCDDEEFF0011',
+      SIRIUS_BNB_MOSAIC_ID: '1122334455667788',
+    });
+    assert.strictEqual(withRealMainnetMosaics.mainnetMosaicsConfigured, true);
+    assert.strictEqual(withRealMainnetMosaics.ready, true);
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();

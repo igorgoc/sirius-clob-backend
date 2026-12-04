@@ -1,0 +1,192 @@
+/**
+ * Round 6 Pre-Mainnet Switch Isolation & Zero-Testnet-Leak Regression Suite
+ *
+ * Verifies that flipping SIRIUS_NETWORK=mainnet (184) with ZERO Mainnet keys or
+ * bridge env vars leaks ZERO Testnet addresses, mosaics, chainIds, explorers,
+ * faucets, or local cluster/*.json Testnet keypairs across backend & frontend.
+ */
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
+const ROOT = path.resolve(__dirname, '..');
+const FE_CLOB_DIR = path.resolve(ROOT, '../web-wallet-exchange/src/modules/services/submodule/clob');
+
+let passed = 0;
+function test(name, fn) {
+  try {
+    fn();
+    passed += 1;
+    console.log(`  ✅ ${name}`);
+  } catch (err) {
+    console.error(`  ❌ ${name}:`, err.message);
+    process.exitCode = 1;
+    throw err;
+  }
+}
+
+console.log('\n🛡️  Running Pre-Mainnet Switch Isolation & Zero-Testnet-Leak Suite...\n');
+
+test('1. Pure Mainnet boot (SIRIUS_NETWORK=mainnet, no Mainnet keys) leaks ZERO Testnet config/keys/addresses', () => {
+  const tmpDb = path.join(os.tmpdir(), `clob_mainnet_isolation_${Date.now()}.db`);
+  try {
+    const script = `
+      const cfg = require('./dashboard/testnet2_config');
+      const l1Client = require('./dashboard/testnet2_client');
+      const bft = require('./dashboard/bft_l1_services');
+      const bridge = require('./dashboard/bsc_bridge_quorum');
+      const swap = require('./dashboard/swap_api');
+      const dbMod = require('./dashboard/clob_db');
+
+      let vaultErr = null;
+      try { l1Client.getOrInitVaultAccount(); } catch (e) { vaultErr = e.message; }
+
+      const db = dbMod.getDb(${JSON.stringify(tmpDb)});
+      const row = dbMod.upsertBridgeTransfer({
+        transferId: 'IN:56:1:0x' + 'a'.repeat(16),
+        direction: 'BSC_TO_SIRIUS',
+        token: 'USDT',
+        amountAtomic: '10000000',
+        amountWei: '10000000000000000000',
+        sourceTxHash: '0x' + 'a'.repeat(64),
+        destAddress: 'XAEKLE3WB6XJLFW75JGJJ7Y3DVQWCWX775NQNWPP',
+        status: 'DETECTED',
+      }, db);
+      db.close();
+
+      console.log(JSON.stringify({
+        cfg: {
+          NETWORK_ENV: cfg.NETWORK_ENV,
+          NETWORK_TYPE: cfg.NETWORK_TYPE,
+          FAUCET_ENABLED: cfg.FAUCET_ENABLED,
+          NODE_URL: cfg.NODE_URL,
+          EXPLORER_BASE_URL: cfg.EXPLORER_BASE_URL,
+          XPX_MOSAIC_ID: cfg.XPX_MOSAIC_ID,
+          VAULT_ADDRESS: cfg.VAULT_ADDRESS,
+          TREASURY_ADDRESS: cfg.TREASURY_ADDRESS,
+          SUPERCONTRACT_ADDRESS: cfg.SUPERCONTRACT_ADDRESS,
+          FEE_COLLECTOR_ADDRESS: cfg.FEE_COLLECTOR_ADDRESS,
+        },
+        vaultErr,
+        treasuryAcc: l1Client.getOrInitTreasuryAccount(),
+        feeCollectorAcc: l1Client.getOrInitFeeCollectorAccount(),
+        gasless: bft.getGaslessSponsorInfo(),
+        bridgeCfg: bridge.getActiveBridgeConfig(),
+        swapDepositUsdt: swap.getDepositInfo('usdt'),
+        swapDepositBnb: swap.getDepositInfo('bnb'),
+        swapActiveUser: swap.getActiveUserAccount(),
+        dbNetworkEnv: row.network_env,
+      }));
+    `;
+
+    const cleanEnv = { ...process.env };
+    for (const k of Object.keys(cleanEnv)) {
+      if (
+        k.startsWith('SIRIUS_') ||
+        k.startsWith('BSC_') ||
+        k.startsWith('TESTNET_') ||
+        k.startsWith('BRIDGE_')
+      ) {
+        delete cleanEnv[k];
+      }
+    }
+    cleanEnv.SIRIUS_NETWORK = 'mainnet';
+    cleanEnv.SIRIUS_NETWORK_TYPE = '184';
+
+    const out = execFileSync(process.execPath, ['-e', script], {
+      cwd: ROOT,
+      env: cleanEnv,
+      encoding: 'utf8',
+    });
+    const lastLine = out.trim().split('\n').pop();
+    const res = JSON.parse(lastLine);
+
+    // Core config assertions
+    assert.strictEqual(res.cfg.NETWORK_ENV, 'mainnet');
+    assert.strictEqual(res.cfg.NETWORK_TYPE, 184);
+    assert.strictEqual(res.cfg.FAUCET_ENABLED, false);
+    assert.ok(!res.cfg.NODE_URL.includes('testnet'), 'Mainnet NODE_URL must not reference testnet');
+    assert.strictEqual(res.cfg.EXPLORER_BASE_URL, 'https://explorer.xpxsirius.io/#');
+    assert.strictEqual(res.cfg.XPX_MOSAIC_ID, '402B2F579FAEBC59');
+    assert.strictEqual(res.cfg.VAULT_ADDRESS, '');
+    assert.strictEqual(res.cfg.TREASURY_ADDRESS, '');
+    assert.ok(res.cfg.SUPERCONTRACT_ADDRESS.startsWith('X'));
+    assert.ok(res.cfg.FEE_COLLECTOR_ADDRESS.startsWith('X'));
+
+    // Zero local Testnet cluster/*.json key leakage on Mainnet
+    assert.ok(res.vaultErr && res.vaultErr.includes('SIRIUS_VAULT_PRIVATE_KEY'), 'Vault must fail closed on Mainnet without env key');
+    assert.strictEqual(res.treasuryAcc, null, 'Treasury must NOT load cluster/treasury_account.json on Mainnet');
+    assert.strictEqual(res.feeCollectorAcc, null, 'FeeCollector must NOT load cluster/fee_collector_account.json on Mainnet');
+    assert.strictEqual(res.gasless.enabled, false, 'Gasless sponsor must be disabled on Mainnet without explicit env key');
+    assert.strictEqual(res.gasless.sponsorAddress, null);
+
+    // Bridge config fail-closed on Mainnet
+    assert.strictEqual(res.bridgeCfg.isMainnet, true);
+    assert.strictEqual(res.bridgeCfg.bscChainId, 56);
+    assert.strictEqual(res.bridgeCfg.siriusPrefix, 'X');
+    assert.strictEqual(res.bridgeCfg.ready, false);
+    assert.strictEqual(res.bridgeCfg.mainnetMosaicsConfigured, false);
+    assert.deepStrictEqual(res.bridgeCfg.bscRpcUrls, []);
+    assert.strictEqual(res.bridgeCfg.vaultAddress, '');
+    assert.strictEqual(res.bridgeCfg.factoryAddress, '');
+
+    // Legacy swap_api zero Testnet leaks
+    assert.strictEqual(res.swapDepositUsdt.chainId, 56, 'swap_api deposit chainId must be 56 on Mainnet');
+    assert.strictEqual(res.swapDepositBnb.chainId, 56, 'swap_api BNB deposit chainId must be 56 on Mainnet');
+    assert.ok(!String(res.swapDepositUsdt.qrData || '').includes('@97'), 'qrData must never contain @97 on Mainnet');
+    assert.strictEqual(res.swapActiveUser, '', 'swap_api active user must NOT default to Testnet V... address on Mainnet');
+
+    // SQLite default networkEnv must be 'mainnet'
+    assert.strictEqual(res.dbNetworkEnv, 'mainnet', 'clob_db default networkEnv must be mainnet on Mainnet');
+  } finally {
+    for (const suffix of ['', '-wal', '-shm']) {
+      try { fs.unlinkSync(tmpDb + suffix); } catch (_) {}
+    }
+  }
+});
+
+test('2. Backend server.js has Mainnet faucet block, dynamic onchain-balance mosaics & graceful shutdown', () => {
+  const srv = fs.readFileSync(path.join(ROOT, 'dashboard/server.js'), 'utf8');
+  assert.ok(
+    srv.includes("Faucet is permanently disabled on Sirius Mainnet"),
+    '/api/swap/faucet must explicitly return 403 on Sirius Mainnet'
+  );
+  assert.ok(
+    !srv.includes("const usdtHex = (isMainnet ? '7525381a171d1e44'"),
+    '/api/clob/account/onchain-balance must not hardcode 404 placeholder USDT mosaic'
+  );
+  assert.ok(
+    !srv.includes("const bnbHex = (isMainnet ? '1e5c5fadec7b34dd'"),
+    '/api/clob/account/onchain-balance must not hardcode 404 placeholder BNB mosaic'
+  );
+  assert.ok(
+    srv.includes('gracefulShutdown') && srv.includes("process.on('SIGTERM'"),
+    'server.js must install SIGTERM/SIGINT graceful shutdown'
+  );
+});
+
+test('3. Frontend BscBridgeModal & ViewClobExchange fail closed on Mainnet', () => {
+  if (!fs.existsSync(FE_CLOB_DIR)) {
+    console.log('    (frontend repo not co-located; skipping static FE assertion)');
+    return;
+  }
+  const modal = fs.readFileSync(path.join(FE_CLOB_DIR, 'components/BscBridgeModal.vue'), 'utf8');
+  assert.ok(
+    !modal.includes('chainId || 97'),
+    'BscBridgeModal.vue must NEVER silently fall back to BSC Testnet chainId 97'
+  );
+  assert.ok(
+    modal.includes('targetChainId !== 56 && targetChainId !== 97'),
+    'BscBridgeModal.vue must fail closed if targetChainId is not 56 or 97'
+  );
+
+  const clobView = fs.readFileSync(path.join(FE_CLOB_DIR, 'views/ViewClobExchange.vue'), 'utf8');
+  assert.ok(
+    clobView.includes('getActiveNetworkId() === 184 && !getSignerAccount()'),
+    'ViewClobExchange.vue must enforce validated getSignerAccount() on Mainnet'
+  );
+});
+
+console.log(`\n🎉 Mainnet-Switch Isolation Suite: ${passed} tests passed.\n`);

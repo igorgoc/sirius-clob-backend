@@ -922,8 +922,9 @@ function compute2HopSweepPlan({
         skippedSelfOffers += 1;
         continue;
       }
-      if (seen.has(o.owner)) continue;
-      seen.add(o.owner);
+      const key = `${o.owner}|${o.mosaicId || ''}|${o.catapultType ?? ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
       out.push(o);
     }
     return out;
@@ -1032,12 +1033,11 @@ function compute2HopSweepPlan({
     };
 
     let h1 = solveHop1ForMinXpx(h2.spentXpx);
-    // Strict safety invariant: if rounding caused h1.gotXpx < h2.spentXpx, re-cap Hop 2 to h1.gotXpx!
-    if (h1.gotXpx < h2.spentXpx && h1.gotXpx > 0n) {
+    // Strict safety invariant: bounded convergence loop if rounding caused h1.gotXpx < h2.spentXpx!
+    for (let iter = 0; iter < 3 && h1.gotXpx < h2.spentXpx && h1.gotXpx > 0n; iter++) {
       h2 = solveHop2WithBudget(h1.gotXpx);
-      if (h2.spentXpx > 0n) {
-        h1 = solveHop1ForMinXpx(h2.spentXpx);
-      }
+      if (h2.spentXpx <= 0n) break;
+      h1 = solveHop1ForMinXpx(h2.spentXpx);
     }
     if (h1.legs.length === 0 || h2.legs.length === 0 || h1.gotXpx < h2.spentXpx) {
       return {

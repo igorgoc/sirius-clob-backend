@@ -117,19 +117,19 @@ const TOKENS_CONFIG = {
     name: 'USDT',
     symbol: 'USDT',
     fullName: 'Tether USD (BEP-20)',
-    assetId: config.USDT_MOSAIC_ID || '4430AEFEF7E15D0C',
+    assetId: config.USDT_MOSAIC_ID || (IS_SIRIUS_MAINNET ? '' : '4430AEFEF7E15D0C'),
     contractAddress: BSC_TESTNET_USDT_CONTRACT,
     namespace: 'prx.usdt',
     decimals: 6, // Sirius on-chain divisibility (micro-units, 10^6)
-    bscDecimals: 18, // BSC Testnet contract decimals (10^18)
+    bscDecimals: 18, // BSC contract decimals (10^18)
     minDeposit: 10.0,
     defaultFaucet: 1000.0,
   },
   bnb: {
     name: 'BNB',
     symbol: 'BNB',
-    fullName: 'Binance Smart Chain (tBNB)',
-    assetId: config.BNB_MOSAIC_ID || '3CC1D3CE7447B6F9',
+    fullName: IS_SIRIUS_MAINNET ? 'Binance Smart Chain (BNB)' : 'Binance Smart Chain (tBNB)',
+    assetId: config.BNB_MOSAIC_ID || (IS_SIRIUS_MAINNET ? '' : '3CC1D3CE7447B6F9'),
     contractAddress: '0x0000000000000000000000000000000000000000',
     namespace: 'prx.bnb',
     decimals: 6, // Sirius on-chain divisibility (micro-units, 10^6; maxMosaicDivisibility = 6)
@@ -393,12 +393,13 @@ async function verifyBscOnChainTx(txHash) {
   }
 }
 
-let currentActiveUserAccount = 'VAA735ONBBNF3GHLC7U3GKES4IM3KEEAG5EELTZR';
+let currentActiveUserAccount = IS_SIRIUS_MAINNET ? '' : 'VAA735ONBBNF3GHLC7U3GKES4IM3KEEAG5EELTZR';
 
 function setActiveUserAccount(address) {
   if (!address || typeof address !== 'string') return;
   const clean = address.replace(/[- ]/g, '').trim().toUpperCase();
-  if (/^[VX][A-Z0-9]{39}$/i.test(clean)) {
+  const expectedPrefix = IS_SIRIUS_MAINNET ? 'X' : 'V';
+  if (clean.startsWith(expectedPrefix) && /^[VX][A-Z0-9]{39}$/i.test(clean)) {
     currentActiveUserAccount = clean;
     console.log(`[Bridge Relayer] 👤 Active user destination updated: ${currentActiveUserAccount}`);
   }
@@ -411,7 +412,7 @@ function getActiveUserAccount() {
 let watcherInterval = null;
 let lastScannedBlock = null;
 let isScanning = false;
-const PRIMARY_SIRIUS_ACCOUNT = config.TREASURY_ADDRESS || 'VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV';
+const PRIMARY_SIRIUS_ACCOUNT = config.TREASURY_ADDRESS || (IS_SIRIUS_MAINNET ? '' : 'VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV');
 
 async function autoCreditTx(tx, blockNumber) {
   if (!tx || !tx.hash) return;
@@ -717,18 +718,18 @@ const swapApi = {
     return {
       token: token.name,
       fullName: token.fullName,
-      network: 'BNB Smart Chain (BEP-20)',
-      chainId: 97,
+      network: IS_SIRIUS_MAINNET ? 'BNB Smart Chain Mainnet (BEP-20)' : 'BNB Smart Chain Testnet (BEP-20)',
+      chainId: ACTIVE_BSC_CHAIN_ID,
       contractAddress: token.contractAddress,
       depositAddress: BRIDGE_SINK_ADDRESS,
       siriusRecipient: siriusAddress || 'Auto-Detected',
       depositMemo: siriusAddress ? siriusAddress.replace(/-/g, '').toUpperCase() : '',
       minDeposit: token.minDeposit,
-      confirmationsRequired: 15,
+      confirmationsRequired: IS_SIRIUS_MAINNET ? 20 : 15,
       expectedTimeMinutes: 1,
-      qrData: token.contractAddress
-        ? `ethereum:${BRIDGE_SINK_ADDRESS}@97`
-        : BRIDGE_SINK_ADDRESS,
+      qrData: BRIDGE_SINK_ADDRESS
+        ? `ethereum:${BRIDGE_SINK_ADDRESS}@${ACTIVE_BSC_CHAIN_ID}`
+        : '',
     };
   },
 

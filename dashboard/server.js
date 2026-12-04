@@ -236,9 +236,10 @@ function getClusterStatus() {
       } catch (_) {}
     }
 
-    let vaultAddr = 'VAAUXFYQ424I6V3JDVWCBWGWHRTIJGTSX4B2TLSV';
+    let vaultAddr = l1Config.VAULT_ADDRESS || (l1Config.NETWORK_TYPE === 184 ? '' : 'VAAUXFYQ424I6V3JDVWCBWGWHRTIJGTSX4B2TLSV');
     try {
-      vaultAddr = l1Client.getOrInitVaultAccount().address.plain();
+      const va = l1Client.getOrInitVaultAccount();
+      if (va && va.address) vaultAddr = va.address.plain();
     } catch (_) {}
 
     return {
@@ -265,18 +266,23 @@ async function getAdminOverviewData() {
     return cachedOverviewData;
   }
 
-  const vaultAcc = l1Client.getOrInitVaultAccount();
+  let vaultAcc = null;
+  try { vaultAcc = l1Client.getOrInitVaultAccount(); } catch (_) {}
   const feeAcc = l1Client.getOrInitFeeCollectorAccount();
   const treasuryAcc = l1Client.getOrInitTreasuryAccount();
-  const scAddress = l1Config.SUPERCONTRACT_ADDRESS || 'VAEKLE3WB6XJLFW75JGJJ7Y3DVQWCWX774DDSJ2F';
+  const isMainnet = l1Config.NETWORK_TYPE === 184;
+  const scAddress = l1Config.SUPERCONTRACT_ADDRESS || (isMainnet ? '' : 'VAEKLE3WB6XJLFW75JGJJ7Y3DVQWCWX774DDSJ2F');
+  const vaultAddrPlain = (vaultAcc && vaultAcc.address ? vaultAcc.address.plain() : '') || l1Config.VAULT_ADDRESS || '';
+  const feeAddrPlain = (feeAcc && feeAcc.address ? feeAcc.address.plain() : '') || l1Config.FEE_COLLECTOR_ADDRESS || '';
+  const treasuryAddrPlain = (treasuryAcc && treasuryAcc.address ? treasuryAcc.address.plain() : '') || l1Config.TREASURY_ADDRESS || '';
 
   let scBal = new Map(), vBal = new Map(), fBal = new Map(), tBal = new Map(), height = 0;
   try {
     [scBal, vBal, fBal, tBal, height] = await Promise.all([
-      l1Client.getAccountOnChainBalances(scAddress),
-      l1Client.getAccountOnChainBalances(vaultAcc.address.plain()),
-      l1Client.getAccountOnChainBalances(feeAcc.address.plain()),
-      l1Client.getAccountOnChainBalances(treasuryAcc.address.plain()),
+      scAddress ? l1Client.getAccountOnChainBalances(scAddress) : Promise.resolve(new Map()),
+      vaultAddrPlain ? l1Client.getAccountOnChainBalances(vaultAddrPlain) : Promise.resolve(new Map()),
+      feeAddrPlain ? l1Client.getAccountOnChainBalances(feeAddrPlain) : Promise.resolve(new Map()),
+      treasuryAddrPlain ? l1Client.getAccountOnChainBalances(treasuryAddrPlain) : Promise.resolve(new Map()),
       l1Client.getLatestHeight()
     ]);
   } catch (err) {
@@ -301,9 +307,9 @@ async function getAdminOverviewData() {
     console.warn('[Admin Overview] Failed to fetch fees summary:', err.message);
   }
 
-  const xpxHexLower = (l1Config.XPX_MOSAIC_ID || '13BFC518E40549D7').toLowerCase();
-  const usdtHexLower = (l1Config.USDT_MOSAIC_ID || '4430AEFEF7E15D0C').toLowerCase();
-  const bnbHexLower = (l1Config.BNB_MOSAIC_ID || '3CC1D3CE7447B6F9').toLowerCase();
+  const xpxHexLower = (l1Config.XPX_MOSAIC_ID || (isMainnet ? '402B2F579FAEBC59' : '13BFC518E40549D7')).toLowerCase();
+  const usdtHexLower = (l1Config.USDT_MOSAIC_ID || (isMainnet ? '' : '4430AEFEF7E15D0C')).toLowerCase();
+  const bnbHexLower = (l1Config.BNB_MOSAIC_ID || (isMainnet ? '' : '3CC1D3CE7447B6F9')).toLowerCase();
 
   let xpxLiabilities = 0n, usdtLiabilities = 0n, bnbLiabilities = 0n;
   try {
@@ -382,6 +388,7 @@ async function getAdminOverviewData() {
     l1Height: height,
     l1Network: l1Config.NETWORK_ENV === 'mainnet' ? 'Sirius Mainnet (184)' : 'Sirius Testnet 2 (168)',
     l1Endpoint: l1Config.NODE_URL,
+    explorerBaseUrl: l1Config.EXPLORER_BASE_URL,
     circuitBreaker: {
       tripped: !!clobApi.exchangeCircuitBreaker.tripped,
       reason: clobApi.exchangeCircuitBreaker.reason || null,
@@ -392,29 +399,29 @@ async function getAdminOverviewData() {
         address: scAddress,
         xpx: (Number(vXpxAtomic) / 1e6).toFixed(2),
         usdt: (Number(vUsdtAtomic) / 1e6).toFixed(2),
-        bnb: (Number(vBnbAtomic) / 1e8).toFixed(4),
+        bnb: (Number(vBnbAtomic) / 1e6).toFixed(4),
         xpxLiabilities: (Number(xpxLiabilities) / 1e6).toFixed(2),
         usdtLiabilities: (Number(usdtLiabilities) / 1e6).toFixed(2),
-        bnbLiabilities: (Number(bnbLiabilities) / 1e8).toFixed(4),
+        bnbLiabilities: (Number(bnbLiabilities) / 1e6).toFixed(4),
         xpxCoverage: xpxRatio,
         usdtCoverage: usdtRatio,
         bnbCoverage: bnbRatio,
         solvent: vXpxAtomic >= xpxLiabilities && vUsdtAtomic >= usdtLiabilities,
       },
       feeCollector: {
-        address: feeAcc.address.plain(),
+        address: feeAddrPlain,
         xpx: feesSummary.total.xpx,
         usdt: feesSummary.total.usdt,
         bnb: feesSummary.total.bnb,
-        onChainXpx: (Number(fBal.get('13bfc518e40549d7') || 0n) / 1e6).toFixed(4),
-        onChainUsdt: (Number(fBal.get('4430aefef7e15d0c') || 0n) / 1e6).toFixed(4),
+        onChainXpx: (Number(fBal.get(xpxHexLower) || 0n) / 1e6).toFixed(4),
+        onChainUsdt: (Number(fBal.get(usdtHexLower) || 0n) / 1e6).toFixed(4),
         totalEvents: feesSummary.total.count,
       },
       treasury: {
-        address: treasuryAcc.address.plain(),
-        xpx: (Number(tBal.get('13bfc518e40549d7') || 0n) / 1e6).toFixed(2),
-        usdt: (Number(tBal.get('4430aefef7e15d0c') || 0n) / 1e6).toFixed(2),
-        bnb: (Number(tBal.get('3cc1d3ce7447b6f9') || 0n) / 1e8).toFixed(4),
+        address: treasuryAddrPlain,
+        xpx: (Number(tBal.get(xpxHexLower) || 0n) / 1e6).toFixed(2),
+        usdt: (Number(tBal.get(usdtHexLower) || 0n) / 1e6).toFixed(2),
+        bnb: (Number(tBal.get(bnbHexLower) || 0n) / 1e6).toFixed(4),
       }
     },
     stats: {
@@ -436,8 +443,8 @@ async function getAdminOverviewData() {
         percent: Math.min(100, rolling.usdt.percentUsed || 0),
       },
       bnb: {
-        used: (Number(rolling.bnb.atomic) / 1e8).toFixed(4),
-        limit: (Number(rolling.bnb.limitAtomic) / 1e8).toFixed(4),
+        used: (Number(rolling.bnb.atomic) / 1e6).toFixed(4),
+        limit: (Number(rolling.bnb.limitAtomic) / 1e6).toFixed(4),
         percent: Math.min(100, rolling.bnb.percentUsed || 0),
       },
     },
@@ -1064,7 +1071,7 @@ const server = http.createServer((req, res) => {
         ok: !clobApi.exchangeCircuitBreaker.tripped,
         build: {
           commit: BUILD_COMMIT,
-          network: testnet2Config.NETWORK_ENV || testnet2Config.NETWORK_NAME || 'testnet2',
+          network: testnet2Config.NETWORK_ENV || (testnet2Config.NETWORK_TYPE === 184 ? 'mainnet' : 'testnet2'),
           startedAt: SERVER_STARTED_AT,
         },
         circuitBreaker: clobApi.exchangeCircuitBreaker,
@@ -1338,7 +1345,18 @@ const server = http.createServer((req, res) => {
     const mmLogFile = path.join(CLUSTER_DIR, 'mm.log');
     if (fs.existsSync(mmLogFile)) {
       try {
-        const content = fs.readFileSync(mmLogFile, 'utf8');
+        const MAX_TAIL_BYTES = 256 * 1024;
+        const st = fs.statSync(mmLogFile);
+        const readSize = Math.min(st.size, MAX_TAIL_BYTES);
+        const startPos = Math.max(0, st.size - readSize);
+        const buf = Buffer.alloc(readSize);
+        const fd = fs.openSync(mmLogFile, 'r');
+        try {
+          fs.readSync(fd, buf, 0, readSize, startPos);
+        } finally {
+          fs.closeSync(fd);
+        }
+        const content = buf.toString('utf8');
         const lines = content.split('\n').slice(-100).join('\n');
         res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end(lines);
@@ -1582,8 +1600,10 @@ const server = http.createServer((req, res) => {
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
-      base_mosaic_hex: "0x0DC67FBE1CAD29E3",
-      quote_mosaic_hex: market === 'xpx_bnb' ? "0x1E5C5FADEC7B34DD" : "0x10112CBA1E7B9037",
+      base_mosaic_hex: testnet2Config.XPX_MOSAIC_ID ? `0x${testnet2Config.XPX_MOSAIC_ID}` : '0x0DC67FBE1CAD29E3',
+      quote_mosaic_hex: market === 'xpx_bnb'
+        ? (testnet2Config.BNB_MOSAIC_ID ? `0x${testnet2Config.BNB_MOSAIC_ID}` : '')
+        : (testnet2Config.USDT_MOSAIC_ID ? `0x${testnet2Config.USDT_MOSAIC_ID}` : ''),
       best_bid: null,
       best_ask: null,
       bids: [],
@@ -2052,16 +2072,17 @@ const server = http.createServer((req, res) => {
 
   // SiriusCLOB DEX Endpoint: Fee Collector Status & Balances
   if (pathname === '/api/clob/fee-collector' && req.method === 'GET') {
-    const feeAddr = l1Config.FEE_COLLECTOR_ADDRESS || 'VB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F5WLG4XE';
-    const feePub = (l1Config.FEE_COLLECTOR_PUBKEY || '04EF8D54AAEFBC4746257723FD1EFB7B37F30452DE8BD022F5FB3CABC5246A64').toLowerCase();
+    const isMainnet = l1Config.NETWORK_TYPE === 184;
+    const feeAddr = l1Config.FEE_COLLECTOR_ADDRESS || (isMainnet ? '' : 'VB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F5WLG4XE');
+    const feePub = (l1Config.FEE_COLLECTOR_PUBKEY || '').toLowerCase();
     
     (async () => {
       let onChain = { xpx: '0', usdt: '0', bnb: '0' };
       try {
-        const onChainMap = await l1Client.getAccountOnChainBalances(feeAddr);
-        const XPX_HEX = (l1Config.XPX_MOSAIC_ID || '13BFC518E40549D7').toLowerCase();
-        const USDT_HEX = (l1Config.USDT_MOSAIC_ID || '4430AEFEF7E15D0C').toLowerCase();
-        const BNB_HEX = (l1Config.BNB_MOSAIC_ID || '3CC1D3CE7447B6F9').toLowerCase();
+        const onChainMap = feeAddr ? await l1Client.getAccountOnChainBalances(feeAddr) : new Map();
+        const XPX_HEX = (l1Config.XPX_MOSAIC_ID || (isMainnet ? '402B2F579FAEBC59' : '13BFC518E40549D7')).toLowerCase();
+        const USDT_HEX = (l1Config.USDT_MOSAIC_ID || (isMainnet ? '' : '4430AEFEF7E15D0C')).toLowerCase();
+        const BNB_HEX = (l1Config.BNB_MOSAIC_ID || (isMainnet ? '' : '3CC1D3CE7447B6F9')).toLowerCase();
         onChain = {
           xpx: (Number(onChainMap.get(XPX_HEX) || 0n) / 1e6).toFixed(6),
           usdt: (Number(onChainMap.get(USDT_HEX) || 0n) / 1e6).toFixed(6),
@@ -2091,8 +2112,8 @@ const server = http.createServer((req, res) => {
 
   // SiriusCLOB DEX Endpoint: Protocol Revenue & Collected Fees API
   if (pathname === '/api/clob/fees' && req.method === 'GET') {
-    const feeAddr = l1Config.FEE_COLLECTOR_ADDRESS || 'VB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F5WLG4XE';
-    const feePub = (l1Config.FEE_COLLECTOR_PUBKEY || '04EF8D54AAEFBC4746257723FD1EFB7B37F30452DE8BD022F5FB3CABC5246A64').toLowerCase();
+    const feeAddr = l1Config.FEE_COLLECTOR_ADDRESS || (l1Config.NETWORK_TYPE === 184 ? '' : 'VB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F5WLG4XE');
+    const feePub = (l1Config.FEE_COLLECTOR_PUBKEY || '').toLowerCase();
     const summary = clobDb.getCollectedFeesSummary();
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
@@ -2228,9 +2249,18 @@ const server = http.createServer((req, res) => {
           balancesMap = await t2Client.getAccountOnChainBalances(address);
         }
 
+        const serverIsMainnet = testnet2Config.NETWORK_TYPE === 184 || String(testnet2Config.NETWORK_ENV || '').toLowerCase() === 'mainnet';
         const xpxHex = (isMainnet ? '402b2f579faebc59' : (testnet2Config.XPX_MOSAIC_ID || '13bfc518e40549d7')).toLowerCase();
-        const usdtHex = (isMainnet ? '7525381a171d1e44' : (testnet2Config.USDT_MOSAIC_ID || '4430aefef7e15d0c')).toLowerCase();
-        const bnbHex = (isMainnet ? '1e5c5fadec7b34dd' : (testnet2Config.BNB_MOSAIC_ID || '3cc1d3ce7447b6f9')).toLowerCase();
+        const usdtHex = (
+          isMainnet
+            ? (serverIsMainnet ? testnet2Config.USDT_MOSAIC_ID : (process.env.SIRIUS_USDT_MOSAIC_ID || ''))
+            : (testnet2Config.USDT_MOSAIC_ID || '4430aefef7e15d0c')
+        ).toLowerCase();
+        const bnbHex = (
+          isMainnet
+            ? (serverIsMainnet ? testnet2Config.BNB_MOSAIC_ID : (process.env.SIRIUS_BNB_MOSAIC_ID || ''))
+            : (testnet2Config.BNB_MOSAIC_ID || '3cc1d3ce7447b6f9')
+        ).toLowerCase();
 
         const xpxAtomic = balancesMap.get(xpxHex) || 
                           (isMainnet ? (balancesMap.get('bffb42a19116bdf6') || 0n) : 0n);
@@ -2892,6 +2922,11 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === '/api/swap/faucet' && req.method === 'POST') {
+    if (testnet2Config.NETWORK_TYPE === 184 || !testnet2Config.FAUCET_ENABLED) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Faucet is permanently disabled on Sirius Mainnet' }));
+      return;
+    }
     parseJsonBody(req)
       .then(async (body) => {
         const target = body.address || body.publicKey;
@@ -3396,7 +3431,7 @@ function getDashboardHtml() {
           <span>🌌 SiriusCLOB Executive Exchange Cockpit</span>
         </h1>
         <div class="pills" style="margin-top: 6px;">
-          <span class="pill pill-blue" id="netPill">Sirius Testnet 2 (168)</span>
+          <span class="pill pill-blue" id="netPill">${l1Config.NETWORK_ENV === 'mainnet' ? 'Sirius Mainnet (184)' : 'Sirius Testnet 2 (168)'}</span>
           <span class="pill pill-blue" id="blockPill">Block #---</span>
           <span class="pill pill-green" id="healthPill">🟢 OPERATIONAL & SOLVENT</span>
         </div>
@@ -3478,7 +3513,7 @@ function getDashboardHtml() {
                 </div>
                 <div style="font-size: 11px; color: #34d399;">Zero Custodial Risk (3/3 BFT WASM Consensus)</div>
               </td>
-              <td><span class="pill pill-green" style="font-size: 10px;">Sirius L1 (168)</span></td>
+              <td><span class="pill pill-green" style="font-size: 10px;">Sirius L1 (${l1Config.NETWORK_TYPE})</span></td>
               <td>
                 <span id="vaultAddr" style="font-size: 12px; color: #38bdf8; font-family: monospace; letter-spacing: 0.02em;">Loading...</span>
               </td>
@@ -3507,7 +3542,7 @@ function getDashboardHtml() {
                 </div>
                 <div style="font-size: 11px; color: var(--text-muted);">10 bps Maker/Taker Fee Accumulator</div>
               </td>
-              <td><span class="pill pill-blue" style="font-size: 10px;">Sirius L1 (168)</span></td>
+              <td><span class="pill pill-blue" style="font-size: 10px;">Sirius L1 (${l1Config.NETWORK_TYPE})</span></td>
               <td>
                 <span id="feeCollectorAddr" style="font-size: 12px; color: #34d399; font-family: monospace; letter-spacing: 0.02em;">Loading...</span>
               </td>
@@ -3536,7 +3571,7 @@ function getDashboardHtml() {
                 </div>
                 <div style="font-size: 11px; color: var(--text-muted);">House Gas Buffer &amp; Cold Liquidity Backing</div>
               </td>
-              <td><span class="pill pill-blue" style="font-size: 10px;">Sirius L1 (168)</span></td>
+              <td><span class="pill pill-blue" style="font-size: 10px;">Sirius L1 (${l1Config.NETWORK_TYPE})</span></td>
               <td>
                 <span id="treasuryAddr" style="font-size: 12px; color: #a855f7; font-family: monospace; letter-spacing: 0.02em;">Loading...</span>
               </td>
@@ -3802,7 +3837,8 @@ function getDashboardHtml() {
         covEl.textContent = d.accounts.vault.xpxCoverage + '% SOLVENT (' + d.accounts.vault.xpxLiabilities + ' Liab)';
         covEl.className = d.accounts.vault.solvent ? 'pill pill-green' : 'pill pill-red';
       }
-      document.getElementById('vaultExplorerLink').href = 'https://proximax-foundry.github.io/web-explorer-vuejs/#/account/' + d.accounts.vault.address;
+      const explorerBase = (d.explorerBaseUrl || '${l1Config.EXPLORER_BASE_URL}').replace(/\\/+$/, '');
+      document.getElementById('vaultExplorerLink').href = explorerBase + '/account/' + d.accounts.vault.address;
 
       // Fee Collector Row
       document.getElementById('feeCollectorXpx').textContent = d.accounts.feeCollector.xpx + ' XPX';
@@ -3813,7 +3849,7 @@ function getDashboardHtml() {
       if (fcb) {
         fcb.textContent = (d.accounts.feeCollector.bnb || '0.000000') + ' BNB';
       }
-      document.getElementById('feeExplorerLink').href = 'https://proximax-foundry.github.io/web-explorer-vuejs/#/account/' + d.accounts.feeCollector.address;
+      document.getElementById('feeExplorerLink').href = explorerBase + '/account/' + d.accounts.feeCollector.address;
 
       // Treasury Row
       document.getElementById('treasuryXpx').textContent = d.accounts.treasury.xpx + ' XPX';
@@ -3821,7 +3857,7 @@ function getDashboardHtml() {
       document.getElementById('treasuryAddr').title = d.accounts.treasury.address;
       document.getElementById('treasuryUsdt').textContent = d.accounts.treasury.usdt + ' USDT';
       document.getElementById('treasuryBnb').textContent = d.accounts.treasury.bnb + ' BNB';
-      document.getElementById('treasuryExplorerLink').href = 'https://proximax-foundry.github.io/web-explorer-vuejs/#/account/' + d.accounts.treasury.address;
+      document.getElementById('treasuryExplorerLink').href = explorerBase + '/account/' + d.accounts.treasury.address;
 
       // Operations stats
       document.getElementById('statActiveOrders').textContent = d.stats.activeOrders;
@@ -4092,6 +4128,7 @@ function getDashboardHtml() {
 }
 
 function reconcileHistoricalFees() {
+  if (l1Config.NETWORK_TYPE === 184) return;
   try {
     const summary = clobDb.getCollectedFeesSummary();
     if (summary && summary.total && summary.total.count > 0) {
@@ -4109,7 +4146,7 @@ function reconcileHistoricalFees() {
         clobDb.recordCollectedFee({
           feeType: 'TRADE_TAKER',
           mosaic: 'XPX',
-          mosaicId: '13bfc518e40549d7',
+          mosaicId: String(l1Config.XPX_MOSAIC_ID || '13bfc518e40549d7').toLowerCase(),
           amount: (Number(feeAtomic) / 1e6).toFixed(6),
           amountAtomic: feeAtomic.toString(),
           referenceId: `trade_hist_${i}_${t.taker_order_id || 'fill'}`,
@@ -4315,3 +4352,32 @@ server.listen(PORT, HOST, () => {
     }
   }, 12000);
 });
+
+// Graceful shutdown for Render / Docker / systemd restarts (flush SQLite WAL & stop background workers cleanly)
+let shutdownStarted = false;
+function gracefulShutdown(signal) {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+  console.log(`[Server] Received ${signal} — shutting down background workers cleanly...`);
+  try { bridgeRelayer.stopBridgeRelayer(); } catch (_) {}
+  try { bridgeWatchtower.stopWatchtower(); } catch (_) {}
+  try { nativeL1Exchange.stopBackgroundPoller(); } catch (_) {}
+  try {
+    if (clobWsHub && clobWsHub.wss) clobWsHub.wss.close();
+  } catch (_) {}
+  try {
+    server.close(() => {
+      try {
+        const db = clobDb.getDb && clobDb.getDb();
+        if (db && typeof db.close === 'function') db.close();
+      } catch (_) {}
+      process.exit(0);
+    });
+  } catch (_) {
+    process.exit(0);
+  }
+  const forceExit = setTimeout(() => process.exit(0), 5000);
+  if (typeof forceExit.unref === 'function') forceExit.unref();
+}
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));

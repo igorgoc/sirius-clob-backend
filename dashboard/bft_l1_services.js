@@ -521,7 +521,7 @@ async function getVerifiedBftOraclePrice(rawPair = 'xpx_usdt', options = {}) {
 function checkFatFingerDeviation({ pair, side, limitPrice, bftOracle }) {
   const normSide = String(side || '').trim().toUpperCase();
   const lp = Number(limitPrice);
-  const fair = Number(bftOracle?.markPrice || bftOracle?.fairPrice || 0);
+  const fair = Number(bftOracle?.markPrice || 0);
   const l1Mid = Number(bftOracle?.l1MidPrice || 0);
   const validFair = Number.isFinite(fair) && fair > 0 ? fair : 0;
   const validL1Mid = Number.isFinite(l1Mid) && l1Mid > 0 ? l1Mid : 0;
@@ -621,24 +621,23 @@ function getFeeSponsorAccount(overrideAccount = null) {
     return cachedSponsorAccount;
   }
 
-  // Fallback on Testnet 2: dedicated fee_collector_account.json or treasury account
-  const candidates = [config.FEE_COLLECTOR_FILE, config.TREASURY_KEY_FILE].filter(Boolean);
-  for (const filePath of candidates) {
-    try {
-      if (fs.existsSync(filePath)) {
-        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-        if (parsed && /^[0-9a-fA-F]{64}$/.test(String(parsed.privateKey || ''))) {
-          cachedSponsorAccount = Account.createFromPrivateKey(parsed.privateKey, config.NETWORK_TYPE, 1);
-          return cachedSponsorAccount;
-        }
-      }
-    } catch (_) {}
-  }
-
-  // Cloud / Render Testnet 2 fallback: use env-configured Testnet 2 treasury account
+  // Fallback strictly on Testnet 2 ONLY (never load local cluster/*.json Testnet keys on Mainnet 184!)
   if (config.NETWORK_TYPE === 168) {
+    const candidates = [config.FEE_COLLECTOR_FILE, config.TREASURY_KEY_FILE].filter(Boolean);
+    for (const filePath of candidates) {
+      try {
+        if (fs.existsSync(filePath)) {
+          const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+          if (parsed && /^[0-9a-fA-F]{64}$/.test(String(parsed.privateKey || ''))) {
+            cachedSponsorAccount = Account.createFromPrivateKey(parsed.privateKey, config.NETWORK_TYPE, 1);
+            return cachedSponsorAccount;
+          }
+        }
+      } catch (_) {}
+    }
+
+    // Cloud / Render Testnet 2 fallback: use env-configured Testnet 2 treasury account
     try {
-      const l1Client = require('./testnet2_client');
       const tr = l1Client.getOrInitTreasuryAccount && l1Client.getOrInitTreasuryAccount();
       if (tr && tr.privateKey) {
         cachedSponsorAccount = tr;
@@ -783,10 +782,12 @@ function verifyGaslessSponsorPolicy({
   if (offers.length === 0) {
     return { approved: false, code: 'EMPTY_SWAP_OFFERS', reason: 'User ExchangeOffer has no offers' };
   }
-  const allowedQuoteMosaics = new Set([
-    String(config.USDT_MOSAIC_ID || '').toUpperCase(),
-    String(config.BNB_MOSAIC_ID || '').toUpperCase(),
-  ].filter(Boolean));
+  const allowedQuoteMosaics = new Set(
+    [
+      String(config.USDT_MOSAIC_ID || '').replace(/^0x/i, '').trim().toUpperCase(),
+      String(config.BNB_MOSAIC_ID || '').replace(/^0x/i, '').trim().toUpperCase(),
+    ].filter((id) => /^[0-9A-F]{16}$/.test(id))
+  );
   let totalBoughtXpx = 0n;
   for (const o of offers) {
     if (Number(o.type) !== nativeL1.EXCHANGE_OFFER_TYPE.BUY_OFFER) {

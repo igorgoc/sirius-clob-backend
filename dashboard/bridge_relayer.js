@@ -27,8 +27,8 @@ const bridgeAlerts = require('./bridge_alerts');
 
 const verifiedHotFloatNonOwner = new Set(); // mosaicIdHex:pubKey -> verified not mosaic creator
 
-const RELAYER_INTERVAL_MS = Math.max(5_000, Number(process.env.BRIDGE_RELAYER_INTERVAL_MS || 20_000));
-const MAX_BSC_LOG_SPAN = Math.max(50, Math.min(2000, Number(process.env.BRIDGE_RELAYER_LOG_SPAN || 500)));
+const RELAYER_INTERVAL_MS = Math.max(5_000, Number(process.env.BRIDGE_RELAYER_INTERVAL_MS) || 20_000);
+const MAX_BSC_LOG_SPAN = Math.max(50, Math.min(2000, Number(process.env.BRIDGE_RELAYER_LOG_SPAN) || 500));
 const BSC_REORG_LOOKBACK = 5;
 
 const ERC20_BALANCE_ABI = ['function balanceOf(address account) external view returns (uint256)'];
@@ -206,7 +206,14 @@ async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn 
     await assertHotFloatNotMosaicOwner(tok.siriusMosaicId, deliveryAccount.publicKey, overrideMosaicResp);
   }
 
-  const amountAtomic = BigInt(transfer.amount_atomic);
+  const rawAmountAtomic = String(transfer.amount_atomic || '').trim();
+  if (!/^\d+$/.test(rawAmountAtomic)) {
+    throw new Error(`Invalid transfer.amount_atomic for deposit delivery: ${rawAmountAtomic}`);
+  }
+  const amountAtomic = BigInt(rawAmountAtomic);
+  if (amountAtomic <= 0n) {
+    throw new Error(`Non-positive transfer.amount_atomic for deposit delivery: ${rawAmountAtomic}`);
+  }
   const memo = `BRIDGE:IN:${transfer.transfer_id}:${String(transfer.source_tx_hash).slice(0, 14)}`;
   const broadcastFn = overrideBroadcastFn || l1Client.broadcastVaultTransfer;
   const res = await broadcastFn(
@@ -550,6 +557,10 @@ async function scanSiriusBurnWithdrawals({
       currentHeight = Number(hResp?.height?.[1] || 0) * 4294967296 + Number(hResp?.height?.[0] || 0);
     } catch (_) {}
   }
+  if (!Number.isFinite(currentHeight) || currentHeight <= 0) {
+    relayerMetrics.lastError = 'scanSiriusBurnWithdrawals: unable to fetch current Sirius chain height';
+    return { checked: rows.length, signed: 0, skipped: false, error: 'Unable to fetch current Sirius chain height' };
+  }
 
   let signed = 0;
   for (const row of rows) {
@@ -760,6 +771,7 @@ function getRelayerStatus() {
     networkEnv: cfg.networkEnv,
     contractsDeployed: cfg.contractsDeployed,
     hasBscRelayerKey: Boolean(String(process.env.BSC_BRIDGE_RELAYER_PK || '').trim()),
+    telegramAlertsEnabled: bridgeAlerts.isTelegramConfigured(),
     intervalMs: RELAYER_INTERVAL_MS,
     circuitBreaker: bridgeQuorum.getBridgeCircuitBreakerStatus(),
     metrics: { ...relayerMetrics },

@@ -108,6 +108,60 @@ function getActiveBridgeConfig() {
     .trim()
     .toUpperCase();
 
+  let siriusHotFloatAddress = String(
+    (isMainnet ? process.env.SIRIUS_MAINNET_HOT_FLOAT_ADDRESS : process.env.SIRIUS_TESTNET_HOT_FLOAT_ADDRESS) ||
+      process.env.SIRIUS_HOT_FLOAT_ADDRESS ||
+      ''
+  )
+    .replace(/[- ]/g, '')
+    .trim()
+    .toUpperCase();
+  if (!siriusHotFloatAddress) {
+    const hotPk = String(process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK || '').trim();
+    if (/^[0-9a-fA-F]{64}$/.test(hotPk)) {
+      try {
+        const sdk = require('tsjs-xpx-chain-sdk');
+        siriusHotFloatAddress = sdk.Account.createFromPrivateKey(hotPk, config.NETWORK_TYPE, 1).address.plain().toUpperCase();
+      } catch (_) {}
+    }
+  }
+  if (siriusHotFloatAddress && !siriusHotFloatAddress.startsWith(siriusPrefix)) {
+    siriusHotFloatAddress = '';
+  }
+
+  const usdtSiriusMosaicId = String(
+    (isMainnet ? (process.env.SIRIUS_USDT_MOSAIC_ID || manifest.siriusUsdtMosaicId) : '') ||
+      config.USDT_MOSAIC_ID ||
+      ''
+  )
+    .replace(/^0x/i, '')
+    .trim()
+    .toUpperCase();
+  const bnbSiriusMosaicId = String(
+    (isMainnet ? (process.env.SIRIUS_BNB_MOSAIC_ID || manifest.siriusBnbMosaicId) : '') ||
+      config.BNB_MOSAIC_ID ||
+      ''
+  )
+    .replace(/^0x/i, '')
+    .trim()
+    .toUpperCase();
+
+  // Known unconfigured Mainnet placeholders & Testnet 2 mosaic IDs that must NEVER be accepted as live Mainnet bridge mosaics
+  const FORBIDDEN_MAINNET_MOSAICS = new Set([
+    '7525381A171D1E44', // placeholder (HTTP 404 on Sirius Mainnet)
+    '1E5C5FADEC7B34DD', // placeholder (HTTP 404 on Sirius Mainnet)
+    '4430AEFEF7E15D0C', // Testnet 2 USDT
+    '3CC1D3CE7447B6F9', // Testnet 2 BNB
+    '13BFC518E40549D7', // Testnet 2 XPX
+    String(config.XPX_MOSAIC_ID || '').toUpperCase(),
+  ]);
+  const mainnetMosaicsConfigured =
+    /^[0-9A-F]{16}$/.test(usdtSiriusMosaicId) &&
+    /^[0-9A-F]{16}$/.test(bnbSiriusMosaicId) &&
+    usdtSiriusMosaicId !== bnbSiriusMosaicId &&
+    !FORBIDDEN_MAINNET_MOSAICS.has(usdtSiriusMosaicId) &&
+    !FORBIDDEN_MAINNET_MOSAICS.has(bnbSiriusMosaicId);
+
   const hasSingleSignerEnv = Boolean(String(process.env.BSC_BRIDGE_SIGNER_PK || '').trim());
   const defaultThreshold = hasSingleSignerEnv ? 1 : (manifest.threshold || 2);
   const parsedThreshold = Number(process.env.BSC_BRIDGE_THRESHOLD || defaultThreshold);
@@ -118,7 +172,7 @@ function getActiveBridgeConfig() {
       symbol: 'USDT',
       name: 'Tether USD (BEP-20)',
       bscTokenAddress: usdtContract,
-      siriusMosaicId: config.USDT_MOSAIC_ID,
+      siriusMosaicId: usdtSiriusMosaicId,
       bscDecimals: 18,
       siriusDecimals: 6,
       minDepositFloat: 10,
@@ -138,7 +192,7 @@ function getActiveBridgeConfig() {
       symbol: 'BNB',
       name: isMainnet ? 'BNB (Native BSC)' : 'tBNB (BSC Testnet)',
       bscTokenAddress: ethers.ZeroAddress,
-      siriusMosaicId: config.BNB_MOSAIC_ID,
+      siriusMosaicId: bnbSiriusMosaicId,
       bscDecimals: 18,
       siriusDecimals: 6,
       minDepositFloat: 0.01,
@@ -164,7 +218,8 @@ function getActiveBridgeConfig() {
           contractsDeployed &&
           ethers.isAddress(usdtContract) &&
           bscRpcUrls.length >= 1 &&
-          siriusBridgeAddress.startsWith('X')
+          siriusBridgeAddress.startsWith('X') &&
+          mainnetMosaicsConfigured
       )
     : Boolean(siriusBridgeAddress.startsWith('V') && bscRpcUrls.length >= 1);
 
@@ -178,6 +233,8 @@ function getActiveBridgeConfig() {
     siriusPrefix,
     siriusExplorerBase: config.EXPLORER_BASE_URL,
     siriusBridgeAddress,
+    siriusHotFloatAddress,
+    mainnetMosaicsConfigured: isMainnet ? mainnetMosaicsConfigured : true,
     vaultAddress: ethers.isAddress(vaultAddress) ? ethers.getAddress(vaultAddress) : '',
     factoryAddress: ethers.isAddress(factoryAddress) ? ethers.getAddress(factoryAddress) : '',
     usdtContract: ethers.isAddress(usdtContract) ? ethers.getAddress(usdtContract) : '',

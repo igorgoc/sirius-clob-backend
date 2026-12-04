@@ -9,6 +9,11 @@
 const path = require('path');
 const fs = require('fs');
 const Database = require('better-sqlite3');
+const testnet2Config = require('./testnet2_config');
+
+function defaultNetworkEnv() {
+  return String(testnet2Config.NETWORK_ENV || (testnet2Config.NETWORK_TYPE === 184 ? 'mainnet' : 'testnet2'));
+}
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CLUSTER_DIR = path.join(ROOT_DIR, 'cluster');
@@ -896,7 +901,7 @@ function upsertBridgeTransfer(record, customDb = null) {
     `).run(
       existing ? existing.transfer_id : transferId,
       direction,
-      String(record.networkEnv || 'testnet2'),
+      String(record.networkEnv || defaultNetworkEnv()),
       String(record.token || '').toUpperCase(),
       String(record.amountAtomic || '0'),
       String(record.amountWei || '0'),
@@ -992,7 +997,7 @@ function recordBridgeReserveSnapshot({ networkEnv, solvent, pausedOnBsc = false,
     INSERT INTO bridge_reserves_log (network_env, solvent, paused_on_bsc, snapshot_json, checked_at)
     VALUES (?, ?, ?, ?, ?)
   `).run(
-    String(networkEnv || 'testnet2'),
+    String(networkEnv || defaultNetworkEnv()),
     solvent ? 1 : 0,
     pausedOnBsc ? 1 : 0,
     typeof snapshot === 'string' ? snapshot : JSON.stringify(snapshot || {}),
@@ -1048,7 +1053,7 @@ function registerWatchedBridgeForwarder({ siriusAddress, forwarderAddress, netwo
     ON CONFLICT(sirius_address) DO UPDATE SET
       forwarder_address = excluded.forwarder_address,
       network_env = excluded.network_env
-  `).run(sir, fwd, String(networkEnv || 'testnet2'), now);
+  `).run(sir, fwd, String(networkEnv || defaultNetworkEnv()), now);
   return db.prepare('SELECT * FROM bridge_watched_forwarders WHERE sirius_address = ?').get(sir);
 }
 

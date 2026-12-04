@@ -29,10 +29,92 @@ function u64DtoToBigInt(dto) {
   if (Array.isArray(dto) && dto.length === 2) {
     const lo = Number(dto[0]);
     const hi = Number(dto[1]);
-    if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || lo < 0 || hi < 0) return null;
+    if (
+      !Number.isSafeInteger(lo) ||
+      !Number.isSafeInteger(hi) ||
+      lo < 0 ||
+      hi < 0 ||
+      lo > 0xffffffff ||
+      hi > 0xffffffff
+    ) {
+      return null;
+    }
     return (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
   }
   return null;
+}
+
+/**
+ * Fetch exact atomic balances of target mosaic IDs held by a Sirius L1 account
+ * (e.g. Bridge Burn Vault or Capped Hot-Float Wallet).
+ * - HTTP 404 (account has never received an on-chain tx yet) -> 0n for all requested mosaics.
+ * - Any non-404 RPC/network error -> returns null (fail-closed so Watchtower never undercounts circulating supply).
+ */
+async function fetchSiriusAccountMosaicBalances(address, mosaicIds, overrideResponse = null) {
+  const cleanAddr = String(address || '').replace(/[- ]/g, '').trim().toUpperCase();
+  const wanted = new Set(
+    (Array.isArray(mosaicIds) ? mosaicIds : [])
+      .map((m) => String(m || '').replace(/^0x/i, '').trim().toUpperCase())
+      .filter((m) => /^[0-9A-F]{16}$/.test(m))
+  );
+  const zeroMap = {};
+  for (const id of wanted) zeroMap[id] = 0n;
+  if (!cleanAddr || wanted.size === 0) return zeroMap;
+
+  try {
+    let resp = overrideResponse;
+    if (resp === null) {
+      resp = await l1Client.withNodeFailover(async (_, nodeUrl) => {
+        try {
+          return await l1Client.fetchJson(`${nodeUrl}/account/${cleanAddr}`, 5000);
+        } catch (err) {
+          if (err && (err.status === 404 || String(err.message || '').includes('HTTP 404'))) {
+            return { __notFound: true };
+          }
+          throw err;
+        }
+      });
+    }
+    if (resp && resp.__notFound) return zeroMap;
+    const mosaics = resp && resp.account && Array.isArray(resp.account.mosaics) ? resp.account.mosaics : null;
+    if (!mosaics) return null;
+    const out = { ...zeroMap };
+    for (const m of mosaics) {
+      let idHex = '';
+      if (Array.isArray(m.id) && m.id.length === 2) {
+        const lo = Number(m.id[0]);
+        const hi = Number(m.id[1]);
+        if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || lo < 0 || hi < 0 || lo > 0xffffffff || hi > 0xffffffff) {
+          continue;
+        }
+        idHex = ((hi >>> 0).toString(16).padStart(8, '0') + (lo >>> 0).toString(16).padStart(8, '0')).toUpperCase();
+      } else if (typeof m.id === 'string') {
+        idHex = m.id.replace(/^0x/i, '').trim().toUpperCase();
+      }
+      if (!wanted.has(idHex)) continue;
+      const amt = u64DtoToBigInt(m.amount);
+      if (amt === null) return null;
+      out[idHex] = amt;
+    }
+    return out;
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Resolve all bridge-controlled Sirius inventory addresses (burn vault + capped hot-float wallet)
+ * whose wrapped token holdings are NOT in user circulation.
+ */
+function getBridgeInventoryAddresses(cfg) {
+  const addrs = new Set();
+  const addClean = (raw) => {
+    const clean = String(raw || '').replace(/[- ]/g, '').trim().toUpperCase();
+    if (/^[VX][A-Z2-7]{39}$/.test(clean)) addrs.add(clean);
+  };
+  addClean(cfg.siriusBridgeAddress);
+  addClean(cfg.siriusHotFloatAddress);
+  return Array.from(addrs);
 }
 
 async function fetchSiriusMosaicSupplyAtomic(mosaicIdHex, overrideResponse = null) {
@@ -103,6 +185,7 @@ async function runReservesAudit({
   overrideConfig = null,
   overrideBscProvider = null,
   overrideSiriusSupply = null,
+  overrideSiriusInventory = null,
   autoPauseOnDeficit = true,
   customDb = null,
 } = {}) {
@@ -113,9 +196,48 @@ async function runReservesAudit({
   let anyPausedOnBsc = false;
   let bscVaultReachable = false;
 
+  // Fetch unissued/returned bridge inventory (burn vault + capped hot-float wallet) so pre-minted
+  // unissued float sitting in bridge wallets is NOT counted as user circulating supply.
+  // When overrideSiriusSupply is provided without overrideSiriusInventory (legacy unit tests),
+  // treat overrideSiriusSupply directly as circulating supply (inventory = 0n).
+  const inventoryAddresses = getBridgeInventoryAddresses(cfg);
+  const mosaicIdBySym = {
+    USDT: String(cfg.tokens?.USDT?.siriusMosaicId || '').replace(/^0x/i, '').trim().toUpperCase(),
+    BNB: String(cfg.tokens?.BNB?.siriusMosaicId || '').replace(/^0x/i, '').trim().toUpperCase(),
+  };
+  let bridgeInventoryBySym = { USDT: 0n, BNB: 0n };
+  let inventoryFetchFailed = false;
+
+  if (overrideSiriusInventory !== null) {
+    for (const sym of ['USDT', 'BNB']) {
+      if (overrideSiriusInventory[sym] !== undefined) {
+        bridgeInventoryBySym[sym] = BigInt(overrideSiriusInventory[sym]);
+      }
+    }
+  } else if (!overrideSiriusSupply && inventoryAddresses.length > 0) {
+    const wantedMosaicIds = Object.values(mosaicIdBySym).filter((id) => /^[0-9A-F]{16}$/.test(id));
+    if (wantedMosaicIds.length > 0) {
+      const results = await Promise.all(
+        inventoryAddresses.map((addr) => fetchSiriusAccountMosaicBalances(addr, wantedMosaicIds))
+      );
+      for (const balMap of results) {
+        if (!balMap) {
+          inventoryFetchFailed = true;
+          break;
+        }
+        for (const sym of ['USDT', 'BNB']) {
+          const mId = mosaicIdBySym[sym];
+          if (mId && balMap[mId] !== undefined) {
+            bridgeInventoryBySym[sym] += balMap[mId];
+          }
+        }
+      }
+    }
+  }
+
   for (const sym of ['USDT', 'BNB']) {
     const tok = cfg.tokens[sym];
-    const [siriusSupply, bscSnap] = await Promise.all([
+    const [siriusTotalSupply, bscSnap] = await Promise.all([
       overrideSiriusSupply && overrideSiriusSupply[sym] !== undefined
         ? Promise.resolve(BigInt(overrideSiriusSupply[sym]))
         : fetchSiriusMosaicSupplyAtomic(tok.siriusMosaicId),
@@ -127,14 +249,26 @@ async function runReservesAudit({
       if (bscSnap.isPaused) anyPausedOnBsc = true;
     }
 
-    if (bscSnap && siriusSupply !== null) {
+    const invAtomic = inventoryFetchFailed ? null : bridgeInventoryBySym[sym];
+    const siriusCirculating =
+      siriusTotalSupply !== null && invAtomic !== null
+        ? siriusTotalSupply > invAtomic
+          ? siriusTotalSupply - invAtomic
+          : 0n
+        : null;
+
+    if (bscSnap && siriusCirculating !== null) {
       const ev = evaluateSolvency({
         bscReserveAtomic: bscSnap.backingReserveSiriusAtomic,
-        siriusCirculatingAtomic: siriusSupply,
+        siriusCirculatingAtomic: siriusCirculating,
       });
       if (!ev.solvent) allSolvent = false;
       assets[sym] = {
         ...ev,
+        siriusTotalSupplyAtomic: siriusTotalSupply.toString(),
+        siriusTotalSupplyFloat: Number(siriusTotalSupply) / 1e6,
+        siriusBridgeInventoryAtomic: invAtomic.toString(),
+        siriusBridgeInventoryFloat: Number(invAtomic) / 1e6,
         status: ev.solvent ? 'BACKED_1_TO_1' : 'DEFICIT_ALERT',
         remainingDailyCapFloat: Number(bscSnap.remainingDailyCapWei / bridgeQuorum.BSC_TO_SIRIUS_SCALE) / 1e6,
         bscPaused: bscSnap.isPaused,
@@ -146,7 +280,9 @@ async function runReservesAudit({
         solvent: null,
         status: !cfg.contractsDeployed ? 'AWAITING_VAULT_DEPLOYMENT' : 'RPC_UNAVAILABLE',
         bscReserveFloat: bscSnap ? Number(bscSnap.backingReserveSiriusAtomic) / 1e6 : null,
-        siriusCirculatingFloat: siriusSupply !== null ? Number(siriusSupply) / 1e6 : null,
+        siriusTotalSupplyFloat: siriusTotalSupply !== null ? Number(siriusTotalSupply) / 1e6 : null,
+        siriusBridgeInventoryFloat: invAtomic !== null ? Number(invAtomic) / 1e6 : null,
+        siriusCirculatingFloat: siriusCirculating !== null ? Number(siriusCirculating) / 1e6 : null,
         bscTokenAddress: tok.bscTokenAddress,
         siriusMosaicId: tok.siriusMosaicId,
       };
@@ -268,6 +404,8 @@ function stopWatchtower() {
 module.exports = {
   u64DtoToBigInt,
   fetchSiriusMosaicSupplyAtomic,
+  fetchSiriusAccountMosaicBalances,
+  getBridgeInventoryAddresses,
   evaluateSolvency,
   runReservesAudit,
   getPublicReservesReport,
