@@ -50,6 +50,7 @@ describe("SiriusBridge Adversarial Red-Team & Autonomous Relayer E2E Suite", fun
     vault = await Vault.deploy(
       admin.address,
       guardian.address,
+      admin.address,
       ethers.toUtf8Bytes("V"),
       [v1.address, v2.address, v3.address],
       2
@@ -245,7 +246,7 @@ describe("SiriusBridge Adversarial Red-Team & Autonomous Relayer E2E Suite", fun
     ).to.be.revertedWithCustomError(vault, "InvalidOrDuplicateSigner");
   });
 
-  it("7. Rejects unquantized amounts, excessive fees (>5% & >quote), and spending accruedFees as backing", async function () {
+  it("7. Rejects unquantized amounts, fees exceeding quote, and spending accruedFees as backing", async function () {
     await usdt.connect(user).approve(await vault.getAddress(), ethers.parseEther("100"));
     await vault.connect(user).depositToken(await usdt.getAddress(), ethers.parseEther("100"), VALID_TESTNET_SIRIUS);
 
@@ -266,13 +267,13 @@ describe("SiriusBridge Adversarial Red-Team & Autonomous Relayer E2E Suite", fun
       vault.withdraw(pUnq.siriusTxHash, pUnq.token, pUnq.recipient, pUnq.amountWei, pUnq.feeWei, deadline, sUnq)
     ).to.be.revertedWithCustomError(vault, "UnquantizedAmount");
 
-    // Fee exceeding both quote ($1) and 5% hard cap ($5 on $100) -> $6 rejected
+    // Fee exceeding quote ($1 on $100 USDT) -> $2 rejected even though < 5% ($5)
     const pFee = {
       siriusTxHash: ethers.id("BAD_FEE"),
       token: await usdt.getAddress(),
       recipient: user.address,
       amountWei: ethers.parseEther("100"),
-      feeWei: ethers.parseEther("6"),
+      feeWei: ethers.parseEther("2"),
       deadline,
     };
     const sFee = await signWithdraw([v1, v2], vault, pFee);

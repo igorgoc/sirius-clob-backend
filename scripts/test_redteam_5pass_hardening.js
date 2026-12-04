@@ -24,12 +24,20 @@ const cosigner = require('../dashboard/trading_account_cosigner');
 const { ClobMarketMaker } = require('../scripts/clob_market_maker');
 
 let passed = 0;
+let failed = 0;
+let skipped = 0;
 async function test(name, fn) {
   try {
-    await fn();
+    const res = await fn();
+    if (res && res.__skipped) {
+      skipped++;
+      console.log(`  ⏭️  SKIPPED: ${name} (${res.reason || 'optional external dependency unavailable'})`);
+      return;
+    }
     passed++;
     console.log(`  ✅ ${name}`);
   } catch (err) {
+    failed++;
     console.error(`  ❌ ${name}:`, err.message);
     process.exitCode = 1;
   }
@@ -222,8 +230,13 @@ async function main() {
 
   await test('Pass 5: sirius-validator-node Dockerfile & docker-compose.yml drop root and preserve node.env secrets', () => {
     const valDir = path.resolve(__dirname, '../../sirius-validator-node');
-    const dockerfile = fs.readFileSync(path.join(valDir, 'Dockerfile'), 'utf8');
-    const compose = fs.readFileSync(path.join(valDir, 'docker-compose.yml'), 'utf8');
+    const dockerfilePath = path.join(valDir, 'Dockerfile');
+    const composePath = path.join(valDir, 'docker-compose.yml');
+    if (!fs.existsSync(dockerfilePath) || !fs.existsSync(composePath)) {
+      return { __skipped: true, reason: 'sibling repo ../sirius-validator-node not present in standalone clone' };
+    }
+    const dockerfile = fs.readFileSync(dockerfilePath, 'utf8');
+    const compose = fs.readFileSync(composePath, 'utf8');
     assert.ok(dockerfile.includes('USER node'), 'Dockerfile must run as non-root USER node');
     assert.strictEqual(
       compose.includes('SIRIUS_VM_AUTH_TOKEN=${SIRIUS_VM_AUTH_TOKEN:-}'),
@@ -1500,8 +1513,8 @@ async function main() {
     const flipped = (env.ciphertext[0] === '0' ? 'f' : '0') + env.ciphertext.slice(1);
     assert.throws(() => ks.decryptValidatorKeyEnvelope({ ...env, ciphertext: flipped }, pass), /Failed to decrypt/i);
 
-    // End-to-end CLI test against sirius-validator-node/scripts/keystore.js (init -> inspect -> verify -> encrypt + shred)
-    const cliPath = '/Users/igorgoc/Projects/sirius-validator-node/scripts/keystore.js';
+    // End-to-end CLI test against sibling sirius-validator-node/scripts/keystore.js when present
+    const cliPath = path.resolve(__dirname, '../../sirius-validator-node/scripts/keystore.js');
     if (fs.existsSync(cliPath)) {
       const ksDir = path.join(tmpDir, 'ks_cli_cluster');
       const passFile = path.join(tmpDir, 'ks_pass.txt');
@@ -1539,8 +1552,11 @@ async function main() {
 
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
 
-  console.log(`\n🎉 Red-Team 5-Pass Hardening Suite: ${passed} tests passed.\n`);
-  if (process.exitCode) process.exit(process.exitCode);
+  if (failed > 0 || process.exitCode) {
+    console.error(`\n❌ Red-Team 5-Pass Hardening Suite FAILED: ${failed} failed, ${passed} passed, ${skipped} skipped.\n`);
+    process.exit(1);
+  }
+  console.log(`\n🎉 Red-Team 5-Pass Hardening Suite: ${passed} tests passed${skipped ? ` (${skipped} skipped)` : ''}.\n`);
 }
 
 main().catch((err) => {

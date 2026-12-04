@@ -53,6 +53,7 @@ describe("SiriusBridgeVault & Keyless CREATE2 DepositForwarderFactory", function
     vault = await Vault.deploy(
       admin.address,
       guardian.address,
+      admin.address,
       ethers.toUtf8Bytes("V"),
       [v1.address, v2.address, v3.address],
       2
@@ -375,6 +376,7 @@ describe("SiriusBridgeVault & Keyless CREATE2 DepositForwarderFactory", function
     const mainnetVault = await Vault.deploy(
       admin.address,
       guardian.address,
+      admin.address,
       ethers.toUtf8Bytes("X"),
       [v1.address, v2.address, v3.address],
       2
@@ -456,5 +458,334 @@ describe("SiriusBridgeVault & Keyless CREATE2 DepositForwarderFactory", function
       )
     ).to.emit(vault, "Withdrawn");
     expect(await usdt.balanceOf(user.address) - balBefore).to.equal(ethers.parseEther("149"));
+  });
+
+  it("11. TimelockController enforces 48h delay on setValidatorSet/configureToken, deployer holds 0 roles, UNPAUSER_ROLE bypasses delay", async function () {
+    const [deployer, multisig, sepGuardian, , , tv1, tv2, tv3, tv4] = await ethers.getSigners();
+    const DELAY_48H = 172800;
+
+    const Timelock = await ethers.getContractFactory("BridgeTimelock");
+    const timelock = await Timelock.connect(deployer).deploy(
+      DELAY_48H,
+      [multisig.address],
+      [multisig.address],
+      ethers.ZeroAddress
+    );
+    await timelock.waitForDeployment();
+    const tlAddr = await timelock.getAddress();
+
+    const Vault = await ethers.getContractFactory("SiriusBridgeVault");
+    const govVault = await Vault.connect(deployer).deploy(
+      deployer.address,
+      sepGuardian.address,
+      multisig.address,
+      ethers.toUtf8Bytes("X"),
+      [tv1.address, tv2.address, tv3.address],
+      2
+    );
+    await govVault.waitForDeployment();
+    const govVaultAddr = await govVault.getAddress();
+
+    // Configure initial token, then hand off DEFAULT_ADMIN_ROLE to BridgeTimelock and renounce from deployer
+    await govVault.connect(deployer).configureToken(
+      ethers.ZeroAddress, true,
+      ethers.parseEther("0.01"), ethers.parseEther("0.25"), ethers.parseEther("1"),
+      ethers.parseEther("0.002"), 15
+    );
+    const ADMIN_ROLE = await govVault.DEFAULT_ADMIN_ROLE();
+    const GUARDIAN_ROLE = await govVault.GUARDIAN_ROLE();
+    const UNPAUSER_ROLE = await govVault.UNPAUSER_ROLE();
+    const TL_ADMIN_ROLE = await timelock.DEFAULT_ADMIN_ROLE();
+
+    await govVault.connect(deployer).grantRole(ADMIN_ROLE, tlAddr);
+    await govVault.connect(deployer).renounceRole(ADMIN_ROLE, deployer.address);
+
+    // Deployer holds ZERO roles on Vault and Timelock; admin (timelock) does NOT hold GUARDIAN_ROLE
+    expect(await govVault.hasRole(ADMIN_ROLE, deployer.address)).to.equal(false);
+    expect(await govVault.hasRole(GUARDIAN_ROLE, deployer.address)).to.equal(false);
+    expect(await govVault.hasRole(UNPAUSER_ROLE, deployer.address)).to.equal(false);
+    expect(await timelock.hasRole(TL_ADMIN_ROLE, deployer.address)).to.equal(false);
+    expect(await govVault.hasRole(GUARDIAN_ROLE, tlAddr)).to.equal(false);
+    expect(await govVault.hasRole(ADMIN_ROLE, tlAddr)).to.equal(true);
+    expect(await govVault.hasRole(UNPAUSER_ROLE, multisig.address)).to.equal(true);
+    expect(await govVault.hasRole(GUARDIAN_ROLE, sepGuardian.address)).to.equal(true);
+
+    // Direct calls to setValidatorSet / configureToken by multisig or deployer MUST revert
+    await expect(
+      govVault.connect(multisig).setValidatorSet([tv1.address, tv2.address, tv4.address], 2)
+    ).to.be.reverted;
+    await expect(
+      govVault.connect(deployer).configureToken(
+        ethers.ZeroAddress, true,
+        ethers.parseEther("0.01"), ethers.parseEther("100"), ethers.parseEther("100"),
+        ethers.parseEther("0.002"), 15
+      )
+    ).to.be.reverted;
+
+    // Schedule validator-set rotation via TimelockController
+    const setValData = govVault.interface.encodeFunctionData("setValidatorSet", [
+      [tv1.address, tv2.address, tv4.address],
+      2,
+    ]);
+    const salt = ethers.id("ROTATE_VAL_1");
+    await expect(
+      timelock.connect(multisig).schedule(govVaultAddr, 0, setValData, ethers.ZeroHash, salt, DELAY_48H)
+    ).to.emit(timelock, "CallScheduled");
+
+    // Attempting to execute before 48h delay MUST revert!
+    await ethers.provider.send("evm_increaseTime", [DELAY_48H - 10]);
+    await ethers.provider.send("evm_mine", []);
+    await expect(
+      timelock.connect(multisig).execute(govVaultAddr, 0, setValData, ethers.ZeroHash, salt)
+    ).to.be.reverted;
+
+    // After full 48h delay, execution succeeds and updates validator set!
+    await ethers.provider.send("evm_increaseTime", [15]);
+    await ethers.provider.send("evm_mine", []);
+    await expect(
+      timelock.connect(multisig).execute(govVaultAddr, 0, setValData, ethers.ZeroHash, salt)
+    )
+      .to.emit(timelock, "CallExecuted")
+      .and.to.emit(govVault, "ValidatorSetUpdated");
+    expect(await govVault.isValidator(tv4.address)).to.equal(true);
+    expect(await govVault.isValidator(tv3.address)).to.equal(false);
+
+    // Guardian can pause immediately, CANNOT unpause; multisig (UNPAUSER_ROLE) unpauses immediately without timelock!
+    await govVault.connect(sepGuardian).pause();
+    expect(await govVault.paused()).to.equal(true);
+    await expect(govVault.connect(sepGuardian).unpause()).to.be.reverted;
+    await govVault.connect(multisig).unpause();
+    expect(await govVault.paused()).to.equal(false);
+  });
+
+  it("12. Mainnet ('X') enforces >=3 validators and threshold >=2 on-chain in constructor & setValidatorSet", async function () {
+    const Vault = await ethers.getContractFactory("SiriusBridgeVault");
+    // < 3 validators rejected on Mainnet ('X')
+    await expect(
+      Vault.deploy(admin.address, guardian.address, admin.address, ethers.toUtf8Bytes("X"), [v1.address], 1)
+    ).to.be.revertedWithCustomError(Vault, "InvalidValidatorConfig");
+    await expect(
+      Vault.deploy(admin.address, guardian.address, admin.address, ethers.toUtf8Bytes("X"), [v1.address, v2.address], 2)
+    ).to.be.revertedWithCustomError(Vault, "InvalidValidatorConfig");
+    // threshold < 2 rejected on Mainnet ('X')
+    await expect(
+      Vault.deploy(admin.address, guardian.address, admin.address, ethers.toUtf8Bytes("X"), [v1.address, v2.address, v3.address], 1)
+    ).to.be.revertedWithCustomError(Vault, "InvalidValidatorConfig");
+
+    // 3 validators with threshold 2 succeeds
+    const xVault = await Vault.deploy(
+      admin.address, guardian.address, admin.address, ethers.toUtf8Bytes("X"), [v1.address, v2.address, v3.address], 2
+    );
+    await xVault.waitForDeployment();
+
+    // setValidatorSet cannot weaken Mainnet ('X') below 3 validators or threshold 2
+    await expect(
+      xVault.connect(admin).setValidatorSet([v1.address, v2.address], 2)
+    ).to.be.revertedWithCustomError(xVault, "InvalidValidatorConfig");
+    await expect(
+      xVault.connect(admin).setValidatorSet([v1.address, v2.address, v3.address], 1)
+    ).to.be.revertedWithCustomError(xVault, "InvalidValidatorConfig");
+  });
+
+  it("13. Tightened fee check: fee == quote passes, fee < quote passes, fee > quote reverts, minFee > 5% passes at quote", async function () {
+    // Fund vault with USDT & BNB
+    await usdt.connect(user).approve(await vault.getAddress(), ethers.parseEther("500"));
+    await vault.connect(user).depositToken(await usdt.getAddress(), ethers.parseEther("500"), VALID_TESTNET_SIRIUS);
+    await vault.connect(user).depositBNB(VALID_TESTNET_SIRIUS, { value: ethers.parseEther("1") });
+
+    const blk = await ethers.provider.getBlock("latest");
+    const deadline = BigInt(blk.timestamp + 3600);
+    const usdtAddr = await usdt.getAddress();
+
+    // (a) fee == quote ($1 on $100 USDT) passes
+    const quote100 = await vault.quoteWithdrawFee(usdtAddr, ethers.parseEther("100"));
+    expect(quote100).to.equal(ethers.parseEther("1"));
+    const pEq = {
+      siriusTxHash: ethers.id("FEE_EQ_QUOTE"),
+      token: usdtAddr,
+      recipient: user.address,
+      amountWei: ethers.parseEther("100"),
+      feeWei: quote100,
+      deadline,
+    };
+    await expect(
+      vault.withdraw(pEq.siriusTxHash, pEq.token, pEq.recipient, pEq.amountWei, pEq.feeWei, deadline, await signWithdraw([v1, v2], vault, pEq))
+    ).to.emit(vault, "Withdrawn");
+
+    // (b) fee < quote ($0.50 on $100 USDT, and 0 fee) passes
+    const pLt = {
+      siriusTxHash: ethers.id("FEE_LT_QUOTE"),
+      token: usdtAddr,
+      recipient: user.address,
+      amountWei: ethers.parseEther("100"),
+      feeWei: ethers.parseEther("0.5"),
+      deadline,
+    };
+    await expect(
+      vault.withdraw(pLt.siriusTxHash, pLt.token, pLt.recipient, pLt.amountWei, pLt.feeWei, deadline, await signWithdraw([v1, v2], vault, pLt))
+    ).to.emit(vault, "Withdrawn");
+
+    // (c) fee > quote ($2 on $100 USDT — even though $2 < 5% ($5)!) MUST revert with InvalidFee
+    const pGt = {
+      siriusTxHash: ethers.id("FEE_GT_QUOTE"),
+      token: usdtAddr,
+      recipient: user.address,
+      amountWei: ethers.parseEther("100"),
+      feeWei: ethers.parseEther("2"),
+      deadline,
+    };
+    await expect(
+      vault.withdraw(pGt.siriusTxHash, pGt.token, pGt.recipient, pGt.amountWei, pGt.feeWei, deadline, await signWithdraw([v1, v2], vault, pGt))
+    ).to.be.revertedWithCustomError(vault, "InvalidFee");
+
+    // (d) Small withdrawal where minFee > 5% of amount passes at fee == quote!
+    //     0.02 BNB: 5% = 0.001 BNB, minFeeWei = 0.002 BNB (10% > 5%) -> quote = 0.002 BNB MUST pass!
+    const smallAmt = ethers.parseEther("0.02");
+    const smallQuote = await vault.quoteWithdrawFee(ethers.ZeroAddress, smallAmt);
+    expect(smallQuote).to.equal(ethers.parseEther("0.002"));
+    const pSmall = {
+      siriusTxHash: ethers.id("SMALL_MINFEE_PASS"),
+      token: ethers.ZeroAddress,
+      recipient: user.address,
+      amountWei: smallAmt,
+      feeWei: smallQuote,
+      deadline,
+    };
+    await expect(
+      vault.withdraw(pSmall.siriusTxHash, pSmall.token, pSmall.recipient, pSmall.amountWei, pSmall.feeWei, deadline, await signWithdraw([v1, v2], vault, pSmall))
+    ).to.emit(vault, "Withdrawn");
+  });
+
+  it("14. Emergency reduce-only path: RISK_REDUCER_ROLE lowers caps/disables token/removes validator within floor; guardian & non-reducer revert", async function () {
+    const signers = await ethers.getSigners();
+    const [deployer, multisig, sepGuardian, depositor, , rv1, rv2, rv3, rv4, rv5] = signers;
+    const DELAY_48H = 172800;
+
+    const Timelock = await ethers.getContractFactory("BridgeTimelock");
+    const timelock = await Timelock.connect(deployer).deploy(DELAY_48H, [multisig.address], [multisig.address], ethers.ZeroAddress);
+    await timelock.waitForDeployment();
+    const tlAddr = await timelock.getAddress();
+
+    // Mainnet ('X') 3-of-5 launch config
+    const Vault = await ethers.getContractFactory("SiriusBridgeVault");
+    const xVault = await Vault.connect(deployer).deploy(
+      deployer.address,
+      sepGuardian.address,
+      multisig.address,
+      ethers.toUtf8Bytes("X"),
+      [rv1.address, rv2.address, rv3.address, rv4.address, rv5.address],
+      3
+    );
+    await xVault.waitForDeployment();
+
+    await xVault.connect(deployer).configureToken(
+      ethers.ZeroAddress, true,
+      ethers.parseEther("0.01"), ethers.parseEther("1"), ethers.parseEther("5"),
+      ethers.parseEther("0.002"), 15
+    );
+    const ADMIN_ROLE = await xVault.DEFAULT_ADMIN_ROLE();
+    const RISK_REDUCER_ROLE = await xVault.RISK_REDUCER_ROLE();
+    await xVault.connect(deployer).grantRole(ADMIN_ROLE, tlAddr);
+    await xVault.connect(deployer).renounceRole(ADMIN_ROLE, deployer.address);
+
+    // Role invariants: only multisig holds RISK_REDUCER_ROLE; role admin is DEFAULT_ADMIN_ROLE (Timelock)
+    expect(await xVault.hasRole(RISK_REDUCER_ROLE, multisig.address)).to.equal(true);
+    expect(await xVault.hasRole(RISK_REDUCER_ROLE, sepGuardian.address)).to.equal(false);
+    expect(await xVault.hasRole(RISK_REDUCER_ROLE, deployer.address)).to.equal(false);
+    expect(await xVault.hasRole(RISK_REDUCER_ROLE, tlAddr)).to.equal(false);
+    expect(await xVault.getRoleAdmin(RISK_REDUCER_ROLE)).to.equal(ADMIN_ROLE);
+
+    // Guardian & non-reducer CANNOT call any reduce-only function
+    await expect(
+      xVault.connect(sepGuardian).emergencyLowerCaps(ethers.ZeroAddress, ethers.parseEther("0.5"), ethers.parseEther("2"))
+    ).to.be.reverted;
+    await expect(
+      xVault.connect(depositor).emergencyLowerCaps(ethers.ZeroAddress, ethers.parseEther("0.5"), ethers.parseEther("2"))
+    ).to.be.reverted;
+    await expect(xVault.connect(sepGuardian).emergencyDisableToken(ethers.ZeroAddress)).to.be.reverted;
+    await expect(xVault.connect(sepGuardian).emergencyRemoveValidator(rv5.address)).to.be.reverted;
+
+    // Reducer CAN lower caps monotonically
+    await expect(
+      xVault.connect(multisig).emergencyLowerCaps(ethers.ZeroAddress, ethers.parseEther("0.5"), ethers.parseEther("2"))
+    )
+      .to.emit(xVault, "EmergencyCapsLowered")
+      .withArgs(ethers.ZeroAddress, ethers.parseEther("0.5"), ethers.parseEther("2"));
+
+    // Reducer CANNOT raise caps (single or daily) or set daily < single
+    await expect(
+      xVault.connect(multisig).emergencyLowerCaps(ethers.ZeroAddress, ethers.parseEther("0.6"), ethers.parseEther("2"))
+    ).to.be.revertedWithCustomError(xVault, "InvalidTokenConfig");
+    await expect(
+      xVault.connect(multisig).emergencyLowerCaps(ethers.ZeroAddress, ethers.parseEther("0.5"), ethers.parseEther("3"))
+    ).to.be.revertedWithCustomError(xVault, "InvalidTokenConfig");
+    await expect(
+      xVault.connect(multisig).emergencyLowerCaps(ethers.ZeroAddress, ethers.parseEther("0.5"), ethers.parseEther("0.4"))
+    ).to.be.revertedWithCustomError(xVault, "InvalidTokenConfig");
+
+    // Deposit BNB and sign an in-flight 3-of-5 withdrawal using [rv1, rv2, rv3]
+    await xVault.connect(depositor).depositBNB(VALID_MAINNET_SIRIUS, { value: ethers.parseEther("1") });
+    const blk = await ethers.provider.getBlock("latest");
+    const deadline = BigInt(blk.timestamp + 3600);
+    const p = {
+      siriusTxHash: ethers.id("EMERGENCY_REMOVE_SIG_TEST"),
+      token: ethers.ZeroAddress,
+      recipient: depositor.address,
+      amountWei: ethers.parseEther("0.2"),
+      feeWei: ethers.parseEther("0.002"),
+      deadline,
+    };
+    const inflightSigs = await signWithdraw([rv1, rv2, rv3], xVault, p);
+
+    // Emergency remove rv2 (middle element -> exercises swap-and-pop): 5 -> 4 validators, threshold stays 3
+    await expect(xVault.connect(multisig).emergencyRemoveValidator(rv2.address))
+      .to.emit(xVault, "EmergencyValidatorRemoved")
+      .withArgs(rv2.address)
+      .and.to.emit(xVault, "ValidatorSetUpdated");
+
+    expect(await xVault.isValidator(rv2.address)).to.equal(false);
+    expect(await xVault.validatorCount()).to.equal(4n);
+    expect(await xVault.validatorThreshold()).to.equal(3n);
+    const listAfter1 = await xVault.getValidators();
+    expect(listAfter1.length).to.equal(4);
+    expect(listAfter1).to.not.include(rv2.address);
+    for (const addr of listAfter1) {
+      expect(await xVault.isValidator(addr)).to.equal(true);
+    }
+
+    // In-flight signature bundle containing removed validator rv2 MUST revert!
+    await expect(
+      xVault.withdraw(p.siriusTxHash, p.token, p.recipient, p.amountWei, p.feeWei, deadline, inflightSigs)
+    ).to.be.revertedWithCustomError(xVault, "InvalidOrDuplicateSigner");
+
+    // Fresh 3-of-4 bundle from remaining validators [rv1, rv3, rv4] succeeds!
+    const freshSigs = await signWithdraw([rv1, rv3, rv4], xVault, p);
+    await expect(
+      xVault.withdraw(p.siriusTxHash, p.token, p.recipient, p.amountWei, p.feeWei, deadline, freshSigs)
+    ).to.emit(xVault, "Withdrawn");
+
+    // Remove a 2nd validator (4 -> 3 validators, threshold still 3) succeeds
+    await xVault.connect(multisig).emergencyRemoveValidator(rv5.address);
+    expect(await xVault.validatorCount()).to.equal(3n);
+
+    // Attempting to remove a 3rd validator (would drop to 2 < threshold 3 and < Mainnet floor 3) MUST revert!
+    await expect(
+      xVault.connect(multisig).emergencyRemoveValidator(rv4.address)
+    ).to.be.revertedWithCustomError(xVault, "InvalidValidatorConfig");
+
+    // Emergency disable token blocks deposits immediately, and reducer CANNOT re-enable without Timelock
+    await expect(xVault.connect(multisig).emergencyDisableToken(ethers.ZeroAddress))
+      .to.emit(xVault, "EmergencyTokenDisabled")
+      .withArgs(ethers.ZeroAddress);
+    await expect(
+      xVault.connect(depositor).depositBNB(VALID_MAINNET_SIRIUS, { value: ethers.parseEther("0.1") })
+    ).to.be.revertedWithCustomError(xVault, "TokenNotEnabled");
+    await expect(
+      xVault.connect(multisig).configureToken(
+        ethers.ZeroAddress, true,
+        ethers.parseEther("0.01"), ethers.parseEther("0.5"), ethers.parseEther("2"),
+        ethers.parseEther("0.002"), 15
+      )
+    ).to.be.reverted;
   });
 });

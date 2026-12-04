@@ -21,13 +21,27 @@ import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
  *     (chainId, verifyingContract, siriusTxHash, token, recipient, amountWei, feeWei, deadline).
  *  4. On-chain replay protection (processedWithdrawals[siriusTxHash]), per-tx ceilings, and
  *     rolling 24h outflow caps enforced directly in Solidity.
- *  5. Guardian role can ONLY pause(); admin has NO backdoor to withdraw user backing reserves
- *     (admin can only claim explicitly tracked accruedFees).
+ *  5. Governance & Role Separation:
+ *     - DEFAULT_ADMIN_ROLE (held by an OpenZeppelin TimelockController — 48h delay on Mainnet,
+ *       300s on Testnet — controlled by a multisig with timelock admin = address(0)) gates
+ *       setValidatorSet, configureToken, claimFees, and backing top-ups.
+ *       IMPORTANT: DEFAULT_ADMIN_ROLE CAN rotate the validator set and adjust withdrawal caps
+ *       after the timelock delay expires; user protection relies on the timelock delay,
+ *       multisig governance, and active Watchtower alerting on Timelock/Vault events.
+ *     - GUARDIAN_ROLE can ONLY pause() the vault in an emergency.
+ *     - UNPAUSER_ROLE (held directly by the multisig) can unpause() without waiting for the
+ *       timelock delay once an incident is resolved.
+ *     - RISK_REDUCER_ROLE (held directly by the multisig, never the guardian; role admin is
+ *       the Timelock) can execute strictly reduce-only emergency actions without delay:
+ *       emergencyLowerCaps, emergencyDisableToken, and emergencyRemoveValidator.
+ *     - claimFees() can only withdraw explicitly tracked accruedFees, not backing reserves.
  */
 contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     bytes32 public constant GUARDIAN_ROLE = keccak256("GUARDIAN_ROLE");
+    bytes32 public constant UNPAUSER_ROLE = keccak256("UNPAUSER_ROLE");
+    bytes32 public constant RISK_REDUCER_ROLE = keccak256("RISK_REDUCER_ROLE");
 
     uint256 public constant BSC_TO_SIRIUS_SCALE = 1e12; // 10^(18 - 6)
     uint16 public constant MAX_FEE_BPS = 500; // Hard ceiling: 5.00%
@@ -95,6 +109,9 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
     );
 
     event ValidatorSetUpdated(address[] validators, uint256 threshold);
+    event EmergencyCapsLowered(address indexed token, uint256 maxSingleWithdrawWei, uint256 maxDailyWithdrawWei);
+    event EmergencyTokenDisabled(address indexed token);
+    event EmergencyValidatorRemoved(address indexed validator);
     event FeesClaimed(address indexed token, address indexed to, uint256 amountWei);
     event BackingToppedUp(address indexed token, address indexed sender, uint256 amountWei);
 
@@ -121,11 +138,14 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
     constructor(
         address admin,
         address guardian,
+        address unpauser,
         bytes1 _siriusAddressPrefix,
         address[] memory initialValidators,
         uint256 initialThreshold
     ) EIP712("SiriusBridgeVault", "1") {
-        if (admin == address(0) || guardian == address(0)) revert InvalidAddress();
+        if (admin == address(0) || guardian == address(0) || unpauser == address(0)) {
+            revert InvalidAddress();
+        }
         if (_siriusAddressPrefix != bytes1("V") && _siriusAddressPrefix != bytes1("X")) {
             revert InvalidSiriusAddress();
         }
@@ -133,7 +153,8 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
 
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
         _grantRole(GUARDIAN_ROLE, guardian);
-        _grantRole(GUARDIAN_ROLE, admin);
+        _grantRole(UNPAUSER_ROLE, unpauser);
+        _grantRole(RISK_REDUCER_ROLE, unpauser);
 
         _setValidatorSet(initialValidators, initialThreshold);
     }
@@ -291,9 +312,7 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
         if (feeWei >= amountWei || (feeWei % BSC_TO_SIRIUS_SCALE) != 0) {
             revert InvalidFee(feeWei, amountWei);
         }
-        uint256 expectedMaxFee = quoteWithdrawFee(token, amountWei);
-        uint256 hardFeeCeiling = (amountWei * MAX_FEE_BPS) / 10_000;
-        if (feeWei > expectedMaxFee && feeWei > hardFeeCeiling) {
+        if (feeWei > quoteWithdrawFee(token, amountWei)) {
             revert InvalidFee(feeWei, amountWei);
         }
 
@@ -368,8 +387,88 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
         _pause();
     }
 
-    function unpause() external onlyRole(DEFAULT_ADMIN_ROLE) {
+    function unpause() external onlyRole(UNPAUSER_ROLE) {
         _unpause();
+    }
+
+    /**
+     * @notice Strictly reduce-only emergency cap lowering (bypasses timelock; raising caps stays timelocked).
+     */
+    function emergencyLowerCaps(
+        address token,
+        uint256 newMaxSingleWithdrawWei,
+        uint256 newMaxDailyWithdrawWei
+    ) external onlyRole(RISK_REDUCER_ROLE) {
+        TokenConfig storage cfg = tokenConfigs[token];
+        if (!cfg.enabled) revert TokenNotEnabled(token);
+        if (
+            newMaxSingleWithdrawWei == 0 ||
+            newMaxSingleWithdrawWei > cfg.maxSingleWithdrawWei ||
+            newMaxDailyWithdrawWei > cfg.maxDailyWithdrawWei ||
+            newMaxDailyWithdrawWei < newMaxSingleWithdrawWei
+        ) {
+            revert InvalidTokenConfig();
+        }
+        cfg.maxSingleWithdrawWei = newMaxSingleWithdrawWei;
+        cfg.maxDailyWithdrawWei = newMaxDailyWithdrawWei;
+
+        emit EmergencyCapsLowered(token, newMaxSingleWithdrawWei, newMaxDailyWithdrawWei);
+        emit TokenConfigured(
+            token,
+            cfg.enabled,
+            cfg.minDepositWei,
+            cfg.maxSingleWithdrawWei,
+            cfg.maxDailyWithdrawWei,
+            cfg.minFeeWei,
+            cfg.feeBps
+        );
+    }
+
+    /**
+     * @notice Strictly reduce-only emergency token disable (re-enabling stays timelocked via configureToken).
+     */
+    function emergencyDisableToken(address token) external onlyRole(RISK_REDUCER_ROLE) {
+        TokenConfig storage cfg = tokenConfigs[token];
+        if (!cfg.enabled) revert TokenNotEnabled(token);
+        cfg.enabled = false;
+
+        emit EmergencyTokenDisabled(token);
+        emit TokenConfigured(
+            token,
+            false,
+            cfg.minDepositWei,
+            cfg.maxSingleWithdrawWei,
+            cfg.maxDailyWithdrawWei,
+            cfg.minFeeWei,
+            cfg.feeBps
+        );
+    }
+
+    /**
+     * @notice Strictly reduce-only emergency validator removal (bypasses timelock; adding/changing threshold stays timelocked).
+     *         Does NOT change validatorThreshold; enforces floor (newLen >= threshold, and >= 3 on Mainnet 'X').
+     */
+    function emergencyRemoveValidator(address validator) external onlyRole(RISK_REDUCER_ROLE) {
+        if (!isValidator[validator]) revert InvalidValidatorConfig();
+        uint256 len = _validatorList.length;
+        uint256 newLen = len - 1;
+        if (newLen < validatorThreshold) revert InvalidValidatorConfig();
+        if (siriusAddressPrefix == bytes1("X") && newLen < 3) revert InvalidValidatorConfig();
+
+        isValidator[validator] = false;
+        for (uint256 i = 0; i < len; ++i) {
+            if (_validatorList[i] == validator) {
+                if (i != newLen) {
+                    _validatorList[i] = _validatorList[newLen];
+                }
+                _validatorList.pop();
+                break;
+            }
+        }
+        validatorCount = newLen;
+
+        emit EmergencyValidatorRemoved(validator);
+        emit ValidatorSetUpdated(_validatorList, validatorThreshold);
     }
 
     function configureToken(
@@ -418,6 +517,9 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
     function _setValidatorSet(address[] memory newValidators, uint256 newThreshold) internal {
         uint256 len = newValidators.length;
         if (len == 0 || len > MAX_VALIDATORS || newThreshold == 0 || newThreshold > len) {
+            revert InvalidValidatorConfig();
+        }
+        if (siriusAddressPrefix == bytes1("X") && (len < 3 || newThreshold < 2)) {
             revert InvalidValidatorConfig();
         }
         // Clear old set

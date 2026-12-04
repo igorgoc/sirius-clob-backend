@@ -17,9 +17,41 @@ const bridgeAlerts = require('./bridge_alerts');
 
 const WATCHTOWER_INTERVAL_MS = Math.max(5_000, Number(process.env.BRIDGE_WATCHTOWER_INTERVAL_MS) || 60_000);
 const MAINNET_MISSING_TELEMETRY_PAUSE_STREAK = 3;
+const GOV_POLL_LOOKBACK_BLOCKS = 200;
+const GOV_POLL_MAX_RANGE = 500;
 let watchtowerTimer = null;
 let lastReport = null;
 let consecutiveMissingStreak = 0;
+
+const VAULT_GOV_IFACE = new ethers.Interface([
+  'event Paused(address account)',
+  'event ValidatorSetUpdated(address[] validators, uint256 threshold)',
+  'event TokenConfigured(address indexed token, bool enabled, uint256 minDepositWei, uint256 maxSingleWithdrawWei, uint256 maxDailyWithdrawWei, uint256 minFeeWei, uint16 feeBps)',
+  'event EmergencyCapsLowered(address indexed token, uint256 maxSingleWithdrawWei, uint256 maxDailyWithdrawWei)',
+  'event EmergencyTokenDisabled(address indexed token)',
+  'event EmergencyValidatorRemoved(address indexed validator)',
+]);
+
+const TIMELOCK_GOV_IFACE = new ethers.Interface([
+  'event CallScheduled(bytes32 indexed id, uint256 indexed index, address target, uint256 value, bytes data, bytes32 predecessor, uint256 delay)',
+  'event CallExecuted(bytes32 indexed id, uint256 indexed index, address target, uint256 value, bytes data)',
+  'event Cancelled(bytes32 indexed id)',
+]);
+
+const VAULT_GOV_TOPICS = [
+  VAULT_GOV_IFACE.getEvent('Paused').topicHash,
+  VAULT_GOV_IFACE.getEvent('ValidatorSetUpdated').topicHash,
+  VAULT_GOV_IFACE.getEvent('TokenConfigured').topicHash,
+  VAULT_GOV_IFACE.getEvent('EmergencyCapsLowered').topicHash,
+  VAULT_GOV_IFACE.getEvent('EmergencyTokenDisabled').topicHash,
+  VAULT_GOV_IFACE.getEvent('EmergencyValidatorRemoved').topicHash,
+];
+
+const TIMELOCK_GOV_TOPICS = [
+  TIMELOCK_GOV_IFACE.getEvent('CallScheduled').topicHash,
+  TIMELOCK_GOV_IFACE.getEvent('CallExecuted').topicHash,
+  TIMELOCK_GOV_IFACE.getEvent('Cancelled').topicHash,
+];
 
 function u64DtoToBigInt(dto) {
   if (dto === undefined || dto === null) return null;
@@ -412,11 +444,147 @@ async function getPublicReservesReport({ forceRefresh = false, allowBypassCooldo
   return await runReservesAudit({ autoPauseOnDeficit: false });
 }
 
+/**
+ * Monitor BridgeTimelock & SiriusBridgeVault on-chain governance/security events and fire
+ * immediate Telegram alerts via bridge_alerts.js so the timelock delay actually warns operators.
+ *
+ * Monitored events:
+ *  - TimelockController: CallScheduled, CallExecuted, Cancelled
+ *  - SiriusBridgeVault:  Paused, ValidatorSetUpdated, TokenConfigured
+ */
+async function pollGovernanceEvents({
+  overrideConfig = null,
+  overrideBscProvider = null,
+  customDb = null,
+  alertFn = null,
+} = {}) {
+  const cfg = overrideConfig || bridgeQuorum.getActiveBridgeConfig();
+  const hasVault = ethers.isAddress(cfg.vaultAddress);
+  const hasTimelock = ethers.isAddress(cfg.timelockAddress);
+  if (!hasVault && !hasTimelock) {
+    return { ok: true, skipped: true, reason: 'no_contracts_configured', alerts: [] };
+  }
+
+  const sendAlert = typeof alertFn === 'function' ? alertFn : bridgeAlerts.sendBridgeAlert;
+  const cursorKey = `watchtower_gov_block_${cfg.networkEnv}`;
+
+  const runWithProvider = async (provider) => {
+    const latestBlock = Number(await provider.getBlockNumber());
+    if (!Number.isFinite(latestBlock) || latestBlock < 0) {
+      throw new Error('Invalid latestBlock from BSC RPC');
+    }
+
+    const savedRaw = clobDb.getBridgeCursor(cursorKey, customDb);
+    const savedBlock = savedRaw !== null && /^\d+$/.test(String(savedRaw)) ? Number(savedRaw) : null;
+    const fromBlock =
+      savedBlock !== null
+        ? savedBlock + 1
+        : Math.max(0, latestBlock - GOV_POLL_LOOKBACK_BLOCKS);
+
+    if (fromBlock > latestBlock) {
+      return { ok: true, fromBlock, toBlock: latestBlock, alerts: [] };
+    }
+
+    const toBlock = Math.min(latestBlock, fromBlock + GOV_POLL_MAX_RANGE - 1);
+    const alerts = [];
+
+    if (hasVault) {
+      const vaultLogs = await provider.getLogs({
+        address: cfg.vaultAddress,
+        fromBlock,
+        toBlock,
+        topics: [VAULT_GOV_TOPICS],
+      });
+      for (const log of vaultLogs) {
+        let parsed = null;
+        try {
+          parsed = VAULT_GOV_IFACE.parseLog(log);
+        } catch (_) {
+          continue;
+        }
+        if (!parsed) continue;
+        let title = `BRIDGE VAULT ${parsed.name} (${cfg.networkEnv})`;
+        let body = `Block #${log.blockNumber} tx=${log.transactionHash}\nVault=${cfg.vaultAddress}`;
+        if (parsed.name === 'Paused') {
+          body += `\nPausedBy=${parsed.args.account}`;
+        } else if (parsed.name === 'ValidatorSetUpdated') {
+          const vals = Array.from(parsed.args.validators || []);
+          body += `\nThreshold=${parsed.args.threshold.toString()}/${vals.length}\nValidators=${vals.join(', ')}`;
+        } else if (parsed.name === 'TokenConfigured') {
+          body +=
+            `\nToken=${parsed.args.token} enabled=${parsed.args.enabled}` +
+            `\nMaxSingle=${parsed.args.maxSingleWithdrawWei.toString()} MaxDaily=${parsed.args.maxDailyWithdrawWei.toString()}` +
+            `\nMinFee=${parsed.args.minFeeWei.toString()} FeeBps=${parsed.args.feeBps.toString()}`;
+        } else if (parsed.name === 'EmergencyCapsLowered') {
+          body +=
+            `\nToken=${parsed.args.token}` +
+            `\nNewMaxSingle=${parsed.args.maxSingleWithdrawWei.toString()} NewMaxDaily=${parsed.args.maxDailyWithdrawWei.toString()}`;
+        } else if (parsed.name === 'EmergencyTokenDisabled') {
+          body += `\nToken=${parsed.args.token} DISABLED via RISK_REDUCER_ROLE`;
+        } else if (parsed.name === 'EmergencyValidatorRemoved') {
+          body += `\nRemovedValidator=${parsed.args.validator} via RISK_REDUCER_ROLE`;
+        }
+        const key = `gov:vault:${parsed.name}:${log.transactionHash}:${log.index ?? log.logIndex ?? 0}`;
+        alerts.push({ source: 'vault', event: parsed.name, blockNumber: log.blockNumber, txHash: log.transactionHash, title, body });
+        await Promise.resolve(sendAlert(title, body, { key, cooldownMs: 0 })).catch(() => {});
+      }
+    }
+
+    if (hasTimelock) {
+      const tlLogs = await provider.getLogs({
+        address: cfg.timelockAddress,
+        fromBlock,
+        toBlock,
+        topics: [TIMELOCK_GOV_TOPICS],
+      });
+      for (const log of tlLogs) {
+        let parsed = null;
+        try {
+          parsed = TIMELOCK_GOV_IFACE.parseLog(log);
+        } catch (_) {
+          continue;
+        }
+        if (!parsed) continue;
+        let title = `BRIDGE TIMELOCK ${parsed.name} (${cfg.networkEnv})`;
+        let body = `Block #${log.blockNumber} tx=${log.transactionHash}\nTimelock=${cfg.timelockAddress}\nOperationId=${parsed.args.id}`;
+        if (parsed.name === 'CallScheduled') {
+          body +=
+            `\nTarget=${parsed.args.target} Value=${parsed.args.value.toString()}` +
+            `\nDelay=${parsed.args.delay.toString()}s Selector=${String(parsed.args.data || '').slice(0, 10)}`;
+        } else if (parsed.name === 'CallExecuted') {
+          body +=
+            `\nTarget=${parsed.args.target} Value=${parsed.args.value.toString()}` +
+            `\nSelector=${String(parsed.args.data || '').slice(0, 10)}`;
+        }
+        const key = `gov:timelock:${parsed.name}:${log.transactionHash}:${log.index ?? log.logIndex ?? 0}`;
+        alerts.push({ source: 'timelock', event: parsed.name, blockNumber: log.blockNumber, txHash: log.transactionHash, title, body });
+        await Promise.resolve(sendAlert(title, body, { key, cooldownMs: 0 })).catch(() => {});
+      }
+    }
+
+    clobDb.setBridgeCursor(cursorKey, String(toBlock), customDb);
+    return { ok: true, fromBlock, toBlock, alerts };
+  };
+
+  if (overrideBscProvider) {
+    return await runWithProvider(overrideBscProvider);
+  }
+  for (const url of cfg.bscRpcUrls || []) {
+    try {
+      const provider = new ethers.JsonRpcProvider(url, cfg.bscChainId, { staticNetwork: true });
+      return await runWithProvider(provider);
+    } catch (_) {}
+  }
+  return { ok: false, error: 'All BSC RPC URLs unavailable for governance event polling', alerts: [] };
+}
+
 function startWatchtower() {
   if (watchtowerTimer) return;
   runReservesAudit({ autoPauseOnDeficit: true }).catch(() => {});
+  pollGovernanceEvents().catch(() => {});
   watchtowerTimer = setInterval(() => {
     runReservesAudit({ autoPauseOnDeficit: true }).catch(() => {});
+    pollGovernanceEvents().catch(() => {});
   }, WATCHTOWER_INTERVAL_MS);
   if (typeof watchtowerTimer.unref === 'function') watchtowerTimer.unref();
 }
@@ -435,6 +603,7 @@ module.exports = {
   getBridgeInventoryAddresses,
   evaluateSolvency,
   runReservesAudit,
+  pollGovernanceEvents,
   getPublicReservesReport,
   startWatchtower,
   stopWatchtower,

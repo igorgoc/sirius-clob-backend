@@ -44,11 +44,24 @@ const WITHDRAW_EIP712_TYPES = {
   ],
 };
 
+const EXPECTED_BRIDGE_ABI_VERSION = 2;
+
 function loadDeploymentManifest(networkKey) {
   const file = path.join(__dirname, '..', 'contracts', 'bsc-bridge', 'deployments', `${networkKey}.json`);
   try {
     if (fs.existsSync(file)) {
-      return JSON.parse(fs.readFileSync(file, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const manifestAbiVersion = Number(parsed?.abiVersion || 0);
+      const hasTimelock = ethers.isAddress(parsed?.timelockAddress || '');
+      if (manifestAbiVersion !== EXPECTED_BRIDGE_ABI_VERSION || !hasTimelock) {
+        console.warn(
+          `[BridgeQuorum] Ignoring incompatible deployment manifest ${networkKey}.json ` +
+            `(abiVersion=${manifestAbiVersion}, expected=${EXPECTED_BRIDGE_ABI_VERSION}, hasTimelock=${hasTimelock}). ` +
+            `Redeploy with updated TimelockController/SiriusBridgeVault ABI.`
+        );
+        return null;
+      }
+      return parsed;
     }
   } catch (_) {}
   return null;
@@ -90,6 +103,12 @@ function getActiveBridgeConfig() {
   const factoryAddress = String(
     (isMainnet ? process.env.BSC_MAINNET_FACTORY_ADDRESS : process.env.BSC_TESTNET_FACTORY_ADDRESS) ||
       manifest.factoryAddress ||
+      ''
+  ).trim();
+
+  const timelockAddress = String(
+    (isMainnet ? process.env.BSC_MAINNET_TIMELOCK_ADDRESS : process.env.BSC_TESTNET_TIMELOCK_ADDRESS) ||
+      manifest.timelockAddress ||
       ''
   ).trim();
 
@@ -254,6 +273,7 @@ function getActiveBridgeConfig() {
     mainnetMosaicsConfigured: isMainnet ? mainnetMosaicsConfigured : true,
     vaultAddress: ethers.isAddress(vaultAddress) ? ethers.getAddress(vaultAddress) : '',
     factoryAddress: ethers.isAddress(factoryAddress) ? ethers.getAddress(factoryAddress) : '',
+    timelockAddress: ethers.isAddress(timelockAddress) ? ethers.getAddress(timelockAddress) : '',
     usdtContract: ethers.isAddress(usdtContract) ? ethers.getAddress(usdtContract) : '',
     bscRpcUrls,
     minBscConfirmations: Number(process.env.BSC_BRIDGE_MIN_CONFIRMATIONS || (isMainnet ? 20 : 15)),
@@ -610,12 +630,11 @@ async function signWithdrawalQuorum(
     return { ok: false, code: 'INVALID_FEE', error: 'feeWei must be < amountWei and multiple of 1e12' };
   }
   const amtAtomic = amtWeiBi / BSC_TO_SIRIUS_SCALE;
-  // Mirror SiriusBridgeVault._validateAndRecordWithdraw fee ceiling check so we never sign a proof that reverts on-chain
+  // Mirror SiriusBridgeVault._validateAndRecordWithdraw fee check: feeWei <= quoteWithdrawFee(token, amountWei)
   const pctFeeAtomic = (amtAtomic * BigInt(tok.feeBps) + 9999n) / 10_000n;
   const expectedMaxFeeWei = (pctFeeAtomic > tok.minFeeAtomic ? pctFeeAtomic : tok.minFeeAtomic) * BSC_TO_SIRIUS_SCALE;
-  const hardFeeCeilingWei = (amtWeiBi * BigInt(MAX_FEE_BPS)) / 10_000n;
-  if (feeWeiBi > expectedMaxFeeWei && feeWeiBi > hardFeeCeilingWei) {
-    return { ok: false, code: 'FEE_EXCEEDS_CEILING', error: 'feeWei exceeds protocol fee ceiling (5% / quoted fee)' };
+  if (feeWeiBi > expectedMaxFeeWei) {
+    return { ok: false, code: 'FEE_EXCEEDS_CEILING', error: 'feeWei exceeds quoted protocol fee' };
   }
   if (amtAtomic > tok.maxSingleWithdrawAtomic) {
     return { ok: false, code: 'EXCEEDS_SINGLE_CAP', error: `Amount exceeds single cap for ${sym}` };

@@ -227,12 +227,14 @@ test('4. Round 7 Infra, DoS & Build Hardening (Dockerfile, .dockerignore, server
 test('5. Round 8 Day-0 Deploy, Bridge API & Frontend Race Guards', () => {
   const deployJs = fs.readFileSync(path.join(ROOT, 'contracts/bsc-bridge/scripts/deploy.js'), 'utf8');
   assert.ok(
-    deployJs.includes('admin.toLowerCase() !== deployer.address.toLowerCase()'),
-    'deploy.js must never renounce admin role if admin === deployer'
+    deployJs.includes('BridgeTimelock') && deployJs.includes('ethers.ZeroAddress'),
+    'deploy.js must deploy BridgeTimelock with admin = address(0)'
   );
   assert.ok(
-    deployJs.includes('FAIL-CLOSED: Mainnet admin handoff incomplete'),
-    'deploy.js must verify on-chain admin handoff completed'
+    deployJs.includes('FAIL-CLOSED: Post-deploy role invariants failed') &&
+      deployJs.includes('deployerHasVaultAdmin') &&
+      deployJs.includes('deployerHasTimelockAdmin'),
+    'deploy.js must verify on-chain timelock handoff and zero deployer admin roles'
   );
 
   const srv = fs.readFileSync(path.join(ROOT, 'dashboard/server.js'), 'utf8');

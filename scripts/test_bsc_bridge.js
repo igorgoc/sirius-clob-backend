@@ -924,5 +924,129 @@ function createTempDb() {
     assert.ok(invAddrs.includes(coldAddr));
   });
 
+  await test('21. P0-3 Governance Watchtower Alerts (Timelock + Vault events) & Tightened Quorum Fee Parity', async () => {
+    const db = createTempDb();
+    const vaultAddr = '0x1111111111111111111111111111111111111111';
+    const timelockAddr = '0x2222222222222222222222222222222222222222';
+    const guardianAddr = '0x3333333333333333333333333333333333333333';
+
+    const vaultIface = new ethers.Interface([
+      'event Paused(address account)',
+      'event ValidatorSetUpdated(address[] validators, uint256 threshold)',
+      'event TokenConfigured(address indexed token, bool enabled, uint256 minDepositWei, uint256 maxSingleWithdrawWei, uint256 maxDailyWithdrawWei, uint256 minFeeWei, uint16 feeBps)',
+      'event EmergencyCapsLowered(address indexed token, uint256 maxSingleWithdrawWei, uint256 maxDailyWithdrawWei)',
+      'event EmergencyTokenDisabled(address indexed token)',
+      'event EmergencyValidatorRemoved(address indexed validator)',
+    ]);
+    const tlIface = new ethers.Interface([
+      'event CallScheduled(bytes32 indexed id, uint256 indexed index, address target, uint256 value, bytes data, bytes32 predecessor, uint256 delay)',
+      'event CallExecuted(bytes32 indexed id, uint256 indexed index, address target, uint256 value, bytes data)',
+      'event Cancelled(bytes32 indexed id)',
+    ]);
+
+    const encodeLog = (iface, name, args, address, blockNumber, txHash, index) => {
+      const encoded = iface.encodeEventLog(iface.getEvent(name), args);
+      return { address, topics: encoded.topics, data: encoded.data, blockNumber, transactionHash: txHash, index };
+    };
+
+    const opId = ethers.id('OP_TEST_1');
+    const vaultLogs = [
+      encodeLog(vaultIface, 'Paused', [guardianAddr], vaultAddr, 500, '0x' + '11'.repeat(32), 0),
+      encodeLog(vaultIface, 'ValidatorSetUpdated', [[vaultAddr, timelockAddr, guardianAddr], 2], vaultAddr, 501, '0x' + '22'.repeat(32), 1),
+      encodeLog(vaultIface, 'TokenConfigured', [ethers.ZeroAddress, true, 10000000000000000n, 250000000000000000n, 1000000000000000000n, 2000000000000000n, 15], vaultAddr, 502, '0x' + '33'.repeat(32), 2),
+      encodeLog(vaultIface, 'EmergencyCapsLowered', [ethers.ZeroAddress, 100000000000000000n, 500000000000000000n], vaultAddr, 502, '0x' + '34'.repeat(32), 3),
+      encodeLog(vaultIface, 'EmergencyTokenDisabled', [ethers.ZeroAddress], vaultAddr, 502, '0x' + '35'.repeat(32), 4),
+      encodeLog(vaultIface, 'EmergencyValidatorRemoved', [guardianAddr], vaultAddr, 502, '0x' + '36'.repeat(32), 5),
+    ];
+    const tlLogs = [
+      encodeLog(tlIface, 'CallScheduled', [opId, 0n, vaultAddr, 0n, '0x12345678', ethers.ZeroHash, 172800n], timelockAddr, 503, '0x' + '44'.repeat(32), 0),
+      encodeLog(tlIface, 'CallExecuted', [opId, 0n, vaultAddr, 0n, '0x12345678'], timelockAddr, 504, '0x' + '55'.repeat(32), 1),
+      encodeLog(tlIface, 'Cancelled', [opId], timelockAddr, 505, '0x' + '66'.repeat(32), 2),
+    ];
+
+    const mockProvider = {
+      async getBlockNumber() { return 510; },
+      async getLogs(filter) {
+        if (filter.address.toLowerCase() === vaultAddr.toLowerCase()) return vaultLogs;
+        if (filter.address.toLowerCase() === timelockAddr.toLowerCase()) return tlLogs;
+        return [];
+      },
+    };
+
+    const sentAlerts = [];
+    const govCfg = { ...baseCfg, vaultAddress: vaultAddr, timelockAddress: timelockAddr };
+    const r1 = await watchtower.pollGovernanceEvents({
+      overrideConfig: govCfg,
+      overrideBscProvider: mockProvider,
+      customDb: db,
+      alertFn: async (title, body, opts) => {
+        sentAlerts.push({ title, body, opts });
+        return { ok: true, sent: true };
+      },
+    });
+    assert.strictEqual(r1.ok, true);
+    assert.strictEqual(r1.alerts.length, 9);
+    assert.strictEqual(sentAlerts.length, 9);
+    const eventNames = r1.alerts.map((a) => a.event);
+    for (const expected of [
+      'Paused',
+      'ValidatorSetUpdated',
+      'TokenConfigured',
+      'EmergencyCapsLowered',
+      'EmergencyTokenDisabled',
+      'EmergencyValidatorRemoved',
+      'CallScheduled',
+      'CallExecuted',
+      'Cancelled',
+    ]) {
+      assert.ok(eventNames.includes(expected), `Missing governance alert for ${expected}`);
+    }
+
+    // Legacy pre-Timelock bscTestnet.json (missing abiVersion: 2 / timelockAddress) MUST NOT be loaded by getActiveBridgeConfig()
+    const liveCfg = bridge.getActiveBridgeConfig();
+    if (!process.env.BSC_TESTNET_VAULT_ADDRESS) {
+      assert.strictEqual(liveCfg.vaultAddress, '', 'Legacy bscTestnet.json without abiVersion=2/timelockAddress must be ignored');
+    }
+
+    // Second poll at same latestBlock MUST NOT duplicate alerts (cursor persisted at 510)
+    const r2 = await watchtower.pollGovernanceEvents({
+      overrideConfig: govCfg,
+      overrideBscProvider: mockProvider,
+      customDb: db,
+      alertFn: async () => { throw new Error('Should not fire duplicate alerts'); },
+    });
+    assert.strictEqual(r2.ok, true);
+    assert.strictEqual(r2.alerts.length, 0);
+    db.close();
+
+    // Tightened quorum fee check parity:
+    // (a) fee > quote ($2 on $100 USDT where quote=$1 and 5%=$5) MUST be rejected
+    const badFeeQ = await bridge.signWithdrawalQuorum(
+      {
+        siriusTxHash: 'A'.repeat(64),
+        token: 'USDT',
+        recipient: SAMPLE_BSC_USER,
+        amountWei: ethers.parseEther('100').toString(),
+        feeWei: ethers.parseEther('2').toString(),
+      },
+      { overrideConfig: baseCfg }
+    );
+    assert.strictEqual(badFeeQ.ok, false);
+    assert.strictEqual(badFeeQ.code, 'FEE_EXCEEDS_CEILING');
+
+    // (b) Small withdrawal where minFee > 5% (0.02 BNB: 5%=0.001, minFee=0.002) MUST pass at fee == quote
+    const smallFeeQ = await bridge.signWithdrawalQuorum(
+      {
+        siriusTxHash: 'B'.repeat(64),
+        token: 'BNB',
+        recipient: SAMPLE_BSC_USER,
+        amountWei: ethers.parseEther('0.02').toString(),
+        feeWei: ethers.parseEther('0.002').toString(),
+      },
+      { overrideConfig: baseCfg }
+    );
+    assert.strictEqual(smallFeeQ.ok, true);
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();
