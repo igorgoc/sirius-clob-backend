@@ -202,6 +202,11 @@ async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn 
   const tok = cfg.tokens[String(transfer.token || '').toUpperCase()];
   if (!tok) throw new Error(`Unsupported token ${transfer.token}`);
 
+  const destCheck = bridgeQuorum.validateSiriusAddress(transfer.dest_address, cfg.siriusNetworkType);
+  if (!destCheck.valid) {
+    throw new Error(`Invalid Sirius delivery address for ${cfg.networkEnv}: ${destCheck.error}`);
+  }
+
   if (cfg.isMainnet) {
     await assertHotFloatNotMosaicOwner(tok.siriusMosaicId, deliveryAccount.publicKey, overrideMosaicResp);
   }

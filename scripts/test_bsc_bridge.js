@@ -774,5 +774,85 @@ function createTempDb() {
     assert.strictEqual(withRealMainnetMosaics.ready, true);
   });
 
+  await test('18. Round 7 Audit: Mainnet delivery prefix guard, Solidity fee-ceiling parity & cross-network DB isolation', async () => {
+    const relayer = require('../dashboard/bridge_relayer');
+    // (a) signWithdrawalQuorum mirrors Solidity 5% / quoted fee ceiling
+    const overFee = await bridge.signWithdrawalQuorum(
+      {
+        siriusTxHash: 'D'.repeat(64),
+        token: 'USDT',
+        recipient: SAMPLE_BSC_USER,
+        amountWei: ethers.parseEther('100').toString(),
+        feeWei: ethers.parseEther('10').toString(), // 10% > 5% MAX_FEE_BPS and > 1 USDT quoted fee
+      },
+      { overrideConfig: baseCfg }
+    );
+    assert.strictEqual(overFee.ok, false);
+    assert.strictEqual(overFee.code, 'FEE_EXCEEDS_CEILING');
+
+    // (b) defaultDeliverSiriusDeposit rejects Testnet V... recipient when configured for Mainnet (184)
+    const hotAcc = sdk.Account.generateNewAccount(184);
+    const coldOwner = sdk.Account.generateNewAccount(184);
+    const prevHotPk = process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK;
+    process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK = hotAcc.privateKey;
+    try {
+      const mainnetCfg = {
+        ...baseCfg,
+        isMainnet: true,
+        networkEnv: 'mainnet',
+        bscChainId: 56,
+        siriusNetworkType: 184,
+        siriusPrefix: 'X',
+        ready: true,
+      };
+      await assert.rejects(
+        () =>
+          relayer.defaultDeliverSiriusDeposit({
+            cfg: mainnetCfg,
+            transfer: {
+              transfer_id: 'IN:56:999:0xabc',
+              source_tx_hash: '0x' + '9'.repeat(64),
+              token: 'USDT',
+              amount_atomic: '10000000',
+              dest_address: VALID_TESTNET_SIRIUS, // Testnet V... address!
+            },
+            overrideMosaicResp: { mosaic: { owner: coldOwner.publicKey } },
+            overrideBroadcastFn: async () => {
+              throw new Error('MUST_NOT_BROADCAST');
+            },
+          }),
+        /Invalid Sirius delivery address for mainnet/
+      );
+    } finally {
+      if (prevHotPk === undefined) delete process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK;
+      else process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK = prevHotPk;
+    }
+
+    // (c) Cross-network SQLite isolation: leftover testnet2 QUORUM_SIGNED rows are never returned for mainnet
+    const db = createTempDb();
+    clobDb.upsertBridgeTransfer(
+      {
+        transferId: 'OUT:TESTNET_LEFTOVER',
+        direction: 'SIRIUS_TO_BSC',
+        networkEnv: 'testnet2',
+        token: 'USDT',
+        amountAtomic: '50000000',
+        amountWei: ethers.parseEther('50').toString(),
+        feeWei: ethers.parseEther('1').toString(),
+        netPayoutWei: ethers.parseEther('49').toString(),
+        sourceTxHash: 'e'.repeat(64),
+        destAddress: SAMPLE_BSC_USER,
+        status: 'QUORUM_SIGNED',
+      },
+      db
+    );
+    const mainnetPending = clobDb.listBridgeTransfersByStatus(
+      { direction: 'SIRIUS_TO_BSC', status: 'QUORUM_SIGNED', networkEnv: 'mainnet', limit: 25 },
+      db
+    );
+    assert.strictEqual(mainnetPending.length, 0, 'Mainnet relayer must NEVER pick up leftover testnet2 rows');
+    db.close();
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();

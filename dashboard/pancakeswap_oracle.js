@@ -8,6 +8,7 @@
 
 let cachedPancakeOracle = null;
 let lastPancakeOracleFetch = 0;
+let lastOracleFailureAt = 0;
 let latestCommittedOracleSeq = 0;
 let oracleFetchSeqCounter = 0;
 let consecutiveSpikeCount = 0;
@@ -88,6 +89,9 @@ async function getPancakeSwapPriceCached(forceRefresh = false) {
   if (!forceRefresh && cachedPancakeOracle && (now - lastPancakeOracleFetch < 15000)) {
     return cachedPancakeOracle;
   }
+  if (!forceRefresh && cachedPancakeOracle && (now - lastOracleFailureAt < 10000)) {
+    return { ...cachedPancakeOracle, stale: true };
+  }
   if (!forceRefresh && inFlightOracleFetch) {
     return inFlightOracleFetch;
   }
@@ -146,6 +150,7 @@ async function fetchPancakeSwapPriceInternal(now, reqSeq = ++oracleFetchSeqCount
         const vol24h = resDex.pair.volume ? Number(resDex.pair.volume.h24) : 0;
         const chg24h = resDex.pair.priceChange ? Number(resDex.pair.priceChange.h24) : 0;
         const impliedBnbUsd = priceBnbPerXpx > 0 ? (parsedUsd / priceBnbPerXpx) : 0;
+        const computedLiqUsd = isPositiveFinite(impliedBnbUsd) ? (bnbReserve * impliedBnbUsd * 2) : 0;
         const guarded = applyOracleJumpGuard({
           ok: true,
           source: 'PancakeSwap V2 (BSC On-Chain + DexScreener)',
@@ -156,7 +161,7 @@ async function fetchPancakeSwapPriceInternal(now, reqSeq = ++oracleFetchSeqCount
           bnbReserve,
           priceBnb: priceBnbPerXpx,
           priceUsdt: parsedUsd,
-          liquidityUsd: isPositiveFinite(liqUsd) ? liqUsd : (bnbReserve * impliedBnbUsd * 2),
+          liquidityUsd: isPositiveFinite(liqUsd) ? liqUsd : (isPositiveFinite(computedLiqUsd) ? computedLiqUsd : 0),
           volume24hUsd: Number.isFinite(vol24h) ? vol24h : 0,
           priceChange24h: Number.isFinite(chg24h) ? chg24h : 0,
           isFallback: false,
@@ -176,9 +181,10 @@ async function fetchPancakeSwapPriceInternal(now, reqSeq = ++oracleFetchSeqCount
       isPositiveFinite(cachedPancakeOracle.priceBnb) &&
       (now - Number(cachedPancakeOracle.timestamp || 0)) < 10 * 60 * 1000
     );
-    const derivedBnbUsd = hasRecentBnbUsd
+    const rawDerivedBnbUsd = hasRecentBnbUsd
       ? (cachedPancakeOracle.priceUsdt / cachedPancakeOracle.priceBnb)
       : 650;
+    const derivedBnbUsd = isPositiveFinite(rawDerivedBnbUsd) ? rawDerivedBnbUsd : 650;
     const guardedOnChain = applyOracleJumpGuard({
       ok: true,
       source: hasRecentBnbUsd ? 'PancakeSwap V2 (BSC On-Chain + Cached BNB/USD)' : 'PancakeSwap V2 (BSC On-Chain, Estimated USD)',
@@ -231,6 +237,7 @@ async function fetchPancakeSwapPriceInternal(now, reqSeq = ++oracleFetchSeqCount
     } catch (_) {}
 
     // 3. Fallback to last known cache or safe baseline (marked stale/isFallback)
+    lastOracleFailureAt = now;
     if (cachedPancakeOracle) {
       return { ...cachedPancakeOracle, stale: true };
     }

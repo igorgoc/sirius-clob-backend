@@ -1,4 +1,24 @@
 node_modules
+**/node_modules
 .git
+.gitignore
 *.log
 .DS_Store
+
+# Never bake local secrets, keys, or runtime SQLite state into Docker images
+.env
+.env.*
+**/.env
+**/.env.*
+*.key
+*.pem
+cluster/
+*.db
+*.db-wal
+*.db-shm
+
+# Exclude non-runtime build/test artifacts
+contracts/bsc-bridge/artifacts
+contracts/bsc-bridge/cache
+contracts/bsc-bridge/typechain-types
+contracts/clob/target

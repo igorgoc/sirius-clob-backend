@@ -226,7 +226,7 @@ function getClusterStatus() {
       }
     }
 
-    if (!vmRunning) {
+    if (!vmRunning && ENABLE_LEGACY_CLOB) {
       try {
         const out = execSync(`lsof -ti :${vmPorts[i]}`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
         if (out) {
@@ -573,8 +573,9 @@ function isTelemetryAllowed(req) {
 
 // In-Memory Sliding Window Rate Limiter
 class SlidingWindowRateLimiter {
-  constructor() {
+  constructor(maxBuckets = 20000) {
     this.buckets = new Map();
+    this.maxBuckets = maxBuckets;
     const interval = setInterval(() => this.cleanup(), 120000);
     if (interval.unref) interval.unref();
   }
@@ -583,6 +584,10 @@ class SlidingWindowRateLimiter {
     const now = Date.now();
     let timestamps = this.buckets.get(key);
     if (!timestamps) {
+      if (this.buckets.size >= this.maxBuckets) {
+        const oldestKey = this.buckets.keys().next().value;
+        if (oldestKey !== undefined) this.buckets.delete(oldestKey);
+      }
       timestamps = [];
       this.buckets.set(key, timestamps);
     }
@@ -814,6 +819,11 @@ const server = http.createServer((req, res) => {
 
   // API Endpoints
   if (pathname === '/api/status') {
+    if (!isTelemetryAllowed(req)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Forbidden: Cluster status is restricted to authorized operators' }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ nodes: getClusterStatus() }));
     return;
@@ -1780,10 +1790,10 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // SiriusCLOB DEX Endpoint: Solvency Sentinel Proof-of-Reserves Audit (strictly read-only on GET)
+  // SiriusCLOB DEX Endpoint: Solvency Sentinel Proof-of-Reserves Audit (strictly read-only on GET; only operators may force RPC sync)
   if (pathname === '/api/clob/solvency/audit' && req.method === 'GET') {
     clobApi
-      .runSolvencySentinelAudit({ forceSync: true, tripOnBreach: false })
+      .runSolvencySentinelAudit({ forceSync: isTelemetryAllowed(req), tripOnBreach: false })
       .then((audit) => {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, audit }));
@@ -2344,8 +2354,13 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // SiriusCLOB DEX Endpoint: Claim Faucet Tokens
+  // SiriusCLOB DEX Endpoint: Claim Faucet Tokens (permanently blocked on Mainnet)
   if (pathname === '/api/clob/faucet' && req.method === 'POST') {
+    if (testnet2Config.NETWORK_TYPE === 184 || !testnet2Config.FAUCET_ENABLED) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Faucet is permanently disabled on Sirius Mainnet' }));
+      return;
+    }
     parseJsonBody(req)
       .then(async (body) => {
         try {
@@ -2887,8 +2902,18 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname.startsWith('/api/swap/verify-tx/')) {
+    if (testnet2Config.NETWORK_TYPE === 184 && process.env.ENABLE_LEGACY_SWAP_API !== 'true') {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Legacy /api/swap/verify-tx is disabled on Mainnet. Use /api/bridge/deposit/verify instead.' }));
+      return;
+    }
     const parts = pathname.split('/');
-    const txHash = parts[parts.length - 1];
+    const txHash = String(parts[parts.length - 1] || '').trim();
+    if (!/^(0x)?[0-9a-fA-F]{64}$/.test(txHash)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Valid 64-hex transaction hash required' }));
+      return;
+    }
     swapApi.verifyBscTx(txHash).then((result) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(result));
@@ -2901,7 +2926,12 @@ const server = http.createServer((req, res) => {
 
   if (pathname.startsWith('/api/swap/swap/BSC/') || pathname.startsWith('/api/swap/bsc/swapByTx/')) {
     const parts = pathname.split('/');
-    const txHash = parts[parts.length - 1];
+    const txHash = String(parts[parts.length - 1] || '').trim();
+    if (!/^(0x)?[0-9a-fA-F]{64}$/.test(txHash)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Valid 64-hex transaction hash required' }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(swapApi.getSwapStatus(txHash)));
     return;
@@ -4162,6 +4192,10 @@ function reconcileHistoricalFees() {
 }
 
 const HOST = process.env.HOST || '0.0.0.0';
+// Slowloris & connection-exhaustion defense for 1-server production deployment
+server.headersTimeout = 15_000;
+server.requestTimeout = 30_000;
+server.keepAliveTimeout = 60_000;
 server.listen(PORT, HOST, () => {
   console.log(`==================================================================`);
   console.log(`🚀 Sirius Native L1 Exchange Gateway running at:`);

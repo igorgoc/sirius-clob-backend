@@ -593,6 +593,13 @@ async function signWithdrawalQuorum(
     return { ok: false, code: 'INVALID_FEE', error: 'feeWei must be < amountWei and multiple of 1e12' };
   }
   const amtAtomic = amtWeiBi / BSC_TO_SIRIUS_SCALE;
+  // Mirror SiriusBridgeVault._validateAndRecordWithdraw fee ceiling check so we never sign a proof that reverts on-chain
+  const pctFeeAtomic = (amtAtomic * BigInt(tok.feeBps) + 9999n) / 10_000n;
+  const expectedMaxFeeWei = (pctFeeAtomic > tok.minFeeAtomic ? pctFeeAtomic : tok.minFeeAtomic) * BSC_TO_SIRIUS_SCALE;
+  const hardFeeCeilingWei = (amtWeiBi * BigInt(MAX_FEE_BPS)) / 10_000n;
+  if (feeWeiBi > expectedMaxFeeWei && feeWeiBi > hardFeeCeilingWei) {
+    return { ok: false, code: 'FEE_EXCEEDS_CEILING', error: 'feeWei exceeds protocol fee ceiling (5% / quoted fee)' };
+  }
   if (amtAtomic > tok.maxSingleWithdrawAtomic) {
     return { ok: false, code: 'EXCEEDS_SINGLE_CAP', error: `Amount exceeds single cap for ${sym}` };
   }

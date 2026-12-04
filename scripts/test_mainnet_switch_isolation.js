@@ -189,4 +189,39 @@ test('3. Frontend BscBridgeModal & ViewClobExchange fail closed on Mainnet', () 
   );
 });
 
+test('4. Round 7 Infra, DoS & Build Hardening (Dockerfile, .dockerignore, server.js, vite.config.ts)', () => {
+  const dockerfile = fs.readFileSync(path.join(ROOT, 'Dockerfile'), 'utf8');
+  assert.ok(dockerfile.includes('USER app'), 'Dockerfile must drop root privileges (USER app)');
+
+  const dockerignore = fs.readFileSync(path.join(ROOT, '.dockerignore'), 'utf8');
+  assert.ok(dockerignore.includes('cluster/'), '.dockerignore must exclude cluster/ runtime keys & DB');
+  assert.ok(dockerignore.includes('**/.env'), '.dockerignore must exclude nested .env secret files');
+
+  const srv = fs.readFileSync(path.join(ROOT, 'dashboard/server.js'), 'utf8');
+  assert.ok(srv.includes('server.headersTimeout ='), 'server.js must set headersTimeout against Slowloris');
+  assert.ok(srv.includes('server.requestTimeout ='), 'server.js must set requestTimeout against Slowloris');
+  assert.ok(srv.includes('this.maxBuckets'), 'SlidingWindowRateLimiter must bound buckets map size');
+  assert.ok(
+    srv.includes("Forbidden: Cluster status is restricted to authorized operators"),
+    '/api/status must be gated behind isTelemetryAllowed'
+  );
+  assert.ok(
+    srv.includes('Legacy /api/swap/verify-tx is disabled on Mainnet'),
+    '/api/swap/verify-tx must be disabled on Mainnet by default'
+  );
+
+  const viteCfgPath = path.resolve(ROOT, '../web-wallet-exchange/vite.config.ts');
+  if (fs.existsSync(viteCfgPath)) {
+    const viteCfg = fs.readFileSync(viteCfgPath, 'utf8');
+    assert.ok(
+      viteCfg.includes('loadEnv(mode, process.cwd(), "VITE_")'),
+      'vite.config.ts must scope loadEnv strictly to VITE_ prefix'
+    );
+    assert.ok(
+      viteCfg.includes('sourcemap: false'),
+      'vite.config.ts must explicitly disable production sourcemaps'
+    );
+  }
+});
+
 console.log(`\n🎉 Mainnet-Switch Isolation Suite: ${passed} tests passed.\n`);
