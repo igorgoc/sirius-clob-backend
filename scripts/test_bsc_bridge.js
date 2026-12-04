@@ -854,5 +854,75 @@ function createTempDb() {
     db.close();
   });
 
+  await test('19. Round 8 Audit: Watchtower multi-node 404 cross-check, cold-issuer inventory & pre-launch no-pause', async () => {
+    const l1Client = require('../dashboard/testnet2_client');
+    const origFetchJson = l1Client.fetchJson;
+    try {
+      // (a) Node #1 returns stale 404, Node #2 returns real hot-float balance -> MUST use Node #2 balance (never 0n!)
+      let calls = 0;
+      l1Client.fetchJson = async (url) => {
+        calls += 1;
+        if (calls === 1) {
+          const err = new Error('HTTP 404 for ' + url);
+          err.status = 404;
+          throw err;
+        }
+        return {
+          account: {
+            mosaics: [{ id: '4430AEFEF7E15D0C', amount: '900000000' }],
+          },
+        };
+      };
+      const recovered = await watchtower.fetchSiriusAccountMosaicBalances(
+        VALID_TESTNET_SIRIUS,
+        ['4430AEFEF7E15D0C']
+      );
+      assert.strictEqual(recovered['4430AEFEF7E15D0C'], 900_000_000n, 'Must cross-check 404 on second Sirius node');
+
+      // (b) Node #1 returns 404, other nodes throw 503 network error -> MUST fail closed (null, never 0n!)
+      let calls2 = 0;
+      l1Client.fetchJson = async (url) => {
+        calls2 += 1;
+        if (calls2 === 1) {
+          const err = new Error('HTTP 404 for ' + url);
+          err.status = 404;
+          throw err;
+        }
+        const err = new Error('HTTP 503 for ' + url);
+        err.status = 503;
+        throw err;
+      };
+      const failClosed = await watchtower.fetchSiriusAccountMosaicBalances(
+        VALID_TESTNET_SIRIUS,
+        ['4430AEFEF7E15D0C']
+      );
+      assert.strictEqual(failClosed, null, 'Mixed 404 + 503 must fail closed (null), never assume 0n inventory');
+
+      // (c) All nodes agree on 404 -> cleanly returns 0n
+      l1Client.fetchJson = async (url) => {
+        const err = new Error('HTTP 404 for ' + url);
+        err.status = 404;
+        throw err;
+      };
+      const all404 = await watchtower.fetchSiriusAccountMosaicBalances(
+        VALID_TESTNET_SIRIUS,
+        ['4430AEFEF7E15D0C']
+      );
+      assert.strictEqual(all404['4430AEFEF7E15D0C'], 0n, 'Unanimous 404 across all nodes must resolve to 0n');
+    } finally {
+      l1Client.fetchJson = origFetchJson;
+    }
+
+    // (d) getBridgeInventoryAddresses includes optional siriusInventoryAddresses (cold issuer) and deduplicates
+    const coldAddr = sdk.Account.generateNewAccount(168).address.plain();
+    const invAddrs = watchtower.getBridgeInventoryAddresses({
+      siriusBridgeAddress: VALID_TESTNET_SIRIUS,
+      siriusHotFloatAddress: VALID_TESTNET_SIRIUS,
+      siriusInventoryAddresses: [VALID_TESTNET_SIRIUS, coldAddr],
+    });
+    assert.strictEqual(invAddrs.length, 2);
+    assert.ok(invAddrs.includes(coldAddr));
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();

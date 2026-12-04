@@ -129,6 +129,22 @@ function getActiveBridgeConfig() {
     siriusHotFloatAddress = '';
   }
 
+  // Optional extra bridge-controlled inventory addresses (e.g. cold issuer wallet holding unissued float during top-ups)
+  const extraInvRaw = [
+    isMainnet ? process.env.SIRIUS_MAINNET_COLD_ISSUER_ADDRESS : process.env.SIRIUS_TESTNET_COLD_ISSUER_ADDRESS,
+    process.env.SIRIUS_COLD_ISSUER_ADDRESS,
+    process.env.SIRIUS_BRIDGE_INVENTORY_ADDRESSES,
+  ]
+    .filter(Boolean)
+    .join(',');
+  const siriusInventoryAddresses = Array.from(
+    new Set(
+      [siriusBridgeAddress, siriusHotFloatAddress, ...extraInvRaw.split(',')]
+        .map((a) => String(a || '').replace(/[- ]/g, '').trim().toUpperCase())
+        .filter((a) => a.startsWith(siriusPrefix) && /^[VX][A-Z2-7]{39}$/.test(a))
+    )
+  );
+
   const usdtSiriusMosaicId = String(
     (isMainnet ? (process.env.SIRIUS_USDT_MOSAIC_ID || manifest.siriusUsdtMosaicId) : '') ||
       config.USDT_MOSAIC_ID ||
@@ -234,6 +250,7 @@ function getActiveBridgeConfig() {
     siriusExplorerBase: config.EXPLORER_BASE_URL,
     siriusBridgeAddress,
     siriusHotFloatAddress,
+    siriusInventoryAddresses,
     mainnetMosaicsConfigured: isMainnet ? mainnetMosaicsConfigured : true,
     vaultAddress: ethers.isAddress(vaultAddress) ? ethers.getAddress(vaultAddress) : '',
     factoryAddress: ethers.isAddress(factoryAddress) ? ethers.getAddress(factoryAddress) : '',

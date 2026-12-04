@@ -224,4 +224,44 @@ test('4. Round 7 Infra, DoS & Build Hardening (Dockerfile, .dockerignore, server
   }
 });
 
+test('5. Round 8 Day-0 Deploy, Bridge API & Frontend Race Guards', () => {
+  const deployJs = fs.readFileSync(path.join(ROOT, 'contracts/bsc-bridge/scripts/deploy.js'), 'utf8');
+  assert.ok(
+    deployJs.includes('admin.toLowerCase() !== deployer.address.toLowerCase()'),
+    'deploy.js must never renounce admin role if admin === deployer'
+  );
+  assert.ok(
+    deployJs.includes('FAIL-CLOSED: Mainnet admin handoff incomplete'),
+    'deploy.js must verify on-chain admin handoff completed'
+  );
+
+  const srv = fs.readFileSync(path.join(ROOT, 'dashboard/server.js'), 'utf8');
+  assert.ok(
+    srv.includes('Valid 0x-prefixed 64-hex BSC transaction hash required'),
+    '/api/bridge/deposit/verify must validate 64-hex BSC tx hash at HTTP layer'
+  );
+  assert.ok(
+    srv.includes('allowBypassCooldown: isTelemetryAllowed(req)'),
+    '/api/bridge/reserves must enforce refresh cooldown for unauthenticated callers'
+  );
+
+  const netStatePath = path.resolve(ROOT, '../web-wallet-exchange/src/state/utils/networkStateUtils.ts');
+  if (fs.existsSync(netStatePath)) {
+    const netState = fs.readFileSync(netStatePath, 'utf8');
+    assert.ok(
+      netState.includes('networkGeneration !== expectedGeneration'),
+      'networkStateUtils.ts must guard updateNetworkConfig against cross-network async races'
+    );
+  }
+
+  const modalPath = path.join(FE_CLOB_DIR, 'components/BscBridgeModal.vue');
+  if (fs.existsSync(modalPath)) {
+    const modal = fs.readFileSync(modalPath, 'utf8');
+    assert.ok(modal.includes('reqSeq !== bridgeLoadSeq'), 'BscBridgeModal.vue must guard loadBridgeData against stale CREATE2 races');
+    assert.ok(modal.includes('if (depositingMetaMask.value) return;'), 'BscBridgeModal.vue must prevent MetaMask double-submit');
+    assert.ok(modal.includes('if (submittingWithdraw.value) return;'), 'BscBridgeModal.vue must prevent withdraw double-submit');
+    assert.ok(modal.includes('if (claimingOnBsc.value) return;'), 'BscBridgeModal.vue must prevent self-claim double-submit');
+  }
+});
+
 console.log(`\n🎉 Mainnet-Switch Isolation Suite: ${passed} tests passed.\n`);

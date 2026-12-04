@@ -139,15 +139,31 @@ async function main() {
   );
   await tx2.wait();
 
-  // On Mainnet, hand off DEFAULT_ADMIN_ROLE to Gnosis Safe / Timelock and renounce hot deployer admin
-  if (isMainnet) {
+  // On Mainnet, hand off DEFAULT_ADMIN_ROLE to Gnosis Safe / Cold Admin and renounce hot deployer admin
+  // Guard: skip renounce if admin === deployer so a single-wallet setup never bricks admin control!
+  if (isMainnet && admin.toLowerCase() !== deployer.address.toLowerCase()) {
     const ADMIN_ROLE = await vault.DEFAULT_ADMIN_ROLE();
     const GUARDIAN_ROLE = await vault.GUARDIAN_ROLE();
     await (await vault.grantRole(ADMIN_ROLE, admin)).wait();
-    await (await vault.grantRole(GUARDIAN_ROLE, admin)).wait();
-    await (await vault.renounceRole(GUARDIAN_ROLE, deployer.address)).wait();
-    await (await vault.renounceRole(ADMIN_ROLE, deployer.address)).wait();
-    console.log(`   🔐 Admin handed off to ${admin} and renounced from deployer!`);
+    if (!(await vault.hasRole(GUARDIAN_ROLE, admin))) {
+      await (await vault.grantRole(GUARDIAN_ROLE, admin)).wait();
+    }
+    if (await vault.hasRole(GUARDIAN_ROLE, deployer.address)) {
+      await (await vault.renounceRole(GUARDIAN_ROLE, deployer.address)).wait();
+    }
+    if (await vault.hasRole(ADMIN_ROLE, deployer.address)) {
+      await (await vault.renounceRole(ADMIN_ROLE, deployer.address)).wait();
+    }
+    const adminHas = await vault.hasRole(ADMIN_ROLE, admin);
+    const deployerStillHas = await vault.hasRole(ADMIN_ROLE, deployer.address);
+    if (!adminHas || deployerStillHas) {
+      throw new Error(
+        `FAIL-CLOSED: Mainnet admin handoff incomplete (adminHas=${adminHas}, deployerStillHas=${deployerStillHas})`
+      );
+    }
+    console.log(`   🔐 Admin handed off to ${admin} and renounced from deployer (verified on-chain)!`);
+  } else if (isMainnet) {
+    console.warn(`   ⚠️  Mainnet admin === deployer (${admin}) — skipping admin handoff (1-wallet mode); transfer DEFAULT_ADMIN_ROLE to a cold wallet / Safe before scaling caps!`);
   }
 
   const outDir = path.join(__dirname, "..", "deployments");

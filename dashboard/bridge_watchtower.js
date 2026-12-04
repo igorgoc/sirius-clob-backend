@@ -64,16 +64,35 @@ async function fetchSiriusAccountMosaicBalances(address, mosaicIds, overrideResp
   try {
     let resp = overrideResponse;
     if (resp === null) {
-      resp = await l1Client.withNodeFailover(async (_, nodeUrl) => {
+      // Cross-check HTTP 404 across ALL candidate Sirius nodes so a single stale/lagging node
+      // returning 404 on /account/{hotFloat} can NEVER falsely zero out bridge inventory!
+      const urls = Array.isArray(l1Client.CANDIDATE_NODE_URLS) && l1Client.CANDIDATE_NODE_URLS.length > 0
+        ? l1Client.CANDIDATE_NODE_URLS
+        : [l1Client.getActiveNodeUrl()].filter(Boolean);
+      let notFoundCount = 0;
+      let non404Errors = 0;
+      let foundResp = null;
+      for (const nodeUrl of urls) {
         try {
-          return await l1Client.fetchJson(`${nodeUrl}/account/${cleanAddr}`, 5000);
+          foundResp = await l1Client.fetchJson(`${nodeUrl}/account/${cleanAddr}`, 5000);
+          break;
         } catch (err) {
           if (err && (err.status === 404 || String(err.message || '').includes('HTTP 404'))) {
-            return { __notFound: true };
+            notFoundCount += 1;
+            continue;
           }
-          throw err;
+          non404Errors += 1;
         }
-      });
+      }
+      if (foundResp) {
+        resp = foundResp;
+      } else if (notFoundCount > 0 && non404Errors === 0) {
+        // Every reachable candidate node agreed the account has no on-chain history yet
+        return zeroMap;
+      } else {
+        // Mixed 404 + RPC error or all RPC errors -> fail closed (null), never falsely assume 0n!
+        return null;
+      }
     }
     if (resp && resp.__notFound) return zeroMap;
     const mosaics = resp && resp.account && Array.isArray(resp.account.mosaics) ? resp.account.mosaics : null;
@@ -114,6 +133,9 @@ function getBridgeInventoryAddresses(cfg) {
   };
   addClean(cfg.siriusBridgeAddress);
   addClean(cfg.siriusHotFloatAddress);
+  if (Array.isArray(cfg.siriusInventoryAddresses)) {
+    for (const a of cfg.siriusInventoryAddresses) addClean(a);
+  }
   return Array.from(addrs);
 }
 
@@ -312,8 +334,10 @@ async function runReservesAudit({
       .catch(() => {});
 
     // Broadcast on-chain vault.pause() immediately on confirmed deficit, OR after 3 consecutive blind Mainnet cycles
+    // ONLY once Mainnet bridge is actually ready/launched (never auto-pause a brand-new vault during Day-0 setup!)
     const shouldPauseOnChain =
-      !allSolvent || (cfg.isMainnet && anyDataMissing && consecutiveMissingStreak >= MAINNET_MISSING_TELEMETRY_PAUSE_STREAK);
+      !allSolvent ||
+      (cfg.isMainnet && cfg.ready && anyDataMissing && consecutiveMissingStreak >= MAINNET_MISSING_TELEMETRY_PAUSE_STREAK);
     const guardianPk = String(process.env.BSC_BRIDGE_GUARDIAN_PK || '').trim();
     if (shouldPauseOnChain && guardianPk && !anyPausedOnBsc && ethers.isAddress(cfg.vaultAddress)) {
       try {
@@ -371,13 +395,16 @@ async function runReservesAudit({
   return report;
 }
 
-async function getPublicReservesReport({ forceRefresh = false } = {}) {
+async function getPublicReservesReport({ forceRefresh = false, allowBypassCooldown = false } = {}) {
   const liveBreakerTripped = Boolean(bridgeQuorum.getBridgeCircuitBreakerStatus()?.tripped);
   const cachedBreakerTripped = Boolean(lastReport?.circuitBreaker?.tripped);
+  const cacheAgeMs = lastReport ? Date.now() - lastReport.checkedAt : Infinity;
+  // Unauthenticated callers can trigger refresh at most once every 10s (prevents RPC amplification DoS)
+  const effectiveForce = forceRefresh && (allowBypassCooldown || cacheAgeMs >= 10_000);
   if (
-    !forceRefresh &&
+    !effectiveForce &&
     lastReport &&
-    Date.now() - lastReport.checkedAt < 30_000 &&
+    cacheAgeMs < 30_000 &&
     liveBreakerTripped === cachedBreakerTripped
   ) {
     return lastReport;

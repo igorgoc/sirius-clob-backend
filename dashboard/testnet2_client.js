@@ -467,6 +467,7 @@ function getOrInitFeeCollectorAccount() {
 }
 
 module.exports = {
+  CANDIDATE_NODE_URLS,
   fetchJson,
   withNodeFailover,
   getActiveNodeUrl,

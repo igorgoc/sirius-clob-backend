@@ -2644,7 +2644,12 @@ const server = http.createServer((req, res) => {
     parseJsonBody(req)
       .then(async (body) => {
         try {
-          const result = await nativeL1Exchange.announceSignedL1Payload(body || {});
+          const b = body && typeof body === 'object' ? body : {};
+          const result = await nativeL1Exchange.announceSignedL1Payload({
+            payload: b.payload,
+            hash: b.hash,
+            pair: b.pair,
+          });
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));
         } catch (err) {
@@ -3034,7 +3039,7 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/bridge/reserves' && req.method === 'GET') {
     const forceRefresh = parsedUrl.searchParams.get('refresh') === '1' || parsedUrl.searchParams.get('refresh') === 'true';
     bridgeWatchtower
-      .getPublicReservesReport({ forceRefresh })
+      .getPublicReservesReport({ forceRefresh, allowBypassCooldown: isTelemetryAllowed(req) })
       .then((report) => {
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
         res.end(JSON.stringify(report));
@@ -3072,7 +3077,13 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/bridge/deposit/verify' && req.method === 'POST') {
     parseJsonBody(req)
       .then(async (body) => {
-        const result = await bscBridgeQuorum.verifyAndIndexBscVaultDeposit(body.bscTxHash || body.txHash);
+        const bscHash = String((body && (body.bscTxHash || body.txHash)) || '').trim();
+        if (!/^0x[0-9a-fA-F]{64}$/.test(bscHash)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Valid 0x-prefixed 64-hex BSC transaction hash required' }));
+          return;
+        }
+        const result = await bscBridgeQuorum.verifyAndIndexBscVaultDeposit(bscHash);
         res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(result));
       })
@@ -3086,7 +3097,13 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/bridge/withdraw/verify' && req.method === 'POST') {
     parseJsonBody(req)
       .then(async (body) => {
-        const result = await bscBridgeQuorum.processSiriusWithdrawalTx(body.siriusTxHash || body.txHash);
+        const sirHash = String((body && (body.siriusTxHash || body.txHash)) || '').trim();
+        if (!/^(0x)?[0-9a-fA-F]{64}$/.test(sirHash)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Valid 64-hex Sirius transaction hash required' }));
+          return;
+        }
+        const result = await bscBridgeQuorum.processSiriusWithdrawalTx(sirHash);
         res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(result));
       })
@@ -3108,7 +3125,8 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/bridge/transfers' && req.method === 'GET') {
     const address = parsedUrl.searchParams.get('address') || null;
     const direction = parsedUrl.searchParams.get('direction') || null;
-    const limit = Number(parsedUrl.searchParams.get('limit') || 50);
+    const rawLimit = parseInt(parsedUrl.searchParams.get('limit') || '50', 10);
+    const limit = Math.min(200, Math.max(1, Number.isFinite(rawLimit) ? rawLimit : 50));
     const cfg = bscBridgeQuorum.getActiveBridgeConfig();
     const transfers = clobDb.listBridgeTransfers({ address, direction, networkEnv: cfg.networkEnv, limit });
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
