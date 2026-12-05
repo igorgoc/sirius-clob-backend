@@ -2187,15 +2187,27 @@ const server = http.createServer((req, res) => {
   // SiriusCLOB DEX Endpoint: Get Local Sandbox Trading Balance
   if (pathname === '/api/clob/balance' && req.method === 'GET') {
     const publicKey = parsedUrl.searchParams.get('publicKey') || parsedUrl.searchParams.get('key');
+    try {
+      clobApi.normalizeKey(publicKey);
+    } catch (err) {
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: err.message }));
+      return;
+    }
     (async () => {
       try {
         const balances = await clobApi.syncAndGetAccountBalance(publicKey);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, balances }));
       } catch (_) {
-        const balances = clobApi.getAccountBalance(publicKey);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, balances }));
+        try {
+          const balances = clobApi.getAccountBalance(publicKey);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, balances }));
+        } catch (err) {
+          res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
       }
     })();
     return;

@@ -524,4 +524,96 @@ describe("SiriusBridge Adversarial Red-Team & Autonomous Relayer E2E Suite", fun
     expect(clobDb.getBridgeTransferBySourceTx(burnHash2, db).status).to.equal("COMPLETED");
     db.close();
   });
+
+  it("11. Regression (P0-3 original 1-block drain attack): direct setValidatorSet/configureToken from EOA & multisig revert; succeeds ONLY via Timelock schedule -> wait -> execute", async function () {
+    const [deployer, multisig, sepGuardian, victim, attacker, tv1, tv2, tv3, tv4] = await ethers.getSigners();
+    const DELAY = 172800; // 48h
+
+    const Timelock = await ethers.getContractFactory("BridgeTimelock");
+    const timelock = await Timelock.connect(deployer).deploy(DELAY, [multisig.address], [multisig.address], ethers.ZeroAddress);
+    await timelock.waitForDeployment();
+    const tlAddr = await timelock.getAddress();
+
+    const Vault = await ethers.getContractFactory("SiriusBridgeVault");
+    const tlVault = await Vault.connect(deployer).deploy(
+      deployer.address,
+      sepGuardian.address,
+      multisig.address,
+      ethers.toUtf8Bytes("X"),
+      [tv1.address, tv2.address, tv3.address],
+      2
+    );
+    await tlVault.waitForDeployment();
+    const tlVaultAddr = await tlVault.getAddress();
+
+    await tlVault.connect(deployer).configureToken(
+      ethers.ZeroAddress, true,
+      ethers.parseEther("0.01"), ethers.parseEther("0.25"), ethers.parseEther("1"),
+      ethers.parseEther("0.002"), 15
+    );
+    const ADMIN_ROLE = await tlVault.DEFAULT_ADMIN_ROLE();
+    await tlVault.connect(deployer).grantRole(ADMIN_ROLE, tlAddr);
+    await tlVault.connect(deployer).renounceRole(ADMIN_ROLE, deployer.address);
+
+    // Fund vault with 5 BNB of user reserves
+    await tlVault.connect(victim).depositBNB("XB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F537V4JZ", { value: ethers.parseEther("5") });
+
+    // (a) Direct setValidatorSet & configureToken from EOA (deployer / attacker / guardian) MUST revert
+    for (const caller of [deployer, attacker, sepGuardian]) {
+      await expect(
+        tlVault.connect(caller).setValidatorSet([attacker.address, tv1.address, tv2.address], 2)
+      ).to.be.reverted;
+      await expect(
+        tlVault.connect(caller).configureToken(
+          ethers.ZeroAddress, true,
+          ethers.parseEther("0.01"), ethers.parseEther("100"), ethers.parseEther("100"),
+          ethers.parseEther("0.002"), 15
+        )
+      ).to.be.reverted;
+    }
+
+    // (b) Direct setValidatorSet & configureToken from the multisig address MUST ALSO revert
+    await expect(
+      tlVault.connect(multisig).setValidatorSet([tv1.address, tv2.address, tv4.address], 2)
+    ).to.be.reverted;
+    await expect(
+      tlVault.connect(multisig).configureToken(
+        ethers.ZeroAddress, true,
+        ethers.parseEther("0.01"), ethers.parseEther("100"), ethers.parseEther("100"),
+        ethers.parseEther("0.002"), 15
+      )
+    ).to.be.reverted;
+
+    // (c) Schedule BOTH via Timelock -> early execute reverts -> wait 48h -> execute succeeds
+    const setValData = tlVault.interface.encodeFunctionData("setValidatorSet", [
+      [tv1.address, tv2.address, tv4.address],
+      2,
+    ]);
+    const cfgData = tlVault.interface.encodeFunctionData("configureToken", [
+      ethers.ZeroAddress, true,
+      ethers.parseEther("0.01"), ethers.parseEther("2"), ethers.parseEther("10"),
+      ethers.parseEther("0.002"), 15,
+    ]);
+    const salt1 = ethers.id("REG_VAL_1");
+    const salt2 = ethers.id("REG_CFG_1");
+
+    await timelock.connect(multisig).schedule(tlVaultAddr, 0, setValData, ethers.ZeroHash, salt1, DELAY);
+    await timelock.connect(multisig).schedule(tlVaultAddr, 0, cfgData, ethers.ZeroHash, salt2, DELAY);
+
+    // 1 second before delay expires: both MUST revert
+    await ethers.provider.send("evm_increaseTime", [DELAY - 5]);
+    await ethers.provider.send("evm_mine", []);
+    await expect(timelock.connect(multisig).execute(tlVaultAddr, 0, setValData, ethers.ZeroHash, salt1)).to.be.reverted;
+    await expect(timelock.connect(multisig).execute(tlVaultAddr, 0, cfgData, ethers.ZeroHash, salt2)).to.be.reverted;
+
+    // After delay expires: both succeed
+    await ethers.provider.send("evm_increaseTime", [10]);
+    await ethers.provider.send("evm_mine", []);
+    await expect(timelock.connect(multisig).execute(tlVaultAddr, 0, setValData, ethers.ZeroHash, salt1))
+      .to.emit(tlVault, "ValidatorSetUpdated");
+    await expect(timelock.connect(multisig).execute(tlVaultAddr, 0, cfgData, ethers.ZeroHash, salt2))
+      .to.emit(tlVault, "TokenConfigured");
+    expect(await tlVault.isValidator(tv4.address)).to.equal(true);
+    expect((await tlVault.tokenConfigs(ethers.ZeroAddress)).maxSingleWithdrawWei).to.equal(ethers.parseEther("2"));
+  });
 });
