@@ -63,8 +63,26 @@
 - **Check it worked:** Trigger GitHub Actions → **External Bridge Watchtower** → **Run workflow** → healthchecks.io turns green.
 
 ## 9. Run the Automated Testnet Rehearsal + Phone Pause Drill (10 min)
-- Run `bash scripts/run_rehearsal.sh --key-file /path/to/throwaway_testnet.key` (using a throwaway testnet wallet funded with ~0.2 tBNB).
-- Follow the 4-line **"Manual Step Only You Can Do"** printed at the end to time pausing the testnet vault from your phone (goal: under 2 minutes).
+1. **Create a throwaway testnet wallet** (never used with real money):
+   ```bash
+   bash scripts/make_testnet_wallet.sh
+   ```
+   Copy the `0x...` public address it prints (the private key stays hidden in `~/.sirius-testnet-rehearsal.key`).
+2. **Get free test BNB (tBNB):**
+   - Search Google for **`BNB Smart Chain Testnet Faucet`** (official site: `testnet.bnbchain.org/faucet-smart`).
+   - Paste your `0x...` address and request **0.3 tBNB**.
+   - **Check it worked:** Wait ~15 seconds and check `https://testnet.bscscan.com/address/<YOUR_0x_ADDR>` — balance shows `>= 0.15 tBNB`.
+3. **Run the automated rehearsal** with **your phone/hardware Guardian address**:
+   ```bash
+   bash scripts/run_rehearsal.sh \
+     --key-file ~/.sirius-testnet-rehearsal.key \
+     --guardian <YOUR_PHONE_0x_ADDRESS>
+   ```
+   *(Make sure your phone Guardian wallet also has ~0.01 free tBNB for gas.)*
+4. **Do the timed phone pause drill:**
+   - Run the exact `node scripts/pause_drill.js --network bscTestnet --vault ...` command printed at the end of step 3.
+   - Start a stopwatch, open the BscScan link on your phone, connect your Guardian wallet, tap **`pause()`**, and confirm. Stop the stopwatch (goal: under 2 minutes).
+5. **What to paste back to me:** The generated `rehearsal_report_*.txt` file + how many seconds your phone `pause()` drill took.
 
 ---
 

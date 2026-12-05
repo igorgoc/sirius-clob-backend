@@ -63,17 +63,48 @@ async function main() {
   console.log(`\n=== Automated Bridge Rehearsal (${network.name}, chainId=${chainId}) ===\n`);
 
   const signers = await ethers.getSigners();
+  if (!signers || signers.length === 0 || !signers[0]) {
+    throw new Error(
+      "No deployer signer available! Provide a throwaway testnet key via --key-file (sets BSC_BRIDGE_DEPLOYER_PK)."
+    );
+  }
   const deployer = signers[0];
-  // On live testnet with 1 funded key, derive deterministic throwaway wallets for extra roles
+
+  // Require explicit GUARDIAN_ADDRESS (user's phone/hardware wallet) in live mode so they can execute the pause drill!
+  let guardianAddr;
+  const rawGuardian = String(process.env.GUARDIAN_ADDRESS || "").trim();
+  if (!isLocal) {
+    if (!ethers.isAddress(rawGuardian) || rawGuardian.toLowerCase() === ethers.ZeroAddress) {
+      throw new Error(
+        "REFUSED: GUARDIAN_ADDRESS is required in live testnet mode (pass --guardian 0x... with your phone/hardware wallet address so you can pause the rehearsal vault)."
+      );
+    }
+    guardianAddr = ethers.getAddress(rawGuardian);
+    const bal = await ethers.provider.getBalance(deployer.address);
+    if (bal < ethers.parseEther("0.08")) {
+      throw new Error(
+        `Throwaway testnet wallet ${deployer.address} has only ${ethers.formatEther(bal)} tBNB. Please fund it with at least 0.15 tBNB from a BSC Testnet faucet first.`
+      );
+    }
+  } else {
+    guardianAddr = ethers.isAddress(rawGuardian)
+      ? ethers.getAddress(rawGuardian)
+      : (signers[3] ? signers[3].address : ethers.Wallet.createRandom().address);
+  }
+
+  // On live testnet with 1 funded key, derive throwaway wallets for extra roles
   const owner1 = deployer;
   const owner2 = signers[1] || ethers.Wallet.createRandom().connect(ethers.provider);
   const owner3 = signers[2] || ethers.Wallet.createRandom().connect(ethers.provider);
-  const guardian = signers[3] || ethers.Wallet.createRandom().connect(ethers.provider);
   const v1 = signers[4] || ethers.Wallet.createRandom();
   const v2 = signers[5] || ethers.Wallet.createRandom();
   const v3 = signers[6] || ethers.Wallet.createRandom();
   const v4 = signers[7] || ethers.Wallet.createRandom();
   const delaySec = isLocal ? 300 : Number(process.env.BSC_BRIDGE_TIMELOCK_DELAY || 30);
+
+  console.log(`  Deployer (throwaway): ${deployer.address}`);
+  console.log(`  Guardian (your phone): ${guardianAddr}`);
+  console.log(`  Timelock delay:        ${delaySec}s\n`);
 
   let multisig, timelock, vault, factory;
   let multisigAddr, tlAddr, vaultAddr, factoryAddr;
@@ -108,7 +139,7 @@ async function main() {
 
     const Vault = await ethers.getContractFactory("SiriusBridgeVault");
     vault = await Vault.connect(deployer).deploy(
-      deployer.address, guardian.address, multisigAddr,
+      deployer.address, guardianAddr, multisigAddr,
       ethers.toUtf8Bytes("V"), [v1.address, v2.address, v3.address], 2
     );
     await vault.waitForDeployment();
@@ -234,6 +265,8 @@ async function main() {
   console.log(`VAULT_ADDRESS=${vaultAddr}`);
   console.log(`TIMELOCK_ADDRESS=${tlAddr}`);
   console.log(`MULTISIG_ADDRESS=${multisigAddr}`);
+  console.log(`GUARDIAN_ADDRESS=${guardianAddr}`);
+  console.log(`PAUSE_DRILL_CMD=node scripts/pause_drill.js --network bscTestnet --vault ${vaultAddr}`);
 }
 
 main().catch((err) => {
