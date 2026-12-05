@@ -13,6 +13,9 @@
     "better-sqlite3": "^11.8.1",
     "ethers": "^6.13.4",
     "tsjs-xpx-chain-sdk": "^0.10.4",
-    "ws": "^8.18.0"
+    "ws": "^8.23.1"
+  },
+  "overrides": {
+    "ws": "^8.23.1"
   }
 }

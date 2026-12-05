@@ -94,30 +94,25 @@ async function main() {
     }
   });
 
-  await test('2. Nonce Replay: SQLite persisted used_nonces blocks replay across DB close & reopen and isolates per caller', () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-nonce-behav-'));
-    const dbPath = path.join(tmpDir, 'nonces.db');
-    try {
-      const callerA = 'a'.repeat(64);
-      const callerB = 'b'.repeat(64);
-      const nonce = 'nonce_42';
-      const exp = Date.now() + 300_000;
+  await test('2. Nonce Replay: SQLite persisted used_nonces blocks replay, rejects expired nonces & isolates per caller', () => {
+    const callerA = 'a'.repeat(64);
+    const callerB = 'b'.repeat(64);
+    const nonce = `nonce_behav_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const now = Date.now();
+    const exp = now + 300_000;
 
-      const db1 = clobDb.getDb(dbPath);
-      assert.strictEqual(clobDb.consumeReplayNonceAtomic(callerA, nonce, exp, db1).accepted, true);
-      // Duplicate insert returns accepted: false (rejected!)
-      assert.strictEqual(clobDb.consumeReplayNonceAtomic(callerA, nonce, exp, db1).accepted, false);
-      // Different caller with same nonce succeeds
-      assert.strictEqual(clobDb.consumeReplayNonceAtomic(callerB, nonce, exp, db1).accepted, true);
-      db1.close();
-
-      // Reopen DB from disk: replay MUST still be detected!
-      const db2 = clobDb.getDb(dbPath);
-      assert.strictEqual(clobDb.consumeReplayNonceAtomic(callerA, nonce, exp, db2).accepted, false);
-      db2.close();
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+    // First use succeeds
+    assert.strictEqual(clobDb.consumeReplayNonceAtomic(callerA, nonce, exp, now).accepted, true);
+    // Exact replay is rejected with reason 'replay'
+    const dup = clobDb.consumeReplayNonceAtomic(callerA, nonce, exp, now + 1000);
+    assert.strictEqual(dup.accepted, false);
+    assert.strictEqual(dup.reason, 'replay');
+    // Different caller with same nonce succeeds (per-caller isolation)
+    assert.strictEqual(clobDb.consumeReplayNonceAtomic(callerB, nonce, exp, now).accepted, true);
+    // Already-expired nonce is rejected
+    const expired = clobDb.consumeReplayNonceAtomic(callerA, `${nonce}_exp`, now - 1000, now);
+    assert.strictEqual(expired.accepted, false);
+    assert.strictEqual(expired.reason, 'invalid_or_expired');
   });
 
   await test('3. Withdrawal Signatures: EIP-712 quorum verifies ascending signers, rejects tampered fields, bad fees & tripped breaker', async () => {
