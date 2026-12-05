@@ -1,0 +1,74 @@
+# My Operator Checklist (Only What You Must Do Yourself)
+
+> Everything technical is automated by scripts. This page lists **only** the clicks that require your
+> accounts, your card, or your hardware/phone wallet. Do them in order.
+
+---
+
+## 1. Turn On 2FA (5 min)
+- **Hetzner Cloud** (`console.hetzner.cloud`) → top-right profile icon → **Security** → enable **2FA** (Authenticator app or YubiKey).
+- **Cloudflare** (`dash.cloudflare.com`) → top-right profile → **My Profile** → **Authentication** → enable **2FA**.
+- **Check it worked:** Log out and log back in; both ask for a 6-digit code / key tap.
+
+## 2. Create Your Telegram Alert Bot (3 min)
+- Open Telegram → search **`@BotFather`** → send `/newbot` → choose a name → copy the **Bot Token**.
+- Send `"hello"` to your new bot, then open `https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates` in your browser and copy the `"chat":{"id":...}` number (**Chat ID**).
+- **Check it worked:** Keep both values ready; `setup_server.sh` and `status.sh --test-telegram` will send a test message to your phone.
+
+## 3. Create Your Offline Backup Key (3 min, on your personal laptop)
+- Install `age` (`brew install age` on Mac) and run:
+  ```bash
+  age-keygen -o backup-identity.agekey
+  age-keygen -y backup-identity.agekey
+  ```
+- **Print** `backup-identity.agekey` (the `AGE-SECRET-KEY-1...` line) on paper and lock it in a safe, then delete the file from your laptop.
+- Copy the **PUBLIC** line (`age1...`) — this is the ONLY key you will paste into the server.
+- **Check it worked:** Your public key starts with `age1`, NOT `AGE-SECRET-KEY`.
+
+## 4. Create Off-Provider Backup Bucket on Cloudflare R2 (5 min)
+- **Cloudflare Dashboard** → left menu **R2 Object Storage** → **Create bucket** → name it `sirius-clob-backups` → Location: **Western Europe**.
+- Click **Manage R2 API Tokens** → **Create API token** → permission: **Object Read & Write** on `sirius-clob-backups` only → save Access Key ID, Secret Access Key, and Endpoint URL.
+- *(Tip)* In bucket **Settings**, enable a 30-day retention / lifecycle rule.
+- **Check it worked:** Bucket appears in R2 list and token is scoped to that single bucket.
+
+## 5. Rent Your Hetzner Server & Firewall (5 min)
+- **Hetzner Cloud** → **New Project** → **Add Server**:
+  - Location: **Falkenstein** or **Nuremberg** (EU)
+  - Image: **Ubuntu 24.04**
+  - Type: **Shared vCPU → x86 (Intel/AMD) → CX22** (2 vCPU, 4 GB RAM — **NOT ARM**)
+  - SSH Key: paste your laptop's `~/.ssh/id_ed25519.pub`
+- Left menu **Firewalls** → **Create Firewall** → attach to your CX22 server:
+  - Inbound **TCP 22 (SSH)**: Source = **Your home/VPN IP only**
+  - Inbound **TCP 443 (HTTPS)**: Source = **Cloudflare IPv4/IPv6 ranges only** (`cloudflare.com/ips`)
+  - Delete all other inbound rules.
+- **Check it worked:** `ssh root@<SERVER_IP>` logs in with zero password prompt.
+
+## 6. Run the One-Command Server Setup (5 min)
+- On your new Hetzner server, clone this repo and run:
+  ```bash
+  sudo bash scripts/setup_server.sh
+  ```
+- Answer the plain-language prompts (paste your `age1...` PUBLIC key, Telegram token/chat ID, and your chosen caps).
+- **Check it worked:** The script ends with **`ALL CHECKS PASSED!`** (all green `[OK]`).
+- Then run `bash scripts/status.sh --test-telegram` and confirm your phone buzzes with a Telegram test alert.
+
+## 7. Create Your Mainnet Safe Multisig & Guardian Wallet (10 min — Before Mainnet Only)
+- **Guardian wallet (pause-only):** A dedicated hardware wallet or phone wallet with ~0.02 BNB for emergency gas. Keep its address (`0x...`) — **never** put its private key on the server.
+- **Safe multisig (admin + unpauser + reducer):** Open **`https://app.safe.global`** → switch network to **BNB Smart Chain** → **Create new Safe** → add 2 or 3 hardware wallet owners (threshold **2-of-3** recommended) → deploy and copy the **Safe address (`0x...`)**.
+- **Check it worked:** Your Safe appears in `app.safe.global` on BNB Smart Chain and shows your owners & threshold.
+
+## 8. Set Up External Monitoring (5 min)
+- **healthchecks.io** (free account) → **Add Check** → Period: `30 minutes`, Grace: `15 minutes` → copy the `https://hc-ping.com/...` URL into GitHub Repo Settings → **Secrets** → `WATCHTOWER_HEARTBEAT_URL` (also add `BRIDGE_TELEGRAM_BOT_TOKEN` & `BRIDGE_TELEGRAM_CHAT_ID`).
+- **UptimeRobot** (free account) → **Add New Monitor** → HTTP(s) → `https://<your-api-domain>/api/clob/health` → alert to your email/Telegram.
+- **Check it worked:** Trigger GitHub Actions → **External Bridge Watchtower** → **Run workflow** → healthchecks.io turns green.
+
+## 9. Run the Automated Testnet Rehearsal + Phone Pause Drill (10 min)
+- Run `bash scripts/run_rehearsal.sh --key-file /path/to/throwaway_testnet.key` (using a throwaway testnet wallet funded with ~0.2 tBNB).
+- Follow the 4-line **"Manual Step Only You Can Do"** printed at the end to time pausing the testnet vault from your phone (goal: under 2 minutes).
+
+---
+
+## What to Paste Back to Me When Ready
+1. The output of `bash scripts/status.sh --test-telegram` (no secrets are printed).
+2. The generated `rehearsal_report_*.txt` + how many seconds your phone `pause()` drill took.
+3. Your chosen Mainnet caps (BNB & USDT: single, daily, total TVL, Sirius hot-float).
