@@ -138,6 +138,17 @@ async function main() {
     if (adminCode.toLowerCase().startsWith("0xef0100")) {
       throw new Error("FAIL-CLOSED ON MAINNET: admin address is an EIP-7702 delegated EOA (0xef0100), not a real multisig contract");
     }
+    // Explicitly refuse TestSafeMultisig on BSC Mainnet (chainId 56)
+    try {
+      const testProbe = new ethers.Contract(admin, ["function isTestMultisig() view returns (bool)"], ethers.provider);
+      const isTest = await testProbe.isTestMultisig();
+      if (isTest === true) {
+        throw new Error(`FAIL-CLOSED ON MAINNET: admin (${admin}) is a TestSafeMultisig contract, which is strictly forbidden on BSC Mainnet (56). Use an official Gnosis Safe.`);
+      }
+    } catch (probeErr) {
+      if (String(probeErr.message || "").includes("TestSafeMultisig")) throw probeErr;
+      // Official Gnosis Safe does NOT implement isTestMultisig() -> revert is expected and safe
+    }
     // Verify Safe-compatible multisig interface (getOwners() & getThreshold())
     try {
       const safeContract = new ethers.Contract(

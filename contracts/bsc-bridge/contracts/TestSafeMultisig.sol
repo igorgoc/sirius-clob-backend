@@ -34,8 +34,10 @@ contract TestSafeMultisig {
     error AlreadyExecuted();
     error ThresholdNotMet();
     error CallFailed();
+    error ForbiddenOnMainnet();
 
     constructor(address[] memory owners_, uint256 threshold_) {
+        if (block.chainid == 56) revert ForbiddenOnMainnet();
         if (owners_.length < 2 || threshold_ < 2 || threshold_ > owners_.length) revert InvalidConfig();
         for (uint256 i = 0; i < owners_.length; ++i) {
             address o = owners_[i];
@@ -54,6 +56,11 @@ contract TestSafeMultisig {
 
     function getThreshold() external view returns (uint256) {
         return _threshold;
+    }
+
+    /// @notice Explicit marker so deploy.js and backend refuse this contract on BSC Mainnet (chainId 56).
+    function isTestMultisig() external pure returns (bool) {
+        return true;
     }
 
     function propose(address to, uint256 value, bytes calldata data) external returns (uint256 txId) {

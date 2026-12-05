@@ -61,6 +61,10 @@ function loadDeploymentManifest(networkKey) {
         );
         return null;
       }
+      if (networkKey === 'bscMainnet' && parsed?.isTestMultisig === true) {
+        console.warn('[BridgeQuorum] REFUSED: bscMainnet.json references TestSafeMultisig, which is forbidden on Mainnet.');
+        return null;
+      }
       return parsed;
     }
   } catch (_) {}
@@ -1267,12 +1271,41 @@ function getPublicBridgeInfo(overrideConfig = null) {
   };
 }
 
+/**
+ * Refuses TestSafeMultisig as the Mainnet (chainId 56 / prefix 'X') admin contract.
+ */
+async function assertAdminNotTestMultisigOnMainnet(adminAddress, provider, isMainnet = true) {
+  if (!isMainnet) return { ok: true };
+  if (!ethers.isAddress(adminAddress)) {
+    throw new Error('FAIL-CLOSED ON MAINNET: invalid admin multisig address');
+  }
+  const probe = new ethers.Contract(
+    adminAddress,
+    ['function isTestMultisig() view returns (bool)'],
+    provider
+  );
+  let isTest = false;
+  try {
+    isTest = (await probe.isTestMultisig()) === true;
+  } catch (_) {
+    // Official Gnosis Safe does not implement isTestMultisig() — revert is expected
+    isTest = false;
+  }
+  if (isTest) {
+    throw new Error(
+      `FAIL-CLOSED ON MAINNET: admin (${adminAddress}) is TestSafeMultisig, which is strictly forbidden on BSC Mainnet (56) / prefix X.`
+    );
+  }
+  return { ok: true };
+}
+
 module.exports = {
   BSC_TO_SIRIUS_SCALE,
   WITHDRAW_EIP712_TYPES,
   BRIDGE_ABI,
   getActiveBridgeConfig,
   assertMainnetSingleHostCappedBoot,
+  assertAdminNotTestMultisigOnMainnet,
   validateSiriusAddress,
   validateEvmAddress,
   parseBscWithdrawMemo,

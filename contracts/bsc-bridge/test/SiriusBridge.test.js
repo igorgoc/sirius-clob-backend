@@ -916,4 +916,30 @@ describe("SiriusBridgeVault & Keyless CREATE2 DepositForwarderFactory", function
     await expect(capFactory.deployAndSweepBNB(VALID_MAINNET_SIRIUS)).to.emit(capVault, "Deposited");
     expect(await ethers.provider.getBalance(fwdAddr)).to.equal(0n);
   });
+
+  it("16. Refuses TestSafeMultisig on BSC Mainnet (chain 56 / prefix X) in backend & deploy guard", async function () {
+    const bridgeQuorum = require("../../../dashboard/bsc_bridge_quorum");
+    const TestSafe = await ethers.getContractFactory("TestSafeMultisig");
+    const testSafe = await TestSafe.deploy([admin.address, guardian.address, v1.address], 2);
+    await testSafe.waitForDeployment();
+    const testSafeAddr = await testSafe.getAddress();
+
+    expect(await testSafe.isTestMultisig()).to.equal(true);
+    expect(await testSafe.getThreshold()).to.equal(2n);
+
+    // Backend guard MUST reject TestSafeMultisig on Mainnet (chain 56 / prefix X), while allowing it on Testnet
+    let rejected = false;
+    try {
+      await bridgeQuorum.assertAdminNotTestMultisigOnMainnet(testSafeAddr, ethers.provider, true);
+    } catch (err) {
+      rejected = String(err.message || "").includes("TestSafeMultisig");
+    }
+    expect(rejected).to.equal(true);
+    const okTestnet = await bridgeQuorum.assertAdminNotTestMultisigOnMainnet(testSafeAddr, ethers.provider, false);
+    expect(okTestnet.ok).to.equal(true);
+
+    // Non-TestSafe contract (e.g. MockUSDT) does not revert as TestSafeMultisig
+    const okNonTest = await bridgeQuorum.assertAdminNotTestMultisigOnMainnet(await usdt.getAddress(), ethers.provider, true);
+    expect(okNonTest.ok).to.equal(true);
+  });
 });
