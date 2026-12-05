@@ -63,6 +63,7 @@
 - **Check it worked:** Trigger GitHub Actions → **External Bridge Watchtower** → **Run workflow** → healthchecks.io turns green.
 
 ## 9. Run the Automated Testnet Rehearsal + Phone Pause Drill (10 min)
+- **Where to run this:** Run it **on your Hetzner server** inside `/opt/sirius-clob` (`cd /opt/sirius-clob`). Because Step 6 already installed Docker on the server, the scripts automatically run inside a clean Node 20 Docker container — you do **not** need to install Node.js or any tools by hand. *(You can also run the same commands on your Mac/Linux laptop if you prefer; the scripts install their own tools automatically.)*
 1. **Create a throwaway testnet wallet** (never used with real money):
    ```bash
    bash scripts/make_testnet_wallet.sh
@@ -83,6 +84,12 @@
    - Run the exact `node scripts/pause_drill.js --network bscTestnet --vault ...` command printed at the end of step 3.
    - Start a stopwatch, open the BscScan link on your phone, connect your Guardian wallet, tap **`pause()`**, and confirm. Stop the stopwatch (goal: under 2 minutes).
 5. **What to paste back to me:** The generated `rehearsal_report_*.txt` file + how many seconds your phone `pause()` drill took.
+
+### If Something Goes Wrong in Step 9
+- **Faucet refuses or asks for login/Discord:** Search Google for an alternative free BSC Testnet faucet (for example **QuickNode BSC Testnet Faucet**, **Chainstack Faucet**, or **L2Faucet**) and paste the same `0x...` address.
+- **"Insufficient balance" error:** Wait 30 seconds for the faucet transfer to confirm, refresh `testnet.bscscan.com`, or request a second drip (you need at least `0.15 tBNB`).
+- **RPC timeout / network busy:** The script automatically retries 4 different BSC Testnet RPC servers. If all 4 are busy, wait 2 minutes and run the exact same command again.
+- **How to re-run safely:** It is 100% safe to run `run_rehearsal.sh` again — it reuses `~/.sirius-testnet-rehearsal.key`, deploys fresh testnet contracts, and writes a new timestamped report.
 
 ---
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================================
-# One-Command Automated Testnet Rehearsal (Item 4)
+# One-Command Automated Testnet Rehearsal (Self-Bootstrapping)
 # =============================================================================
 # Runs every smart-contract rehearsal check that can be automated and writes a
 # plain-language PASS / FAIL report. Refuses to run on Mainnet (chainId 56).
+# Automatically installs missing dependencies and retries fallback testnet RPCs.
 #
 # Usage:
 #   1. Instant local dry-run (no testnet coins needed):
@@ -18,6 +19,14 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ORIG_ARGS=("$@")
+
+# Self-bootstrap Node 20+ (or Docker) and dependencies if missing
+# shellcheck source=scripts/_bootstrap_node.sh
+source "$REPO_DIR/scripts/_bootstrap_node.sh"
+ensure_node_or_docker "scripts/run_rehearsal.sh" "$REPO_DIR" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+ensure_deps_installed "$REPO_DIR" 0
+
 MODE="testnet"
 KEY_FILE=""
 GUARDIAN_ADDR="${GUARDIAN_ADDRESS:-}"
@@ -37,6 +46,30 @@ exec > >(tee "$REPORT_FILE") 2>&1
 echo "=================================================================="
 echo "  Sirius Bridge — Automated Rehearsal ($MODE)"
 echo "=================================================================="
+
+pick_healthy_testnet_rpc() {
+  if [ -n "${BSC_TESTNET_RPC_URL:-}" ]; then
+    echo "$BSC_TESTNET_RPC_URL"
+    return 0
+  fi
+  local candidates=(
+    "https://bsc-testnet-rpc.publicnode.com"
+    "https://data-seed-prebsc-1-s1.binance.org:8545/"
+    "https://data-seed-prebsc-2-s1.binance.org:8545/"
+    "https://data-seed-prebsc-1-s2.binance.org:8545/"
+  )
+  for rpc in "${candidates[@]}"; do
+    local resp
+    resp="$(curl -fsS --max-time 6 -X POST -H 'Content-Type: application/json' \
+      --data '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' \
+      "$rpc" 2>/dev/null || true)"
+    if echo "$resp" | grep -qi '"0x61"'; then
+      echo "$rpc"
+      return 0
+    fi
+  done
+  echo "${candidates[0]}"
+}
 
 # 1. Run automated on-chain contract rehearsal (Hardhat local OR BSC Testnet 97 ONLY)
 if [ "$MODE" = "local" ]; then
@@ -65,14 +98,44 @@ else
     echo "ERROR: Key file $KEY_FILE is empty."
     exit 1
   fi
-  echo "Running automated contract rehearsal on BSC Testnet (chainId 97)..."
-  (
-    cd "$REPO_DIR/contracts/bsc-bridge" && \
-    BSC_BRIDGE_DEPLOYER_PK="$DEPLOYER_KEY" \
-    GUARDIAN_ADDRESS="$GUARDIAN_ADDR" \
-    HARDHAT_DISABLE_TELEMETRY_PROMPT=true \
-    npx hardhat run scripts/auto_rehearsal.js --network bscTestnet
-  )
+
+  # Build ordered RPC list (explicit override first, or auto-selected healthy + fallbacks)
+  if [ -n "${BSC_TESTNET_RPC_URL:-}" ]; then
+    RPC_LIST=("$BSC_TESTNET_RPC_URL")
+  else
+    BEST_RPC="$(pick_healthy_testnet_rpc)"
+    RPC_LIST=(
+      "$BEST_RPC"
+      "https://bsc-testnet-rpc.publicnode.com"
+      "https://data-seed-prebsc-1-s1.binance.org:8545/"
+      "https://data-seed-prebsc-2-s1.binance.org:8545/"
+    )
+  fi
+
+  REHEARSAL_OK=0
+  TRIED_RPCS=""
+  for rpc in "${RPC_LIST[@]}"; do
+    case "$TRIED_RPCS" in *"|$rpc|"*) continue ;; esac
+    TRIED_RPCS="${TRIED_RPCS}|${rpc}|"
+    echo "Running automated contract rehearsal on BSC Testnet (chainId 97) via $rpc ..."
+    if (
+      cd "$REPO_DIR/contracts/bsc-bridge" && \
+      BSC_TESTNET_RPC_URL="$rpc" \
+      BSC_BRIDGE_DEPLOYER_PK="$DEPLOYER_KEY" \
+      GUARDIAN_ADDRESS="$GUARDIAN_ADDR" \
+      HARDHAT_DISABLE_TELEMETRY_PROMPT=true \
+      npx hardhat run scripts/auto_rehearsal.js --network bscTestnet
+    ); then
+      REHEARSAL_OK=1
+      break
+    else
+      echo "  [WARN] Rehearsal attempt failed via $rpc — trying next fallback RPC if available..."
+    fi
+  done
+  if [ "$REHEARSAL_OK" -ne 1 ]; then
+    echo "ERROR: All BSC Testnet RPC attempts failed. Wait 2 minutes and re-run the same command."
+    exit 1
+  fi
 fi
 
 VAULT_ADDR="$(grep '^VAULT_ADDRESS=' "$REPORT_FILE" | tail -n 1 | cut -d= -f2 || true)"
@@ -91,6 +154,7 @@ fi
 echo ""
 if [ -n "${BRIDGE_TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${BRIDGE_TELEGRAM_CHAT_ID:-}" ]; then
   echo "Testing live Telegram alert delivery..."
+  ensure_deps_installed "$REPO_DIR" 1
   node "$REPO_DIR/scripts/external_watchtower.js" --test-alert
 else
   echo "  [INFO] Telegram env vars not set here — to test Telegram, run:"
