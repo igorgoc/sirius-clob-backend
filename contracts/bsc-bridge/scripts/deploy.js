@@ -11,6 +11,7 @@ const NETWORK_DEFAULTS = {
       minDepositWei: ethers.parseEther("0.01"),
       maxSingleWithdrawWei: ethers.parseEther("10"),
       maxDailyWithdrawWei: ethers.parseEther("50"),
+      maxTotalDepositWei: ethers.parseEther(process.env.BSC_TESTNET_BNB_MAX_TOTAL_DEPOSIT || "500"),
       minFeeWei: ethers.parseEther("0.002"),
       feeBps: 15, // 0.15%
     },
@@ -18,6 +19,7 @@ const NETWORK_DEFAULTS = {
       minDepositWei: ethers.parseEther("10"),
       maxSingleWithdrawWei: ethers.parseEther("1000"),
       maxDailyWithdrawWei: ethers.parseEther("5000"),
+      maxTotalDepositWei: ethers.parseEther(process.env.BSC_TESTNET_USDT_MAX_TOTAL_DEPOSIT || "100000"),
       minFeeWei: ethers.parseEther("1"),
       feeBps: 15, // 0.15%
     },
@@ -32,6 +34,9 @@ const NETWORK_DEFAULTS = {
       minDepositWei: ethers.parseEther("0.01"),
       maxSingleWithdrawWei: ethers.parseEther(process.env.BSC_MAINNET_BNB_MAX_SINGLE || "0.25"),
       maxDailyWithdrawWei: ethers.parseEther(process.env.BSC_MAINNET_BNB_MAX_DAILY || "1"),
+      maxTotalDepositWei: process.env.BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT
+        ? ethers.parseEther(process.env.BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT)
+        : 0n,
       minFeeWei: ethers.parseEther("0.002"),
       feeBps: 15,
     },
@@ -39,6 +44,9 @@ const NETWORK_DEFAULTS = {
       minDepositWei: ethers.parseEther("10"),
       maxSingleWithdrawWei: ethers.parseEther(process.env.BSC_MAINNET_USDT_MAX_SINGLE || "100"),
       maxDailyWithdrawWei: ethers.parseEther(process.env.BSC_MAINNET_USDT_MAX_DAILY || "500"),
+      maxTotalDepositWei: process.env.BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT
+        ? ethers.parseEther(process.env.BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT)
+        : 0n,
       minFeeWei: ethers.parseEther("1"),
       feeBps: 15,
     },
@@ -107,6 +115,11 @@ async function main() {
     if (presentForbidden.length > 0) {
       throw new Error(
         `FAIL-CLOSED ON MAINNET: Forbidden offline key env var(s) present: ${presentForbidden.join(", ")}. Admin, unpauser, and guardian private keys must NEVER be loaded from env.`
+      );
+    }
+    if (preset.bnb.maxTotalDepositWei <= 0n || preset.usdt.maxTotalDepositWei <= 0n) {
+      throw new Error(
+        "FAIL-CLOSED ON MAINNET: set explicit positive BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT and BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT"
       );
     }
     if (rawValidators.length < 3 || !Number.isInteger(threshold) || threshold < 2 || threshold > rawValidators.length) {
@@ -195,6 +208,7 @@ async function main() {
     preset.bnb.minDepositWei,
     preset.bnb.maxSingleWithdrawWei,
     preset.bnb.maxDailyWithdrawWei,
+    preset.bnb.maxTotalDepositWei,
     preset.bnb.minFeeWei,
     preset.bnb.feeBps
   );
@@ -206,6 +220,7 @@ async function main() {
     preset.usdt.minDepositWei,
     preset.usdt.maxSingleWithdrawWei,
     preset.usdt.maxDailyWithdrawWei,
+    preset.usdt.maxTotalDepositWei,
     preset.usdt.minFeeWei,
     preset.usdt.feeBps
   );
@@ -273,7 +288,7 @@ async function main() {
   const outDir = path.join(__dirname, "..", "deployments");
   fs.mkdirSync(outDir, { recursive: true });
   const manifest = {
-    abiVersion: 2,
+    abiVersion: 3,
     network: netName,
     chainId: preset.chainId,
     siriusAddressPrefix: preset.siriusPrefix,

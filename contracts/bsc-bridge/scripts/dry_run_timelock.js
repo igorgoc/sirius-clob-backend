@@ -83,6 +83,7 @@ async function main() {
       ethers.parseEther("0.01"),
       ethers.parseEther("10"),
       ethers.parseEther("50"),
+      ethers.parseEther("500"),
       ethers.parseEther("0.002"),
       15
     )

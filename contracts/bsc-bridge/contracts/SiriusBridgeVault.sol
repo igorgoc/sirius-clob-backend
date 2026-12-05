@@ -56,6 +56,7 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
         uint256 minDepositWei;
         uint256 maxSingleWithdrawWei;
         uint256 maxDailyWithdrawWei;
+        uint256 maxTotalDepositWei;
         uint256 minFeeWei;
         uint16 feeBps;
         uint256 windowStart;
@@ -104,12 +105,18 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
         uint256 minDepositWei,
         uint256 maxSingleWithdrawWei,
         uint256 maxDailyWithdrawWei,
+        uint256 maxTotalDepositWei,
         uint256 minFeeWei,
         uint16 feeBps
     );
 
     event ValidatorSetUpdated(address[] validators, uint256 threshold);
-    event EmergencyCapsLowered(address indexed token, uint256 maxSingleWithdrawWei, uint256 maxDailyWithdrawWei);
+    event EmergencyCapsLowered(
+        address indexed token,
+        uint256 maxSingleWithdrawWei,
+        uint256 maxDailyWithdrawWei,
+        uint256 maxTotalDepositWei
+    );
     event EmergencyTokenDisabled(address indexed token);
     event EmergencyValidatorRemoved(address indexed validator);
     event FeesClaimed(address indexed token, address indexed to, uint256 amountWei);
@@ -129,6 +136,7 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
     error InvalidOrDuplicateSigner(address recovered);
     error SingleWithdrawCapExceeded(uint256 amountWei, uint256 maxWei);
     error DailyWithdrawCapExceeded(uint256 projectedWei, uint256 dailyCapWei);
+    error TotalDepositCapExceeded(uint256 projectedReserveWei, uint256 maxTotalDepositWei);
     error InsufficientBackingReserve(uint256 availableWei, uint256 requestedWei);
     error InvalidValidatorConfig();
     error InvalidTokenConfig();
@@ -204,6 +212,10 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
         uint256 siriusAtomic256 = quantizedWei / BSC_TO_SIRIUS_SCALE;
         if (siriusAtomic256 > type(uint64).max) revert AmountExceedsMaxUint64Atomic();
 
+        // Enforce on-chain TVL ceiling: (backing reserve BEFORE this deposit) + quantizedWei <= maxTotalDepositWei
+        // Note: msg.value is already included in address(this).balance during a payable call, so subtract it.
+        _enforceTotalDepositCap(address(0), address(this).balance - msg.value, quantizedWei, cfg.maxTotalDepositWei);
+
         depositId = ++depositNonce;
         totalDepositedWei[address(0)] += quantizedWei;
 
@@ -251,6 +263,9 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
         uint256 siriusAtomic256 = quantizedWei / BSC_TO_SIRIUS_SCALE;
         if (siriusAtomic256 > type(uint64).max) revert AmountExceedsMaxUint64Atomic();
 
+        // Enforce on-chain TVL ceiling using pre-transfer balance (balBefore) and measured received delta
+        _enforceTotalDepositCap(token, balBefore, quantizedWei, cfg.maxTotalDepositWei);
+
         depositId = ++depositNonce;
         totalDepositedWei[token] += quantizedWei;
         if (dustWei > 0) {
@@ -258,6 +273,20 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
         }
 
         emit Deposited(depositId, token, msg.sender, quantizedWei, uint64(siriusAtomic256), siriusAddress);
+    }
+
+    function _enforceTotalDepositCap(
+        address token,
+        uint256 rawBefore,
+        uint256 quantizedWei,
+        uint256 maxTotalDepositWei
+    ) internal view {
+        uint256 fees = accruedFees[token];
+        uint256 backingBefore = rawBefore > fees ? rawBefore - fees : 0;
+        uint256 projectedReserve = backingBefore + quantizedWei;
+        if (projectedReserve > maxTotalDepositWei) {
+            revert TotalDepositCapExceeded(projectedReserve, maxTotalDepositWei);
+        }
     }
 
     // =========================================================================
@@ -412,13 +441,45 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
         cfg.maxSingleWithdrawWei = newMaxSingleWithdrawWei;
         cfg.maxDailyWithdrawWei = newMaxDailyWithdrawWei;
 
-        emit EmergencyCapsLowered(token, newMaxSingleWithdrawWei, newMaxDailyWithdrawWei);
+        emit EmergencyCapsLowered(token, newMaxSingleWithdrawWei, newMaxDailyWithdrawWei, cfg.maxTotalDepositWei);
         emit TokenConfigured(
             token,
             cfg.enabled,
             cfg.minDepositWei,
             cfg.maxSingleWithdrawWei,
             cfg.maxDailyWithdrawWei,
+            cfg.maxTotalDepositWei,
+            cfg.minFeeWei,
+            cfg.feeBps
+        );
+    }
+
+    /**
+     * @notice Strictly reduce-only emergency total deposit TVL cap lowering (raising stays timelocked).
+     */
+    function emergencyLowerTotalDepositCap(
+        address token,
+        uint256 newMaxTotalDepositWei
+    ) external onlyRole(RISK_REDUCER_ROLE) {
+        TokenConfig storage cfg = tokenConfigs[token];
+        if (!cfg.enabled) revert TokenNotEnabled(token);
+        if (
+            newMaxTotalDepositWei == 0 ||
+            (newMaxTotalDepositWei % BSC_TO_SIRIUS_SCALE) != 0 ||
+            newMaxTotalDepositWei > cfg.maxTotalDepositWei
+        ) {
+            revert InvalidTokenConfig();
+        }
+        cfg.maxTotalDepositWei = newMaxTotalDepositWei;
+
+        emit EmergencyCapsLowered(token, cfg.maxSingleWithdrawWei, cfg.maxDailyWithdrawWei, newMaxTotalDepositWei);
+        emit TokenConfigured(
+            token,
+            cfg.enabled,
+            cfg.minDepositWei,
+            cfg.maxSingleWithdrawWei,
+            cfg.maxDailyWithdrawWei,
+            cfg.maxTotalDepositWei,
             cfg.minFeeWei,
             cfg.feeBps
         );
@@ -439,6 +500,7 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
             cfg.minDepositWei,
             cfg.maxSingleWithdrawWei,
             cfg.maxDailyWithdrawWei,
+            cfg.maxTotalDepositWei,
             cfg.minFeeWei,
             cfg.feeBps
         );
@@ -477,6 +539,7 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
         uint256 minDepositWei,
         uint256 maxSingleWithdrawWei,
         uint256 maxDailyWithdrawWei,
+        uint256 maxTotalDepositWei,
         uint256 minFeeWei,
         uint16 feeBps
     ) external onlyRole(DEFAULT_ADMIN_ROLE) {
@@ -487,7 +550,9 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
                 (minDepositWei % BSC_TO_SIRIUS_SCALE) != 0 ||
                 (minFeeWei % BSC_TO_SIRIUS_SCALE) != 0 ||
                 maxSingleWithdrawWei == 0 ||
-                maxDailyWithdrawWei < maxSingleWithdrawWei
+                maxDailyWithdrawWei < maxSingleWithdrawWei ||
+                maxTotalDepositWei == 0 ||
+                (maxTotalDepositWei % BSC_TO_SIRIUS_SCALE) != 0
             ) {
                 revert InvalidTokenConfig();
             }
@@ -498,13 +563,23 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
         cfg.minDepositWei = minDepositWei;
         cfg.maxSingleWithdrawWei = maxSingleWithdrawWei;
         cfg.maxDailyWithdrawWei = maxDailyWithdrawWei;
+        cfg.maxTotalDepositWei = maxTotalDepositWei;
         cfg.minFeeWei = minFeeWei;
         cfg.feeBps = feeBps;
         if (cfg.windowStart == 0) {
             cfg.windowStart = block.timestamp;
         }
 
-        emit TokenConfigured(token, enabled, minDepositWei, maxSingleWithdrawWei, maxDailyWithdrawWei, minFeeWei, feeBps);
+        emit TokenConfigured(
+            token,
+            enabled,
+            minDepositWei,
+            maxSingleWithdrawWei,
+            maxDailyWithdrawWei,
+            maxTotalDepositWei,
+            minFeeWei,
+            feeBps
+        );
     }
 
     function setValidatorSet(

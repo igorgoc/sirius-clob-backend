@@ -933,8 +933,8 @@ function createTempDb() {
     const vaultIface = new ethers.Interface([
       'event Paused(address account)',
       'event ValidatorSetUpdated(address[] validators, uint256 threshold)',
-      'event TokenConfigured(address indexed token, bool enabled, uint256 minDepositWei, uint256 maxSingleWithdrawWei, uint256 maxDailyWithdrawWei, uint256 minFeeWei, uint16 feeBps)',
-      'event EmergencyCapsLowered(address indexed token, uint256 maxSingleWithdrawWei, uint256 maxDailyWithdrawWei)',
+      'event TokenConfigured(address indexed token, bool enabled, uint256 minDepositWei, uint256 maxSingleWithdrawWei, uint256 maxDailyWithdrawWei, uint256 maxTotalDepositWei, uint256 minFeeWei, uint16 feeBps)',
+      'event EmergencyCapsLowered(address indexed token, uint256 maxSingleWithdrawWei, uint256 maxDailyWithdrawWei, uint256 maxTotalDepositWei)',
       'event EmergencyTokenDisabled(address indexed token)',
       'event EmergencyValidatorRemoved(address indexed validator)',
     ]);
@@ -953,8 +953,8 @@ function createTempDb() {
     const vaultLogs = [
       encodeLog(vaultIface, 'Paused', [guardianAddr], vaultAddr, 500, '0x' + '11'.repeat(32), 0),
       encodeLog(vaultIface, 'ValidatorSetUpdated', [[vaultAddr, timelockAddr, guardianAddr], 2], vaultAddr, 501, '0x' + '22'.repeat(32), 1),
-      encodeLog(vaultIface, 'TokenConfigured', [ethers.ZeroAddress, true, 10000000000000000n, 250000000000000000n, 1000000000000000000n, 2000000000000000n, 15], vaultAddr, 502, '0x' + '33'.repeat(32), 2),
-      encodeLog(vaultIface, 'EmergencyCapsLowered', [ethers.ZeroAddress, 100000000000000000n, 500000000000000000n], vaultAddr, 502, '0x' + '34'.repeat(32), 3),
+      encodeLog(vaultIface, 'TokenConfigured', [ethers.ZeroAddress, true, 10000000000000000n, 250000000000000000n, 1000000000000000000n, 5000000000000000000n, 2000000000000000n, 15], vaultAddr, 502, '0x' + '33'.repeat(32), 2),
+      encodeLog(vaultIface, 'EmergencyCapsLowered', [ethers.ZeroAddress, 100000000000000000n, 500000000000000000n, 3000000000000000000n], vaultAddr, 502, '0x' + '34'.repeat(32), 3),
       encodeLog(vaultIface, 'EmergencyTokenDisabled', [ethers.ZeroAddress], vaultAddr, 502, '0x' + '35'.repeat(32), 4),
       encodeLog(vaultIface, 'EmergencyValidatorRemoved', [guardianAddr], vaultAddr, 502, '0x' + '36'.repeat(32), 5),
     ];

@@ -71,6 +71,7 @@ describe("SiriusBridgeVault & Keyless CREATE2 DepositForwarderFactory", function
       ethers.parseEther("0.01"),
       ethers.parseEther("10"),
       ethers.parseEther("20"),
+      ethers.parseEther("500"),
       ethers.parseEther("0.002"),
       15 // 0.15%
     );
@@ -80,6 +81,7 @@ describe("SiriusBridgeVault & Keyless CREATE2 DepositForwarderFactory", function
       ethers.parseEther("10"),
       ethers.parseEther("1000"),
       ethers.parseEther("2500"),
+      ethers.parseEther("100000"),
       ethers.parseEther("1"),
       15 // 0.15%
     );
@@ -167,6 +169,7 @@ describe("SiriusBridgeVault & Keyless CREATE2 DepositForwarderFactory", function
       ethers.parseEther("10"),
       ethers.parseEther("1000"),
       ethers.parseEther("5000"),
+      ethers.parseEther("50000"),
       ethers.parseEther("1"),
       15
     );
@@ -384,7 +387,7 @@ describe("SiriusBridgeVault & Keyless CREATE2 DepositForwarderFactory", function
     await mainnetVault.waitForDeployment();
     await mainnetVault.connect(admin).configureToken(
       ethers.ZeroAddress, true,
-      ethers.parseEther("0.01"), ethers.parseEther("1"), ethers.parseEther("5"),
+      ethers.parseEther("0.01"), ethers.parseEther("1"), ethers.parseEther("5"), ethers.parseEther("50"),
       ethers.parseEther("0.002"), 15
     );
     await expect(
@@ -489,7 +492,7 @@ describe("SiriusBridgeVault & Keyless CREATE2 DepositForwarderFactory", function
     // Configure initial token, then hand off DEFAULT_ADMIN_ROLE to BridgeTimelock and renounce from deployer
     await govVault.connect(deployer).configureToken(
       ethers.ZeroAddress, true,
-      ethers.parseEther("0.01"), ethers.parseEther("0.25"), ethers.parseEther("1"),
+      ethers.parseEther("0.01"), ethers.parseEther("0.25"), ethers.parseEther("1"), ethers.parseEther("10"),
       ethers.parseEther("0.002"), 15
     );
     const ADMIN_ROLE = await govVault.DEFAULT_ADMIN_ROLE();
@@ -517,7 +520,7 @@ describe("SiriusBridgeVault & Keyless CREATE2 DepositForwarderFactory", function
     await expect(
       govVault.connect(deployer).configureToken(
         ethers.ZeroAddress, true,
-        ethers.parseEther("0.01"), ethers.parseEther("100"), ethers.parseEther("100"),
+        ethers.parseEther("0.01"), ethers.parseEther("100"), ethers.parseEther("100"), ethers.parseEther("1000"),
         ethers.parseEther("0.002"), 15
       )
     ).to.be.reverted;
@@ -680,7 +683,7 @@ describe("SiriusBridgeVault & Keyless CREATE2 DepositForwarderFactory", function
 
     await xVault.connect(deployer).configureToken(
       ethers.ZeroAddress, true,
-      ethers.parseEther("0.01"), ethers.parseEther("1"), ethers.parseEther("5"),
+      ethers.parseEther("0.01"), ethers.parseEther("1"), ethers.parseEther("5"), ethers.parseEther("25"),
       ethers.parseEther("0.002"), 15
     );
     const ADMIN_ROLE = await xVault.DEFAULT_ADMIN_ROLE();
@@ -710,7 +713,7 @@ describe("SiriusBridgeVault & Keyless CREATE2 DepositForwarderFactory", function
       xVault.connect(multisig).emergencyLowerCaps(ethers.ZeroAddress, ethers.parseEther("0.5"), ethers.parseEther("2"))
     )
       .to.emit(xVault, "EmergencyCapsLowered")
-      .withArgs(ethers.ZeroAddress, ethers.parseEther("0.5"), ethers.parseEther("2"));
+      .withArgs(ethers.ZeroAddress, ethers.parseEther("0.5"), ethers.parseEther("2"), ethers.parseEther("25"));
 
     // Reducer CANNOT raise caps (single or daily) or set daily < single
     await expect(
@@ -783,9 +786,134 @@ describe("SiriusBridgeVault & Keyless CREATE2 DepositForwarderFactory", function
     await expect(
       xVault.connect(multisig).configureToken(
         ethers.ZeroAddress, true,
-        ethers.parseEther("0.01"), ethers.parseEther("0.5"), ethers.parseEther("2"),
+        ethers.parseEther("0.01"), ethers.parseEther("0.5"), ethers.parseEther("2"), ethers.parseEther("25"),
         ethers.parseEther("0.002"), 15
       )
     ).to.be.reverted;
+  });
+
+  it("15. Item A: On-chain maxTotalDepositWei TVL ceiling, dust, fee-on-transfer, withdrawals freeing room, reducer vs Timelock, and CREATE2 partial sweep", async function () {
+    const [deployer, multisig, sepGuardian, depositor, , tv1, tv2, tv3] = await ethers.getSigners();
+    const DELAY = 172800;
+
+    const Timelock = await ethers.getContractFactory("BridgeTimelock");
+    const timelock = await Timelock.connect(deployer).deploy(DELAY, [multisig.address], [multisig.address], ethers.ZeroAddress);
+    await timelock.waitForDeployment();
+    const tlAddr = await timelock.getAddress();
+
+    const Vault = await ethers.getContractFactory("SiriusBridgeVault");
+    const capVault = await Vault.connect(deployer).deploy(
+      deployer.address, sepGuardian.address, multisig.address,
+      ethers.toUtf8Bytes("X"), [tv1.address, tv2.address, tv3.address], 2
+    );
+    await capVault.waitForDeployment();
+    const capVaultAddr = await capVault.getAddress();
+
+    const Factory = await ethers.getContractFactory("DepositForwarderFactory");
+    const capFactory = await Factory.deploy(capVaultAddr);
+    await capFactory.waitForDeployment();
+
+    // (a) maxTotalDepositWei == 0 on enabled token MUST revert (no "unlimited")
+    await expect(
+      capVault.connect(deployer).configureToken(
+        ethers.ZeroAddress, true,
+        ethers.parseEther("0.01"), ethers.parseEther("1"), ethers.parseEther("2"), 0,
+        ethers.parseEther("0.002"), 15
+      )
+    ).to.be.revertedWithCustomError(capVault, "InvalidTokenConfig");
+
+    // Configure BNB cap = 1.0 BNB and feeToken cap = 100 tokens, then hand off admin to Timelock
+    await capVault.connect(deployer).configureToken(
+      ethers.ZeroAddress, true,
+      ethers.parseEther("0.01"), ethers.parseEther("1"), ethers.parseEther("2"), ethers.parseEther("1"),
+      ethers.parseEther("0.002"), 15
+    );
+    await capVault.connect(deployer).configureToken(
+      await feeToken.getAddress(), true,
+      ethers.parseEther("10"), ethers.parseEther("100"), ethers.parseEther("200"), ethers.parseEther("100"),
+      ethers.parseEther("1"), 15
+    );
+    const ADMIN_ROLE = await capVault.DEFAULT_ADMIN_ROLE();
+    await capVault.connect(deployer).grantRole(ADMIN_ROLE, tlAddr);
+    await capVault.connect(deployer).renounceRole(ADMIN_ROLE, deployer.address);
+
+    // (b) Direct depositBNB 1 quantized unit (1e12 wei) above cap MUST revert (bypassing relayer fails on-chain!)
+    await expect(
+      capVault.connect(depositor).depositBNB(VALID_MAINNET_SIRIUS, { value: ethers.parseEther("1") + SCALE })
+    ).to.be.revertedWithCustomError(capVault, "TotalDepositCapExceeded");
+
+    // (c) Deposit at exact cap + sub-1e12 dust passes (dust refunded, quantized backing == 1.0 BNB == cap)
+    await expect(
+      capVault.connect(depositor).depositBNB(VALID_MAINNET_SIRIUS, { value: ethers.parseEther("1") + 777_777n })
+    ).to.emit(capVault, "Deposited");
+
+    // (d) Now vault is at cap -> even minimum deposit reverts with TotalDepositCapExceeded
+    await expect(
+      capVault.connect(depositor).depositBNB(VALID_MAINNET_SIRIUS, { value: ethers.parseEther("0.01") })
+    ).to.be.revertedWithCustomError(capVault, "TotalDepositCapExceeded");
+
+    // (e) Withdrawal of 0.4 BNB frees up 0.4 BNB of TVL room -> new 0.4 BNB deposit passes, 0.400001 reverts!
+    const blk = await ethers.provider.getBlock("latest");
+    const deadline = BigInt(blk.timestamp + 3600);
+    const wParams = {
+      siriusTxHash: ethers.id("CAP_FREE_ROOM_1"),
+      token: ethers.ZeroAddress,
+      recipient: depositor.address,
+      amountWei: ethers.parseEther("0.4"),
+      feeWei: ethers.parseEther("0.002"),
+      deadline,
+    };
+    await capVault.withdraw(
+      wParams.siriusTxHash, wParams.token, wParams.recipient, wParams.amountWei, wParams.feeWei, deadline,
+      await signWithdraw([tv1, tv2], capVault, wParams)
+    );
+    await expect(
+      capVault.connect(depositor).depositBNB(VALID_MAINNET_SIRIUS, { value: ethers.parseEther("0.4") + SCALE })
+    ).to.be.revertedWithCustomError(capVault, "TotalDepositCapExceeded");
+
+    // (f) CREATE2 Forwarder case: user sends 0.6 BNB (> 0.4 BNB headroom) -> full sweep reverts, partial sweep succeeds!
+    const fwdAddr = await capFactory.computeAddress(VALID_MAINNET_SIRIUS);
+    await depositor.sendTransaction({ to: fwdAddr, value: ethers.parseEther("0.6") });
+    await expect(capFactory.deployAndSweepBNB(VALID_MAINNET_SIRIUS))
+      .to.be.revertedWithCustomError(capVault, "TotalDepositCapExceeded");
+    // Funds still sit safely at fwdAddr! Partial sweep of 0.4 BNB succeeds and fills headroom cleanly:
+    expect(await ethers.provider.getBalance(fwdAddr)).to.equal(ethers.parseEther("0.6"));
+    await expect(capFactory.deployAndSweepBNBAmount(VALID_MAINNET_SIRIUS, ethers.parseEther("0.4")))
+      .to.emit(capVault, "Deposited");
+    expect(await ethers.provider.getBalance(fwdAddr)).to.equal(ethers.parseEther("0.2"));
+
+    // (g) Fee-on-transfer token (1% tax): sending 100 gives 99 (passes <= 100); next 11 gives 10.89 (>= min 10) -> 109.89 > 100 reverts!
+    await feeToken.mint(depositor.address, ethers.parseEther("500"));
+    await feeToken.connect(depositor).approve(capVaultAddr, ethers.parseEther("500"));
+    await expect(
+      capVault.connect(depositor).depositToken(await feeToken.getAddress(), ethers.parseEther("100"), VALID_MAINNET_SIRIUS)
+    ).to.emit(capVault, "Deposited");
+    await expect(
+      capVault.connect(depositor).depositToken(await feeToken.getAddress(), ethers.parseEther("11"), VALID_MAINNET_SIRIUS)
+    ).to.be.revertedWithCustomError(capVault, "TotalDepositCapExceeded");
+
+    // (h) RISK_REDUCER_ROLE can lower maxTotalDepositWei, CANNOT raise; guardian reverts
+    await expect(capVault.connect(sepGuardian).emergencyLowerTotalDepositCap(ethers.ZeroAddress, ethers.parseEther("0.5")))
+      .to.be.reverted;
+    await expect(capVault.connect(multisig).emergencyLowerTotalDepositCap(ethers.ZeroAddress, ethers.parseEther("2")))
+      .to.be.revertedWithCustomError(capVault, "InvalidTokenConfig");
+    await expect(capVault.connect(multisig).emergencyLowerTotalDepositCap(ethers.ZeroAddress, ethers.parseEther("0.8")))
+      .to.emit(capVault, "EmergencyCapsLowered")
+      .withArgs(ethers.ZeroAddress, ethers.parseEther("1"), ethers.parseEther("2"), ethers.parseEther("0.8"));
+
+    // (i) Raising cap works ONLY via BridgeTimelock (schedule -> wait 48h -> execute), then remaining 0.2 BNB in forwarder sweeps!
+    const raiseData = capVault.interface.encodeFunctionData("configureToken", [
+      ethers.ZeroAddress, true,
+      ethers.parseEther("0.01"), ethers.parseEther("1"), ethers.parseEther("2"), ethers.parseEther("2"),
+      ethers.parseEther("0.002"), 15,
+    ]);
+    const salt = ethers.id("RAISE_TVL_CAP");
+    await timelock.connect(multisig).schedule(capVaultAddr, 0, raiseData, ethers.ZeroHash, salt, DELAY);
+    await expect(timelock.connect(multisig).execute(capVaultAddr, 0, raiseData, ethers.ZeroHash, salt)).to.be.reverted;
+    await ethers.provider.send("evm_increaseTime", [DELAY + 5]);
+    await ethers.provider.send("evm_mine", []);
+    await timelock.connect(multisig).execute(capVaultAddr, 0, raiseData, ethers.ZeroHash, salt);
+    await expect(capFactory.deployAndSweepBNB(VALID_MAINNET_SIRIUS)).to.emit(capVault, "Deposited");
+    expect(await ethers.provider.getBalance(fwdAddr)).to.equal(0n);
   });
 });

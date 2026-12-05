@@ -67,6 +67,7 @@ describe("SiriusBridge Adversarial Red-Team & Autonomous Relayer E2E Suite", fun
       ethers.parseEther("0.01"),
       ethers.parseEther("10"),
       ethers.parseEther("50"),
+      ethers.parseEther("500"),
       ethers.parseEther("0.002"),
       15
     );
@@ -76,6 +77,7 @@ describe("SiriusBridge Adversarial Red-Team & Autonomous Relayer E2E Suite", fun
       ethers.parseEther("10"),
       ethers.parseEther("1000"),
       ethers.parseEther("5000"),
+      ethers.parseEther("100000"),
       ethers.parseEther("1"),
       15
     );
@@ -168,7 +170,7 @@ describe("SiriusBridge Adversarial Red-Team & Autonomous Relayer E2E Suite", fun
     const voidAddr = await voidUsdt.getAddress();
 
     await vault.connect(admin).configureToken(
-      voidAddr, true, ethers.parseEther("10"), ethers.parseEther("1000"), ethers.parseEther("5000"), ethers.parseEther("1"), 15
+      voidAddr, true, ethers.parseEther("10"), ethers.parseEther("1000"), ethers.parseEther("5000"), ethers.parseEther("100000"), ethers.parseEther("1"), 15
     );
     await voidUsdt.mint(user.address, ethers.parseEther("1000"));
 
@@ -319,7 +321,7 @@ describe("SiriusBridge Adversarial Red-Team & Autonomous Relayer E2E Suite", fun
       .to.be.revertedWithCustomError(await ethers.getContractFactory("SiriusDepositForwarder"), "InvalidToken");
 
     // Disabling USDT blocks new deposits
-    await vault.connect(admin).configureToken(await usdt.getAddress(), false, 0, 0, 0, 0, 0);
+    await vault.connect(admin).configureToken(await usdt.getAddress(), false, 0, 0, 0, 0, 0, 0);
     await usdt.connect(user).approve(await vault.getAddress(), ethers.parseEther("20"));
     await expect(vault.connect(user).depositToken(await usdt.getAddress(), ethers.parseEther("20"), VALID_TESTNET_SIRIUS))
       .to.be.revertedWithCustomError(vault, "TokenNotEnabled");
@@ -548,7 +550,7 @@ describe("SiriusBridge Adversarial Red-Team & Autonomous Relayer E2E Suite", fun
 
     await tlVault.connect(deployer).configureToken(
       ethers.ZeroAddress, true,
-      ethers.parseEther("0.01"), ethers.parseEther("0.25"), ethers.parseEther("1"),
+      ethers.parseEther("0.01"), ethers.parseEther("0.25"), ethers.parseEther("1"), ethers.parseEther("10"),
       ethers.parseEther("0.002"), 15
     );
     const ADMIN_ROLE = await tlVault.DEFAULT_ADMIN_ROLE();
@@ -566,7 +568,7 @@ describe("SiriusBridge Adversarial Red-Team & Autonomous Relayer E2E Suite", fun
       await expect(
         tlVault.connect(caller).configureToken(
           ethers.ZeroAddress, true,
-          ethers.parseEther("0.01"), ethers.parseEther("100"), ethers.parseEther("100"),
+          ethers.parseEther("0.01"), ethers.parseEther("100"), ethers.parseEther("100"), ethers.parseEther("1000"),
           ethers.parseEther("0.002"), 15
         )
       ).to.be.reverted;
@@ -579,7 +581,7 @@ describe("SiriusBridge Adversarial Red-Team & Autonomous Relayer E2E Suite", fun
     await expect(
       tlVault.connect(multisig).configureToken(
         ethers.ZeroAddress, true,
-        ethers.parseEther("0.01"), ethers.parseEther("100"), ethers.parseEther("100"),
+        ethers.parseEther("0.01"), ethers.parseEther("100"), ethers.parseEther("100"), ethers.parseEther("1000"),
         ethers.parseEther("0.002"), 15
       )
     ).to.be.reverted;
@@ -591,7 +593,7 @@ describe("SiriusBridge Adversarial Red-Team & Autonomous Relayer E2E Suite", fun
     ]);
     const cfgData = tlVault.interface.encodeFunctionData("configureToken", [
       ethers.ZeroAddress, true,
-      ethers.parseEther("0.01"), ethers.parseEther("2"), ethers.parseEther("10"),
+      ethers.parseEther("0.01"), ethers.parseEther("2"), ethers.parseEther("10"), ethers.parseEther("50"),
       ethers.parseEther("0.002"), 15,
     ]);
     const salt1 = ethers.id("REG_VAL_1");

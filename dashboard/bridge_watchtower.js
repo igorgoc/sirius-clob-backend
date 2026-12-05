@@ -26,8 +26,8 @@ let consecutiveMissingStreak = 0;
 const VAULT_GOV_IFACE = new ethers.Interface([
   'event Paused(address account)',
   'event ValidatorSetUpdated(address[] validators, uint256 threshold)',
-  'event TokenConfigured(address indexed token, bool enabled, uint256 minDepositWei, uint256 maxSingleWithdrawWei, uint256 maxDailyWithdrawWei, uint256 minFeeWei, uint16 feeBps)',
-  'event EmergencyCapsLowered(address indexed token, uint256 maxSingleWithdrawWei, uint256 maxDailyWithdrawWei)',
+  'event TokenConfigured(address indexed token, bool enabled, uint256 minDepositWei, uint256 maxSingleWithdrawWei, uint256 maxDailyWithdrawWei, uint256 maxTotalDepositWei, uint256 minFeeWei, uint16 feeBps)',
+  'event EmergencyCapsLowered(address indexed token, uint256 maxSingleWithdrawWei, uint256 maxDailyWithdrawWei, uint256 maxTotalDepositWei)',
   'event EmergencyTokenDisabled(address indexed token)',
   'event EmergencyValidatorRemoved(address indexed validator)',
 ]);
@@ -508,12 +508,12 @@ async function pollGovernanceEvents({
         } else if (parsed.name === 'TokenConfigured') {
           body +=
             `\nToken=${parsed.args.token} enabled=${parsed.args.enabled}` +
-            `\nMaxSingle=${parsed.args.maxSingleWithdrawWei.toString()} MaxDaily=${parsed.args.maxDailyWithdrawWei.toString()}` +
+            `\nMaxSingle=${parsed.args.maxSingleWithdrawWei.toString()} MaxDaily=${parsed.args.maxDailyWithdrawWei.toString()} MaxTotalDeposit=${parsed.args.maxTotalDepositWei.toString()}` +
             `\nMinFee=${parsed.args.minFeeWei.toString()} FeeBps=${parsed.args.feeBps.toString()}`;
         } else if (parsed.name === 'EmergencyCapsLowered') {
           body +=
             `\nToken=${parsed.args.token}` +
-            `\nNewMaxSingle=${parsed.args.maxSingleWithdrawWei.toString()} NewMaxDaily=${parsed.args.maxDailyWithdrawWei.toString()}`;
+            `\nNewMaxSingle=${parsed.args.maxSingleWithdrawWei.toString()} NewMaxDaily=${parsed.args.maxDailyWithdrawWei.toString()} NewMaxTotalDeposit=${parsed.args.maxTotalDepositWei.toString()}`;
         } else if (parsed.name === 'EmergencyTokenDisabled') {
           body += `\nToken=${parsed.args.token} DISABLED via RISK_REDUCER_ROLE`;
         } else if (parsed.name === 'EmergencyValidatorRemoved') {

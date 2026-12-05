@@ -41,6 +41,13 @@ contract SiriusDepositForwarder {
         return ISiriusBridgeVault(vault).depositBNBFor{value: bal}(siriusAddress, payable(address(0)));
     }
 
+    /// @notice Permissionless partial sweep of native BNB (allows sweeping in chunks when vault is near maxTotalDepositWei).
+    function sweepBNBAmount(uint256 amount) external returns (uint256 depositId) {
+        uint256 bal = address(this).balance;
+        if (amount == 0 || amount > bal) revert NothingToSweep();
+        return ISiriusBridgeVault(vault).depositBNBFor{value: amount}(siriusAddress, payable(address(0)));
+    }
+
     /// @notice Permissionless sweep of an allowlisted BEP-20 token (e.g., USDT) into SiriusBridgeVault.
     function sweepToken(address token) external returns (uint256 depositId) {
         if (token == address(0)) revert InvalidToken();
@@ -48,6 +55,15 @@ contract SiriusDepositForwarder {
         if (bal == 0) revert NothingToSweep();
         IERC20(token).forceApprove(vault, bal);
         return ISiriusBridgeVault(vault).depositToken(token, bal, siriusAddress);
+    }
+
+    /// @notice Permissionless partial sweep of an allowlisted BEP-20 token (allows sweeping in chunks when vault is near maxTotalDepositWei).
+    function sweepTokenAmount(address token, uint256 amount) external returns (uint256 depositId) {
+        if (token == address(0)) revert InvalidToken();
+        uint256 bal = IERC20(token).balanceOf(address(this));
+        if (amount == 0 || amount > bal) revert NothingToSweep();
+        IERC20(token).forceApprove(vault, amount);
+        return ISiriusBridgeVault(vault).depositToken(token, amount, siriusAddress);
     }
 }
 
@@ -108,6 +124,17 @@ contract DepositForwarderFactory {
     }
 
     /**
+     * @notice Atomically deploy (if first deposit) and partially sweep native BNB into SiriusBridgeVault.
+     */
+    function deployAndSweepBNBAmount(
+        string calldata siriusAddress,
+        uint256 amount
+    ) external returns (address forwarder, uint256 depositId) {
+        forwarder = deployForwarder(siriusAddress);
+        depositId = SiriusDepositForwarder(payable(forwarder)).sweepBNBAmount(amount);
+    }
+
+    /**
      * @notice Atomically deploy (if first deposit) and sweep BEP-20 USDT into SiriusBridgeVault.
      */
     function deployAndSweepToken(
@@ -116,6 +143,18 @@ contract DepositForwarderFactory {
     ) external returns (address forwarder, uint256 depositId) {
         forwarder = deployForwarder(siriusAddress);
         depositId = SiriusDepositForwarder(payable(forwarder)).sweepToken(token);
+    }
+
+    /**
+     * @notice Atomically deploy (if first deposit) and partially sweep BEP-20 USDT into SiriusBridgeVault.
+     */
+    function deployAndSweepTokenAmount(
+        string calldata siriusAddress,
+        address token,
+        uint256 amount
+    ) external returns (address forwarder, uint256 depositId) {
+        forwarder = deployForwarder(siriusAddress);
+        depositId = SiriusDepositForwarder(payable(forwarder)).sweepTokenAmount(token, amount);
     }
 
     function _validateSiriusAddress(string calldata addr) internal view {
