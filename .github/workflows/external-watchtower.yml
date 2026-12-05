@@ -1,0 +1,33 @@
+name: External Bridge Watchtower (Alert-Only, Zero Keys)
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  watchtower:
+    runs-on: ubuntu-latest
+    if: ${{ vars.WATCHTOWER_ENABLED == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+      - name: Run zero-key external watchtower
+        env:
+          SIRIUS_NETWORK: ${{ vars.SIRIUS_NETWORK || 'testnet2' }}
+          WATCHTOWER_API_BASE_URL: ${{ vars.WATCHTOWER_API_BASE_URL }}
+          BSC_MAINNET_RPC_URLS: ${{ secrets.BSC_MAINNET_RPC_URLS }}
+          BSC_MAINNET_VAULT_ADDRESS: ${{ vars.BSC_MAINNET_VAULT_ADDRESS }}
+          BSC_MAINNET_TIMELOCK_ADDRESS: ${{ vars.BSC_MAINNET_TIMELOCK_ADDRESS }}
+          BSC_TESTNET_VAULT_ADDRESS: ${{ vars.BSC_TESTNET_VAULT_ADDRESS }}
+          BSC_TESTNET_TIMELOCK_ADDRESS: ${{ vars.BSC_TESTNET_TIMELOCK_ADDRESS }}
+          BRIDGE_TELEGRAM_BOT_TOKEN: ${{ secrets.BRIDGE_TELEGRAM_BOT_TOKEN }}
+          BRIDGE_TELEGRAM_CHAT_ID: ${{ secrets.BRIDGE_TELEGRAM_CHAT_ID }}
+        run: node scripts/external_watchtower.js

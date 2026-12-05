@@ -317,6 +317,19 @@ async function runReservesAudit({
         siriusCirculatingAtomic: siriusCirculating,
       });
       if (!ev.solvent) allSolvent = false;
+      // Item 4f: Alert when daily outflow approaches >= 80% of maxDailyWithdrawAtomic
+      const maxDailyWei = BigInt(tok.maxDailyWithdrawAtomic || 0n) * bridgeQuorum.BSC_TO_SIRIUS_SCALE;
+      const dailyUsedWei = maxDailyWei > bscSnap.remainingDailyCapWei ? maxDailyWei - bscSnap.remainingDailyCapWei : 0n;
+      const dailyCapUsedPct = maxDailyWei > 0n ? Number((dailyUsedWei * 10_000n) / maxDailyWei) / 100 : 0;
+      if (maxDailyWei > 0n && dailyCapUsedPct >= 80) {
+        bridgeAlerts
+          .sendBridgeAlert(
+            `DAILY OUTFLOW CAP APPROACHING (${cfg.networkEnv} ${sym})`,
+            `${sym} daily outflow at ${dailyCapUsedPct.toFixed(1)}% of cap (remaining: ${(Number(bscSnap.remainingDailyCapWei / bridgeQuorum.BSC_TO_SIRIUS_SCALE) / 1e6).toFixed(4)} ${sym})`,
+            { key: `dailycap:${cfg.networkEnv}:${sym}`, cooldownMs: 300_000 }
+          )
+          .catch(() => {});
+      }
       assets[sym] = {
         ...ev,
         siriusTotalSupplyAtomic: siriusTotalSupply.toString(),
@@ -325,6 +338,7 @@ async function runReservesAudit({
         siriusBridgeInventoryFloat: Number(invAtomic) / 1e6,
         status: ev.solvent ? 'BACKED_1_TO_1' : 'DEFICIT_ALERT',
         remainingDailyCapFloat: Number(bscSnap.remainingDailyCapWei / bridgeQuorum.BSC_TO_SIRIUS_SCALE) / 1e6,
+        dailyCapUsedPct: Number(dailyCapUsedPct.toFixed(2)),
         bscPaused: bscSnap.isPaused,
         bscTokenAddress: tok.bscTokenAddress,
         siriusMosaicId: tok.siriusMosaicId,
@@ -365,28 +379,9 @@ async function runReservesAudit({
       .sendBridgeAlert(`WATCHTOWER ALERT (${cfg.networkEnv})`, reason, { key: `wt:${cfg.networkEnv}`, cooldownMs: 120_000 })
       .catch(() => {});
 
-    // Broadcast on-chain vault.pause() immediately on confirmed deficit, OR after 3 consecutive blind Mainnet cycles
-    // ONLY once Mainnet bridge is actually ready/launched (never auto-pause a brand-new vault during Day-0 setup!)
-    const shouldPauseOnChain =
-      !allSolvent ||
-      (cfg.isMainnet && cfg.ready && anyDataMissing && consecutiveMissingStreak >= MAINNET_MISSING_TELEMETRY_PAUSE_STREAK);
-    const guardianPk = String(process.env.BSC_BRIDGE_GUARDIAN_PK || '').trim();
-    if (shouldPauseOnChain && guardianPk && !anyPausedOnBsc && ethers.isAddress(cfg.vaultAddress)) {
-      try {
-        const provider =
-          overrideBscProvider ||
-          new ethers.JsonRpcProvider(cfg.bscRpcUrls[0], cfg.bscChainId, { staticNetwork: true });
-        const wallet = new ethers.Wallet(guardianPk.startsWith('0x') ? guardianPk : `0x${guardianPk}`, provider);
-        const vault = new ethers.Contract(cfg.vaultAddress, bridgeQuorum.BRIDGE_ABI.vaultAbi, wallet);
-        const tx = await vault.pause();
-        const rec = await tx.wait();
-        autoPauseTxHash = rec.hash;
-        anyPausedOnBsc = true;
-        console.error(`[Watchtower] 🛑 On-chain vault.pause() confirmed: ${autoPauseTxHash}`);
-      } catch (err) {
-        console.error('[Watchtower] Failed to broadcast on-chain pause():', err.message);
-      }
-    }
+    // Item 4c & 4f: Server Watchtower is strictly ALERT-ONLY + local circuit-breaker halt.
+    // The guardian key NEVER resides on the VPS; on-chain vault.pause() is executed manually
+    // by the guardian from a hardware or mobile wallet upon receiving the Telegram alert.
   }
 
   const report = {

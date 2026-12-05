@@ -4232,6 +4232,19 @@ server.headersTimeout = 15_000;
 server.requestTimeout = 30_000;
 server.keepAliveTimeout = 60_000;
 server.listen(PORT, HOST, () => {
+  // Item 4a & 4c: Enforce Mainnet single_host_capped boot guard & forbid offline keys on VPS
+  if (
+    testnet2Config.NETWORK_TYPE === 184 ||
+    String(testnet2Config.NETWORK_ENV || '').toLowerCase() === 'mainnet' ||
+    String(process.env.SIRIUS_NETWORK || '').toLowerCase() === 'mainnet'
+  ) {
+    try {
+      bridgeQuorum.assertMainnetSingleHostCappedBoot();
+    } catch (bootErr) {
+      console.error(`[Server] 🚨 ${bootErr.message}`);
+      process.exit(1);
+    }
+  }
   console.log(`==================================================================`);
   console.log(`🚀 Sirius Native L1 Exchange Gateway running at:`);
   console.log(`👉 http://${HOST}:${PORT}`);

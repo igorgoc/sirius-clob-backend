@@ -1,0 +1,49 @@
+# Threat Model — Single-Host Capped Beta (Hetzner Cloud EU x86)
+
+> **Honest Classification:** This deployment is an **operator-run, single-host capped beta**.
+> It is **NOT** decentralized. Security is bounded by explicit caps, offline governance/guardian
+> key separation, a 48-hour on-chain Timelock, and external alert-only monitoring.
+
+---
+
+## 1. What Authorises Asset Movements
+
+### A. BSC Deposit → Sirius Wrapped Asset Delivery (wBNB / wUSDT)
+1. User deposits BNB or USDT into `SiriusBridgeVault` on BSC (directly or via keyless CREATE2 `SiriusDepositForwarder`), emitting `Deposited(depositId, token, sender, amountWei, siriusAtomic, siriusAddress)`.
+2. The relayer (`bridge_relayer.js`) waits for `minBscConfirmations` (20 blocks on Mainnet), verifies the on-chain receipt and Sirius address checksum, checks the per-token total deposit cap (`BSC_MAINNET_*_MAX_TOTAL_DEPOSIT`), and records the transfer in SQLite (`bridge_transfers`).
+3. The relayer sends pre-minted wrapped tokens from the **capped Sirius Hot-Float account** (`SIRIUS_BRIDGE_HOT_FLOAT_PK`, never the mosaic creator/mint key!) to the user's Sirius address.
+4. **⚠️ Single-Process Risk Flagged:** On a single host, the relayer process alone holds `SIRIUS_BRIDGE_HOT_FLOAT_PK` and can send up to the current hot-float balance on Sirius without an independent co-signer. **Mitigation:** The mosaic mint/supply-change key stays offline in cold storage; the hot-float wallet is funded only up to `SIRIUS_MAINNET_*_HOT_FLOAT_LIMIT` (`[FILL IN]`).
+
+### B. Sirius Burn → BSC Reserve Release (BNB / USDT)
+1. User sends wBNB or wUSDT to the Sirius bridge burn address with memo `BSC:0x<recipient>`.
+2. After `minSiriusConfirmations` (4 blocks on Mainnet), `bsc_bridge_quorum.js` validates the burn tx and requests EIP-712 `Withdraw` signatures from the validator set (`threshold`-of-`N`, 3-of-5 on Mainnet).
+3. `SiriusBridgeVault.withdraw()` verifies on-chain:
+   - M-of-N distinct sorted validator signatures bound to `(chainId, vaultAddress, siriusTxHash, token, recipient, amountWei, feeWei, deadline)`,
+   - Replay protection (`processedWithdrawals[siriusTxHash]`),
+   - Fee bound (`feeWei <= quoteWithdrawFee(token, amountWei)`),
+   - Per-tx ceiling (`maxSingleWithdrawWei`) and leaky-bucket 24h outflow cap (`maxDailyWithdrawWei`),
+   - Backing reserve isolation (`availableReserve >= amountWei`, excluding `accruedFees`).
+4. **⚠️ Single-Process / Single-Host Risk Flagged:** In `BRIDGE_MODE=single_host_capped`, all validator signer containers run on the **same VPS kernel**. Although separated into distinct unprivileged containers/UIDs, a **VPS root compromise** can access all signer keystores + passphrases on that host and forge M-of-N withdrawal signatures up to the on-chain daily cap.
+
+---
+
+## 2. Blast Radius & Maximum Loss Matrix
+
+Configure your exact Mainnet caps before launch:
+- **Daily outflow cap (`BSC_MAINNET_BNB_MAX_DAILY` / `BSC_MAINNET_USDT_MAX_DAILY`):** `[FILL IN]`
+- **Total deposit cap per token (`BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT` / `BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT`):** `[FILL IN]`
+- **Sirius hot-float limit (`SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT` / `SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT`):** `[FILL IN]`
+
+| Compromised Component | What the Attacker CAN Do | What the Attacker CANNOT Do | Maximum Financial Loss |
+| :--- | :--- | :--- | :--- |
+| **Compromised API Process** (`clob-api`, UID `1004`) | Serve false quotes/UI data, DoS API/WebSockets, read/corrupt SQLite DB. | Cannot read validator keystores (different UID/container), cannot sign BSC withdrawals, cannot sign Sirius hot-float transfers if relayer is isolated, cannot pause/unpause or change vault config. | **0 direct vault loss** (liveness/DoS only). |
+| **Compromised Relayer EOA** (`BSC_BRIDGE_RELAYER_PK`) | Drain BNB gas balance on the relayer EOA; grief/delay deposit sweeps or withdrawal relays. | Cannot forge validator EIP-712 signatures; cannot steal vault reserves; users can still self-claim signed withdrawals directly on BSC. | **Relayer gas float only** (keep minimal, e.g. 0.05–0.1 BNB). |
+| **One Compromised Validator Key** (1 of 5) | Sign rogue EIP-712 payloads with 1 key. | Cannot reach 3-of-5 on-chain threshold. Multisig (`RISK_REDUCER_ROLE`) can immediately revoke the compromised validator via `emergencyRemoveValidator()` without waiting 48h. | **0 direct vault loss.** |
+| **Compromised VPS Root** (full host takeover) | Access all signer keystores + passphrases in memory/disk on the VPS and `SIRIUS_BRIDGE_HOT_FLOAT_PK`. Forge 3-of-5 BSC withdrawal signatures and drain Sirius hot-float. | Cannot bypass on-chain `maxDailyWithdrawWei` leaky-bucket cap; cannot raise caps or rotate validators (Safe multisig + 48h Timelock offline); cannot unpause once Guardian pauses; cannot mint unlimited Sirius supply (cold mosaic owner key offline). | **Bounded by:** `1 × maxDailyWithdrawWei` (`[FILL IN]`) before Guardian manually pauses on BSC + `1 × Sirius hot-float balance` (`[FILL IN]`). |
+
+---
+
+## 3. Offline Governance & Pause Guarantees
+- **Safe Multisig (`admin` / `UNPAUSER_ROLE` / `RISK_REDUCER_ROLE`):** Offline hardware signers. Can lower caps, disable a token, remove a validator (down to floor), or unpause immediately. Raising caps or adding validators requires a **48-hour `BridgeTimelock` delay** (`admin = address(0)`), giving the external Watchtower 48 hours to alert before execution.
+- **Guardian (`GUARDIAN_ROLE`):** Offline hardware/phone wallet. Can **only** call `pause()`. Never stored on the VPS.
+- **External Watchtower (`scripts/external_watchtower.js`):** Runs outside the VPS (GitHub Actions cron) with **zero keys**, alerting Telegram on VPS downtime, reserve drift, Timelock scheduling, Vault events, and ≥80% daily cap consumption.

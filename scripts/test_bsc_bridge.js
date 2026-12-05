@@ -1048,5 +1048,49 @@ function createTempDb() {
     assert.strictEqual(smallFeeQ.ok, true);
   });
 
+  await test('22. Item 4a/4c/4f: Mainnet BRIDGE_MODE=single_host_capped boot guard, forbidden offline keys & zero-key external watchtower', async () => {
+    const extWt = require('../scripts/external_watchtower');
+    const mainnetCfg = { ...baseCfg, isMainnet: true, networkEnv: 'mainnet', siriusNetworkType: 184 };
+
+    // Refuses Mainnet boot without BRIDGE_MODE=single_host_capped
+    assert.throws(
+      () => bridge.assertMainnetSingleHostCappedBoot(mainnetCfg, {}),
+      /BRIDGE_MODE must be explicitly set to "single_host_capped"/
+    );
+
+    // Refuses Mainnet boot if any required cap is missing
+    assert.throws(
+      () => bridge.assertMainnetSingleHostCappedBoot(mainnetCfg, { BRIDGE_MODE: 'single_host_capped' }),
+      /requires explicit positive caps/
+    );
+
+    // Refuses Mainnet boot if admin, unpauser, or guardian PK is present in env
+    const validCapsEnv = {
+      BRIDGE_MODE: 'single_host_capped',
+      BSC_MAINNET_BNB_MAX_DAILY: '1',
+      BSC_MAINNET_USDT_MAX_DAILY: '500',
+      BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT: '5',
+      BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT: '2500',
+      SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT: '2',
+      SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT: '1000',
+    };
+    for (const badKey of ['BSC_BRIDGE_ADMIN_PK', 'BSC_BRIDGE_UNPAUSER_PK', 'BSC_BRIDGE_GUARDIAN_PK']) {
+      assert.throws(
+        () => bridge.assertMainnetSingleHostCappedBoot(mainnetCfg, { ...validCapsEnv, [badKey]: '0x' + '11'.repeat(32) }),
+        /Forbidden offline key env var/
+      );
+    }
+
+    // Succeeds when BRIDGE_MODE=single_host_capped + all caps set + no offline keys; returns loud warning
+    const okBoot = bridge.assertMainnetSingleHostCappedBoot(mainnetCfg, validCapsEnv);
+    assert.strictEqual(okBoot.ok, true);
+    assert.strictEqual(okBoot.mode, 'single_host_capped');
+    assert.match(okBoot.warning, /ALL VALIDATOR SIGNING KEYS RESIDE ON ONE HOST/);
+
+    // External watchtower refuses to run if any *_PK env var is set
+    assert.throws(() => extWt.assertZeroKeys({ BSC_BRIDGE_GUARDIAN_PK: '0x1234' }), /must hold ZERO private keys/);
+    assert.doesNotThrow(() => extWt.assertZeroKeys({ BRIDGE_TELEGRAM_BOT_TOKEN: 'tok', SIRIUS_NETWORK: 'mainnet' }));
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();

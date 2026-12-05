@@ -1,3 +1,7 @@
+# DEPRECATED FOR PRODUCTION — TESTNET 2 DEMO ONLY.
+# Production runs on a single always-on Hetzner Cloud x86 VPS (see docker-compose.hetzner.yml
+# and docs/HETZNER_HARDENING.md). NEVER deploy Mainnet or hold real bridge funds on Render's
+# sleeping free tier.
 services:
   - type: web
     name: sirius-clob-backend

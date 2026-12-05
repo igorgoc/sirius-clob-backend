@@ -219,6 +219,30 @@ async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn 
   if (amountAtomic <= 0n) {
     throw new Error(`Non-positive transfer.amount_atomic for deposit delivery: ${rawAmountAtomic}`);
   }
+  // Item 4b: Enforce per-token total deposit cap at relayer level until on-chain maxTotalDepositWei is added
+  if (tok.maxTotalDepositAtomic && tok.maxTotalDepositAtomic > 0n) {
+    let deliveredSoFar = 0n;
+    try {
+      const recent = clobDb.listBridgeTransfers ? clobDb.listBridgeTransfers({ direction: 'BSC_TO_SIRIUS', limit: 10000 }) : [];
+      for (const row of recent) {
+        if (
+          String(row.token || '').toUpperCase() === tok.symbol &&
+          String(row.status || '').toUpperCase() === 'COMPLETED' &&
+          row.transfer_id !== transfer.transfer_id &&
+          /^\d+$/.test(String(row.amount_atomic || ''))
+        ) {
+          deliveredSoFar += BigInt(row.amount_atomic);
+        }
+      }
+    } catch (_) {}
+    if (deliveredSoFar + amountAtomic > tok.maxTotalDepositAtomic) {
+      const msg = `Total deposit cap exceeded for ${tok.symbol}: projected=${(deliveredSoFar + amountAtomic).toString()} > cap=${tok.maxTotalDepositAtomic.toString()}`;
+      bridgeAlerts
+        .sendBridgeAlert(`DEPOSIT CAP EXCEEDED (${cfg.networkEnv})`, msg, { key: `depcap:${tok.symbol}`, cooldownMs: 120_000 })
+        .catch(() => {});
+      throw new Error(msg);
+    }
+  }
   const memo = `BRIDGE:IN:${transfer.transfer_id}:${String(transfer.source_tx_hash).slice(0, 14)}`;
   const broadcastFn = overrideBroadcastFn || l1Client.broadcastVaultTransfer;
   const res = await broadcastFn(

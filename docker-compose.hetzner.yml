@@ -1,0 +1,117 @@
+# Production Single-Host Capped Beta — Hetzner Cloud (EU x86, minimum CX22: 2 vCPU / 4 GB RAM)
+#
+# Security architecture:
+# - Separate unprivileged containers (non-root UIDs, read-only rootfs, all Linux capabilities dropped).
+# - ONLY signer containers mount encrypted validator keystores (:ro).
+# - API and relayer containers NEVER mount validator keystores.
+# - Admin, unpauser, and guardian private keys NEVER exist on this host.
+# - All ports bound to 127.0.0.1; reverse proxy (Caddy/nginx) exposes ONLY :443 to Cloudflare IPs.
+# - Passphrases supplied via systemd/Docker secret files (/run/secrets/*), never in git or plain .env.
+
+services:
+  signer-1:
+    build: .
+    image: sirius-clob-backend:latest
+    user: "1001:1001"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node", "executor/grpc_vm_server.js", "5051", "node1"]
+    environment:
+      NODE_ENV: production
+      SIRIUS_NETWORK: mainnet
+      SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node1_keystore_pass
+    volumes:
+      - ./secrets/node1:/app/cluster/node1:ro
+      - ./data/node1:/app/cluster/node1/data:rw
+    secrets:
+      - node1_keystore_pass
+    tmpfs: ["/tmp"]
+    networks: [internal]
+    restart: unless-stopped
+
+  signer-2:
+    image: sirius-clob-backend:latest
+    user: "1002:1002"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node", "executor/grpc_vm_server.js", "5052", "node2"]
+    environment:
+      NODE_ENV: production
+      SIRIUS_NETWORK: mainnet
+      SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node2_keystore_pass
+    volumes:
+      - ./secrets/node2:/app/cluster/node2:ro
+      - ./data/node2:/app/cluster/node2/data:rw
+    secrets:
+      - node2_keystore_pass
+    tmpfs: ["/tmp"]
+    networks: [internal]
+    restart: unless-stopped
+
+  signer-3:
+    image: sirius-clob-backend:latest
+    user: "1003:1003"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node", "executor/grpc_vm_server.js", "5053", "node3"]
+    environment:
+      NODE_ENV: production
+      SIRIUS_NETWORK: mainnet
+      SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node3_keystore_pass
+    volumes:
+      - ./secrets/node3:/app/cluster/node3:ro
+      - ./data/node3:/app/cluster/node3/data:rw
+    secrets:
+      - node3_keystore_pass
+    tmpfs: ["/tmp"]
+    networks: [internal]
+    restart: unless-stopped
+
+  clob-api:
+    image: sirius-clob-backend:latest
+    user: "1004:1004"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node", "dashboard/server.js"]
+    env_file:
+      - /etc/sirius-clob/api.env # Root-owned 0600 file OUTSIDE git; NEVER contains admin/unpauser/guardian PKs
+    environment:
+      NODE_ENV: production
+      PORT: "8088"
+      HOST: "0.0.0.0"
+      SIRIUS_NETWORK: mainnet
+      BRIDGE_MODE: single_host_capped
+      # Operator caps — fill in /etc/sirius-clob/api.env (server refuses to boot if unset):
+      # BSC_MAINNET_BNB_MAX_DAILY=[FILL IN]
+      # BSC_MAINNET_USDT_MAX_DAILY=[FILL IN]
+      # BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT=[FILL IN]
+      # BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT=[FILL IN]
+      # SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT=[FILL IN]
+      # SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT=[FILL IN]
+    ports:
+      - "127.0.0.1:8088:8088"
+    volumes:
+      - ./data/sqlite:/app/cluster/db:rw
+    tmpfs: ["/tmp"]
+    depends_on:
+      - signer-1
+      - signer-2
+      - signer-3
+    networks: [internal]
+    restart: unless-stopped
+
+secrets:
+  node1_keystore_pass:
+    file: /etc/sirius-clob/secrets/node1_keystore_pass
+  node2_keystore_pass:
+    file: /etc/sirius-clob/secrets/node2_keystore_pass
+  node3_keystore_pass:
+    file: /etc/sirius-clob/secrets/node3_keystore_pass
+
+networks:
+  internal:
+    driver: bridge

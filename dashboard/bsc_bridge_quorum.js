@@ -220,6 +220,12 @@ function getActiveBridgeConfig() {
       maxDailyWithdrawAtomic: isMainnet
         ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_USDT_MAX_DAILY || '1000') || 1_000_000_000n
         : 5_000_000_000n,
+      maxTotalDepositAtomic: isMainnet
+        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT || '0') || 0n
+        : parseDecimalToSiriusAtomic(process.env.BSC_TESTNET_USDT_MAX_TOTAL_DEPOSIT || '100000') || 100_000_000_000n,
+      siriusHotFloatLimitAtomic: isMainnet
+        ? parseDecimalToSiriusAtomic(process.env.SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT || '0') || 0n
+        : parseDecimalToSiriusAtomic(process.env.SIRIUS_TESTNET_USDT_HOT_FLOAT_LIMIT || '100000') || 100_000_000_000n,
       minFeeAtomic: 1_000_000n, // $1.00 USDT
       feeBps: 15, // 0.15%
     },
@@ -240,6 +246,12 @@ function getActiveBridgeConfig() {
       maxDailyWithdrawAtomic: isMainnet
         ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_BNB_MAX_DAILY || '2') || 2_000_000n
         : 50_000_000n,
+      maxTotalDepositAtomic: isMainnet
+        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT || '0') || 0n
+        : parseDecimalToSiriusAtomic(process.env.BSC_TESTNET_BNB_MAX_TOTAL_DEPOSIT || '500') || 500_000_000n,
+      siriusHotFloatLimitAtomic: isMainnet
+        ? parseDecimalToSiriusAtomic(process.env.SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT || '0') || 0n
+        : parseDecimalToSiriusAtomic(process.env.SIRIUS_TESTNET_BNB_HOT_FLOAT_LIMIT || '500') || 500_000_000n,
       minFeeAtomic: 2_000n, // 0.002 BNB
       feeBps: 15, // 0.15%
     },
@@ -279,10 +291,80 @@ function getActiveBridgeConfig() {
     minBscConfirmations: Number(process.env.BSC_BRIDGE_MIN_CONFIRMATIONS || (isMainnet ? 20 : 15)),
     minSiriusConfirmations: Number(process.env.SIRIUS_BRIDGE_MIN_CONFIRMATIONS || (isMainnet ? 4 : 2)),
     threshold,
+    bridgeMode: String(process.env.BRIDGE_MODE || '').trim(),
     contractsDeployed,
     ready,
     tokens,
   };
+}
+
+/**
+ * Mainnet single-host capped beta boot guard (Item 4a & 4c).
+ * Refuses to boot on Mainnet unless:
+ *  1. BRIDGE_MODE=single_host_capped is explicitly set.
+ *  2. Daily outflow cap, total deposit cap per token, and Sirius hot-float limit are all explicitly configured.
+ *  3. Admin, unpauser, and guardian private keys are NEVER present in env on the server.
+ * Logs a loud warning on every Mainnet start stating that all validator keys reside on one host.
+ */
+function assertMainnetSingleHostCappedBoot(overrideCfg = null, env = process.env) {
+  const cfg = overrideCfg || getActiveBridgeConfig();
+  if (!cfg.isMainnet) {
+    return { ok: true, mode: 'testnet', warning: null };
+  }
+
+  // 4c: Admin, unpauser, and guardian private keys must NEVER be on the VPS
+  const forbiddenKeyVars = ['BSC_BRIDGE_ADMIN_PK', 'BSC_BRIDGE_UNPAUSER_PK', 'BSC_BRIDGE_GUARDIAN_PK'];
+  const presentForbidden = forbiddenKeyVars.filter((k) => Boolean(String(env[k] || '').trim()));
+  if (presentForbidden.length > 0) {
+    throw new Error(
+      `FAIL-CLOSED ON MAINNET: Forbidden offline key env var(s) present on server: ${presentForbidden.join(', ')}. ` +
+        `Admin, unpauser, and guardian keys must NEVER reside on the VPS.`
+    );
+  }
+
+  // 4a: Explicit BRIDGE_MODE=single_host_capped required
+  const mode = String(env.BRIDGE_MODE || '').trim();
+  if (mode !== 'single_host_capped') {
+    throw new Error(
+      `FAIL-CLOSED ON MAINNET: BRIDGE_MODE must be explicitly set to "single_host_capped" (got "${mode || '(unset)'}").`
+    );
+  }
+
+  // 4a: All required caps must be explicitly configured and > 0
+  const requiredCapVars = [
+    'BSC_MAINNET_BNB_MAX_DAILY',
+    'BSC_MAINNET_USDT_MAX_DAILY',
+    'BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT',
+    'BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT',
+    'SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT',
+    'SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT',
+  ];
+  const missingOrInvalid = [];
+  for (const k of requiredCapVars) {
+    const raw = String(env[k] || '').trim();
+    const num = Number(raw);
+    if (!raw || !Number.isFinite(num) || num <= 0) {
+      missingOrInvalid.push(k);
+    }
+  }
+  if (missingOrInvalid.length > 0) {
+    throw new Error(
+      `FAIL-CLOSED ON MAINNET: BRIDGE_MODE=single_host_capped requires explicit positive caps for: ${missingOrInvalid.join(', ')}`
+    );
+  }
+
+  const warning =
+    '⚠️  [BRIDGE_MODE=single_host_capped] ALL VALIDATOR SIGNING KEYS RESIDE ON ONE HOST. ' +
+    'This deployment is an operator-run capped beta — safety relies on configured caps, offline admin/unpauser/guardian keys, and external monitoring.';
+  console.warn('\n' + '='.repeat(100));
+  console.warn(warning);
+  console.warn(
+    `   Caps: BNB daily=${env.BSC_MAINNET_BNB_MAX_DAILY}, totalDeposit=${env.BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT}, hotFloat=${env.SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT} | ` +
+      `USDT daily=${env.BSC_MAINNET_USDT_MAX_DAILY}, totalDeposit=${env.BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT}, hotFloat=${env.SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT}`
+  );
+  console.warn('='.repeat(100) + '\n');
+
+  return { ok: true, mode, warning };
 }
 
 // ============================================================================
@@ -1161,7 +1243,7 @@ function getPublicBridgeInfo(overrideConfig = null) {
       minConfirmations: cfg.minSiriusConfirmations,
     },
     quorum: {
-      mode: cfg.threshold === 1 ? 'single_signer_capped' : 'quorum',
+      mode: cfg.bridgeMode || (cfg.threshold === 1 ? 'single_signer_capped' : 'quorum'),
       threshold: cfg.threshold,
       validators: validatorAddresses,
     },
@@ -1174,6 +1256,8 @@ function getPublicBridgeInfo(overrideConfig = null) {
       minWithdraw: t.minWithdrawFloat,
       maxSingleWithdraw: Number(t.maxSingleWithdrawAtomic) / 1e6,
       maxDailyWithdraw: Number(t.maxDailyWithdrawAtomic) / 1e6,
+      maxTotalDeposit: Number(t.maxTotalDepositAtomic || 0n) / 1e6,
+      siriusHotFloatLimit: Number(t.siriusHotFloatLimitAtomic || 0n) / 1e6,
       minWithdrawFee: Number(t.minFeeAtomic) / 1e6,
       withdrawFeeBps: t.feeBps,
       depositFeeBps: 0,
@@ -1188,6 +1272,7 @@ module.exports = {
   WITHDRAW_EIP712_TYPES,
   BRIDGE_ABI,
   getActiveBridgeConfig,
+  assertMainnetSingleHostCappedBoot,
   validateSiriusAddress,
   validateEvmAddress,
   parseBscWithdrawMemo,

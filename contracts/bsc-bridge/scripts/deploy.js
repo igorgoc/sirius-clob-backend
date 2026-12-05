@@ -102,6 +102,13 @@ async function main() {
   }
 
   if (isMainnet) {
+    const forbiddenKeyVars = ["BSC_BRIDGE_ADMIN_PK", "BSC_BRIDGE_UNPAUSER_PK", "BSC_BRIDGE_GUARDIAN_PK"];
+    const presentForbidden = forbiddenKeyVars.filter((k) => Boolean(String(process.env[k] || "").trim()));
+    if (presentForbidden.length > 0) {
+      throw new Error(
+        `FAIL-CLOSED ON MAINNET: Forbidden offline key env var(s) present: ${presentForbidden.join(", ")}. Admin, unpauser, and guardian private keys must NEVER be loaded from env.`
+      );
+    }
     if (rawValidators.length < 3 || !Number.isInteger(threshold) || threshold < 2 || threshold > rawValidators.length) {
       throw new Error("FAIL-CLOSED ON MAINNET: require >= 3 distinct validators (recommended 3-of-5 launch config) and BSC_BRIDGE_THRESHOLD >= 2");
     }
@@ -245,6 +252,13 @@ async function main() {
     );
   }
   if (isMainnet) {
+    const forbiddenKeyVars = ["BSC_BRIDGE_ADMIN_PK", "BSC_BRIDGE_UNPAUSER_PK", "BSC_BRIDGE_GUARDIAN_PK"];
+    const presentForbidden = forbiddenKeyVars.filter((k) => Boolean(String(process.env[k] || "").trim()));
+    if (presentForbidden.length > 0) {
+      throw new Error(
+        `FAIL-CLOSED ON MAINNET: Forbidden offline key env var(s) present: ${presentForbidden.join(", ")}. Admin, unpauser, and guardian private keys must NEVER be loaded from env.`
+      );
+    }
     const deployerHasGuardian = await vault.hasRole(GUARDIAN_ROLE, deployer.address);
     const deployerHasUnpauser = await vault.hasRole(UNPAUSER_ROLE, deployer.address);
     const deployerHasRiskReducer = await vault.hasRole(RISK_REDUCER_ROLE, deployer.address);
