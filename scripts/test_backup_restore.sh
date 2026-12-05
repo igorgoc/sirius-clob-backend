@@ -1,54 +1,125 @@
 #!/usr/bin/env bash
-# Automated Encrypted Backup Restore Verification Script
-# Usage: ./scripts/test_backup_restore.sh <path/to/sirius-backup-*.tar.gz.enc> <passphrase_file>
+# Automated `age` Backup & Restore Verification Script (Item B)
+#
+# Modes:
+#   1. Self-test mode (no arguments):
+#      Generates a throwaway age keypair, creates a sample SQLite DB + encrypted keystore,
+#      runs backup_encrypted.sh, decrypts & restores with the throwaway identity, runs
+#      PRAGMA integrity_check AND compares exact per-table row counts, failing loudly on any mismatch.
+#
+#   2. Verify existing archive mode:
+#      ./scripts/test_backup_restore.sh <archive.tar.gz.age> <age_identity_file>
 set -euo pipefail
 umask 077
 
-ARCHIVE_ENC="${1:-}"
-PASS_FILE="${2:-}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-if [ -z "$ARCHIVE_ENC" ] || [ -z "$PASS_FILE" ]; then
-  echo "Usage: $0 <archive.tar.gz.enc> <passphrase_file>" >&2
+if ! command -v age >/dev/null 2>&1 || ! command -v age-keygen >/dev/null 2>&1; then
+  echo "ERROR: 'age' and 'age-keygen' binaries are required." >&2
   exit 1
 fi
-if [ ! -f "$ARCHIVE_ENC" ] || [ ! -f "$PASS_FILE" ]; then
-  echo "ERROR: Archive or passphrase file missing." >&2
+if ! command -v sqlite3 >/dev/null 2>&1; then
+  echo "ERROR: 'sqlite3' CLI is required for PRAGMA integrity_check and row-count verification." >&2
   exit 1
 fi
 
-WORK_DIR="$(mktemp -d)"
-trap 'rm -rf "$WORK_DIR"' EXIT
+verify_archive() {
+  local archive="$1"
+  local identity="$2"
+  local expected_counts_file="${3:-}"
 
-# 1. Verify SHA-256 sidecar if present
-if [ -f "${ARCHIVE_ENC}.sha256" ]; then
-  (cd "$(dirname "$ARCHIVE_ENC")" && sha256sum -c "$(basename "$ARCHIVE_ENC").sha256")
-  echo "✅ SHA-256 checksum verified"
-fi
+  local work
+  work="$(mktemp -d)"
+  trap 'rm -rf "$work"' RETURN
 
-# 2. Decrypt and extract into isolated temp directory
-openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass "file:$PASS_FILE" -in "$ARCHIVE_ENC" | \
-  tar -C "$WORK_DIR" -xzf -
-echo "✅ Archive decrypted and extracted"
+  # Decrypt with private age identity (authenticated ChaCha20-Poly1305 — fails on any tampering!)
+  age -d -i "$identity" "$archive" | tar -C "$work" -xzf -
+  echo "✅ Authenticated age decryption + tar extraction succeeded"
 
-# 3. Verify SQLite DB integrity if present
-if [ -f "$WORK_DIR/clob.db" ]; then
-  if command -v sqlite3 >/dev/null 2>&1; then
-    INTEGRITY="$(sqlite3 "$WORK_DIR/clob.db" "PRAGMA integrity_check;")"
-    if [ "$INTEGRITY" != "ok" ]; then
-      echo "ERROR: SQLite integrity_check failed: $INTEGRITY" >&2
+  # Fail if any plaintext validator_key.json leaked into the backup
+  if find "$work" -name "validator_key.json" | grep -q .; then
+    echo "ERROR: Plaintext validator_key.json found inside backup archive!" >&2
+    exit 1
+  fi
+
+  # Verify SQLite DB integrity & row counts
+  if [ -f "$work/clob.db" ]; then
+    local integrity
+    integrity="$(sqlite3 "$work/clob.db" "PRAGMA integrity_check;")"
+    if [ "$integrity" != "ok" ]; then
+      echo "ERROR: SQLite PRAGMA integrity_check FAILED: $integrity" >&2
       exit 1
     fi
     echo "✅ SQLite PRAGMA integrity_check: ok"
-  else
-    echo "⚠️  sqlite3 CLI not installed; skipped PRAGMA integrity_check"
-  fi
-fi
 
-# 4. Verify encrypted keystores (and assert NO plaintext validator_key.json leaked into archive)
-if find "$WORK_DIR" -name "validator_key.json" | grep -q .; then
-  echo "ERROR: Plaintext validator_key.json found in backup archive!" >&2
+    local actual_counts="$work/actual_row_counts.txt"
+    sqlite3 "$work/clob.db" \
+      "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;" | \
+      while IFS= read -r tbl; do
+        [ -z "$tbl" ] && continue
+        cnt="$(sqlite3 "$work/clob.db" "SELECT COUNT(*) FROM \"$tbl\";")"
+        printf '%s=%s\n' "$tbl" "$cnt"
+      done > "$actual_counts"
+
+    local ref_counts="${expected_counts_file:-$work/row_counts.txt}"
+    if [ ! -f "$ref_counts" ]; then
+      echo "ERROR: Missing row_counts.txt manifest in backup archive!" >&2
+      exit 1
+    fi
+    if ! diff -u "$ref_counts" "$actual_counts"; then
+      echo "ERROR: Restored SQLite row counts DO NOT MATCH expected counts!" >&2
+      exit 1
+    fi
+    echo "✅ SQLite per-table row counts match 100%:"
+    sed 's/^/   /' "$actual_counts"
+  else
+    echo "ERROR: clob.db missing from backup archive!" >&2
+    exit 1
+  fi
+
+  local enc_count
+  enc_count="$(find "$work/keystores" -name "validator_key.enc" 2>/dev/null | wc -l | tr -d ' ')"
+  echo "✅ Verified $enc_count encrypted validator_key.enc file(s); 0 plaintext key files"
+}
+
+if [ $# -eq 0 ]; then
+  # Self-test mode: throwaway age keypair -> backup -> restore -> integrity + row count check
+  TMP_TEST="$(mktemp -d)"
+  trap 'rm -rf "$TMP_TEST"' EXIT
+
+  IDENTITY_FILE="$TMP_TEST/throwaway.agekey"
+  RECIPIENTS_FILE="$TMP_TEST/recipients.txt"
+  age-keygen -o "$IDENTITY_FILE" 2>/dev/null
+  age-keygen -y "$IDENTITY_FILE" > "$RECIPIENTS_FILE"
+
+  mkdir -p "$TMP_TEST/secrets/node1" "$TMP_TEST/out"
+  echo '{"cipher":"aes-256-gcm","version":1}' > "$TMP_TEST/secrets/node1/validator_key.enc"
+
+  DB_FILE="$TMP_TEST/clob.db"
+  sqlite3 "$DB_FILE" "
+    CREATE TABLE bridge_transfers (transfer_id TEXT PRIMARY KEY, status TEXT);
+    INSERT INTO bridge_transfers VALUES ('IN:56:1', 'COMPLETED'), ('OUT:184:1', 'SIGNED');
+    CREATE TABLE used_nonces (caller_key TEXT, nonce TEXT, PRIMARY KEY (caller_key, nonce));
+    INSERT INTO used_nonces VALUES ('aaaa', 'n1'), ('bbbb', 'n2'), ('cccc', 'n3');
+  "
+  EXPECTED_COUNTS="$TMP_TEST/expected_counts.txt"
+  printf 'bridge_transfers=2\nused_nonces=3\n' > "$EXPECTED_COUNTS"
+
+  SQLITE_DB="$DB_FILE" \
+  SECRETS_DIR="$TMP_TEST/secrets" \
+  AGE_RECIPIENTS_FILE="$RECIPIENTS_FILE" \
+  BACKUP_OUT_DIR="$TMP_TEST/out" \
+    "$SCRIPT_DIR/backup_encrypted.sh"
+
+  ARCHIVE="$(ls "$TMP_TEST/out"/sirius-backup-*.tar.gz.age | head -n 1)"
+  verify_archive "$ARCHIVE" "$IDENTITY_FILE" "$EXPECTED_COUNTS"
+  echo "🎉 Self-test (throwaway age keypair -> backup -> restore -> PRAGMA + row counts) PASSED."
+elif [ $# -eq 2 ]; then
+  verify_archive "$1" "$2"
+  echo "🎉 Archive restore verification PASSED."
+else
+  echo "Usage:" >&2
+  echo "  $0                                          # Self-test with throwaway age keypair" >&2
+  echo "  $0 <archive.tar.gz.age> <age_identity_file> # Verify existing backup archive" >&2
   exit 1
 fi
-ENC_COUNT="$(find "$WORK_DIR" -name "validator_key.enc" | wc -l | tr -d ' ')"
-echo "✅ Verified $ENC_COUNT encrypted validator_key.enc file(s); 0 plaintext key files"
-echo "🎉 Backup restore test PASSED."

@@ -63,15 +63,55 @@
   - Outflow approaching daily cap (≥80%).
 - **Manual Pause Procedure:** On any critical alert, open your offline Guardian hardware/phone wallet and call `SiriusBridgeVault.pause()` on BSC. Once resolved, the Safe multisig (`UNPAUSER_ROLE`) calls `unpause()` directly (no 48h delay).
 
-## 6. Nightly Encrypted Off-Provider Backups & Restore Procedure
-- **Backup script:** `scripts/backup_encrypted.sh` (run via `systemd` timer or root cron at `02:30 UTC`):
-  - Uses `sqlite3 .backup` (WAL-safe consistent snapshot) + bundles encrypted `validator_key.enc` files.
-  - Encrypts the tarball with AES-256 (`openssl enc -aes-256-cbc -pbkdf2 -iter 600000`) using `/etc/sirius-clob/secrets/backup_passphrase`.
-  - Uploads the `.tar.gz.enc` + `.sha256` to **Cloudflare R2** or **Backblaze B2** via `rclone` or `aws s3 cp`.
-- **Automated restore test:** Run `scripts/test_backup_restore.sh <backup.tar.gz.enc> <passphrase_file>` monthly (or in CI) to verify checksum, decryption, `sqlite3 "PRAGMA integrity_check;"`, and keystore file presence.
-- **Disaster Recovery Restore Procedure:**
-  1. Provision a fresh Hetzner x86 VPS (or alternative EU VPS provider if Hetzner account is unavailable) and apply Section 3 hardening.
-  2. Download the latest `.tar.gz.enc` and `.sha256` from R2/B2.
-  3. Verify `sha256sum -c` and decrypt using your offline backup passphrase.
-  4. Place the restored SQLite DB into `./data/sqlite/` and `validator_key.enc` files into `./secrets/node*/` with `chmod 600` and matching UID ownership (`1001–1004`).
-  5. Start `docker compose -f docker-compose.hetzner.yml up -d` and verify `/api/clob/health` and `/api/bridge/reserves`.
+## 6. Nightly Off-Provider Backups with `age` Public-Key Encryption & 3am Restore Procedure
+
+### Why `age` Public-Key Encryption
+- The VPS holds **ONLY the public recipient key** (`age1...` in `/etc/sirius-clob/backup_age_recipients.txt`).
+- It can **write** authenticated (ChaCha20-Poly1305) encrypted backups, but even a **VPS root compromise cannot decrypt** a single backup.
+- No backup passphrase or private decryption key EVER exists on the VPS.
+
+### Generating & Storing the Offline Identity (Run on an Offline / Personal Machine)
+```bash
+age-keygen -o backup-identity.agekey
+age-keygen -y backup-identity.agekey > backup_age_recipients.txt
+```
+- Copy **ONLY** `backup_age_recipients.txt` (`age1...`) to the VPS at `/etc/sirius-clob/backup_age_recipients.txt` (`chmod 644`, root-owned).
+- Store `backup-identity.agekey` (`AGE-SECRET-KEY-1...`) **offline only**:
+  - Print on paper (in a sealed envelope / fireproof safe) or store on a hardware-backed encrypted USB / YubiKey (`age-plugin-yubikey`).
+  - Delete `backup-identity.agekey` from any internet-connected laptop after verifying you can decrypt a test archive.
+
+### What Is Backed Up & Retention
+- **Contents (`scripts/backup_encrypted.sh`):**
+  1. WAL-safe SQLite snapshot (`clob.db`) + exact per-table row counts (`row_counts.txt`).
+  2. Encrypted validator keystores (`validator_key.enc` ONLY — never plaintext keys or passphrases).
+  3. Deployment manifests (`contracts/bsc-bridge/deployments/*.json`).
+  4. Non-secret environment template (`env.template`).
+- **Schedule:** Nightly at `02:30 UTC` via systemd timer / root cron, uploaded via `rclone` to **Cloudflare R2** or **Backblaze B2** (different provider/account from Hetzner).
+- **Retention:** Keep **30 daily** backups + **6 monthly** backups using R2/B2 lifecycle rules (enable object lock / versioning on the bucket so a compromised VPS R2 write token cannot delete old backups!).
+
+### Automated Restore Self-Test
+Run locally or in CI with zero production impact:
+```bash
+./scripts/test_backup_restore.sh
+```
+(Generates a throwaway `age` keypair, runs `backup_encrypted.sh`, decrypts, checks `PRAGMA integrity_check`, and diffs exact SQLite table row counts.)
+
+### 3am Disaster Recovery Restore Procedure
+1. **Pause first if compromise is suspected:** Use your offline Guardian hardware/phone wallet to call `SiriusBridgeVault.pause()` (see `docs/INCIDENT_RUNBOOK.md`).
+2. **Provision a clean x86_64 EU VPS** (Hetzner CX22 or alternative provider if Hetzner account is unavailable) and apply Section 3 firewall/SSH hardening.
+3. **Fetch the latest `.tar.gz.age` backup** from R2/B2 to a trusted machine holding your offline `backup-identity.agekey`.
+4. **Verify & extract:**
+   ```bash
+   ./scripts/test_backup_restore.sh sirius-backup-<STAMP>.tar.gz.age /path/to/backup-identity.agekey
+   mkdir -p ./restored && age -d -i /path/to/backup-identity.agekey sirius-backup-<STAMP>.tar.gz.age | tar -C ./restored -xzf -
+   ```
+5. **Copy restored artifacts to the new VPS:**
+   - `./restored/clob.db` → `/opt/sirius-clob/data/sqlite/clob.db` (`chown 1004:1004`, `chmod 600`)
+   - `./restored/keystores/node*/validator_key.enc` → `/opt/sirius-clob/secrets/node*/validator_key.enc` (`chown 1001..1003`, `chmod 600`)
+   - Recreate `/etc/sirius-clob/api.env` from `env.template` and `/etc/sirius-clob/secrets/node*_keystore_pass` (`chmod 600`).
+6. **Start & verify:**
+   ```bash
+   docker compose -f docker-compose.hetzner.yml up -d
+   curl -fsS http://127.0.0.1:8088/api/clob/health
+   ```
+7. **Unpause** via Safe multisig (`UNPAUSER_ROLE`) only after confirming reserves and health match on-chain state.
