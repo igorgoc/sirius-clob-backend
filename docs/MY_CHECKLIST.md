@@ -68,6 +68,22 @@
 
 ---
 
+## If Your Home IP Changes and You Can't SSH In (3 min)
+1. Find your new home IP by opening **`https://ifconfig.me`** in your browser.
+2. **Update Hetzner Cloud Firewall (Layer 1):**
+   - Log into **Hetzner Cloud** (`console.hetzner.cloud`) → **Firewalls** → click your firewall → edit the **TCP 22 (SSH)** rule → replace the old IP with `<NEW_IP>/32` → **Save**.
+3. **Update `ufw` via Hetzner Web Console (Layer 2):**
+   - In Hetzner Cloud → **Servers** → click your CX22 server → click the **`>_` Console** icon (top right) to open a browser terminal.
+   - Log in with your root/sudo user and run:
+     ```bash
+     sudo ufw allow from <NEW_IP> to any port 22 proto tcp comment "Operator SSH"
+     sudo ufw status numbered
+     sudo ufw delete <OLD_RULE_NUMBER>
+     ```
+4. **Check it worked:** From your laptop terminal, run `ssh root@<SERVER_IP>` — it should connect immediately.
+
+---
+
 ## What to Paste Back to Me When Ready
 1. The output of `bash scripts/status.sh --test-telegram` (no secrets are printed).
 2. The generated `rehearsal_report_*.txt` + how many seconds your phone `pause()` drill took.
