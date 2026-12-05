@@ -212,9 +212,9 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
         uint256 siriusAtomic256 = quantizedWei / BSC_TO_SIRIUS_SCALE;
         if (siriusAtomic256 > type(uint64).max) revert AmountExceedsMaxUint64Atomic();
 
-        // Enforce on-chain TVL ceiling: (backing reserve BEFORE this deposit) + quantizedWei <= maxTotalDepositWei
-        // Note: msg.value is already included in address(this).balance during a payable call, so subtract it.
-        _enforceTotalDepositCap(address(0), address(this).balance - msg.value, quantizedWei, cfg.maxTotalDepositWei);
+        // Enforce on-chain TVL ceiling using internal accounting (outstanding credited deposits),
+        // NOT raw address(this).balance — immune to forced BNB sends (selfdestruct) & admin top-ups.
+        _enforceTotalDepositCap(address(0), quantizedWei, cfg.maxTotalDepositWei);
 
         depositId = ++depositNonce;
         totalDepositedWei[address(0)] += quantizedWei;
@@ -263,8 +263,9 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
         uint256 siriusAtomic256 = quantizedWei / BSC_TO_SIRIUS_SCALE;
         if (siriusAtomic256 > type(uint64).max) revert AmountExceedsMaxUint64Atomic();
 
-        // Enforce on-chain TVL ceiling using pre-transfer balance (balBefore) and measured received delta
-        _enforceTotalDepositCap(token, balBefore, quantizedWei, cfg.maxTotalDepositWei);
+        // Enforce on-chain TVL ceiling using internal accounting (outstanding credited deposits),
+        // NOT raw balanceOf(this) — immune to direct ERC-20 transfers & admin top-ups.
+        _enforceTotalDepositCap(token, quantizedWei, cfg.maxTotalDepositWei);
 
         depositId = ++depositNonce;
         totalDepositedWei[token] += quantizedWei;
@@ -275,17 +276,27 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
         emit Deposited(depositId, token, msg.sender, quantizedWei, uint64(siriusAtomic256), siriusAddress);
     }
 
+    /**
+     * @notice Net outstanding credited deposits for a token (totalDepositedWei - totalWithdrawnWei).
+     * @dev Used as the authoritative TVL cap numerator so unsolicited forced BNB (selfdestruct),
+     *      direct ERC-20 transfers, sub-1e12 dust, withdrawal fees, and admin backing top-ups
+     *      can NEVER grief or bypass maxTotalDepositWei.
+     *      Any forced/donated surplus remains in the vault as extra over-collateralization.
+     */
+    function outstandingDepositedWei(address token) public view returns (uint256) {
+        uint256 dep = totalDepositedWei[token];
+        uint256 wit = totalWithdrawnWei[token];
+        return dep > wit ? dep - wit : 0;
+    }
+
     function _enforceTotalDepositCap(
         address token,
-        uint256 rawBefore,
         uint256 quantizedWei,
         uint256 maxTotalDepositWei
     ) internal view {
-        uint256 fees = accruedFees[token];
-        uint256 backingBefore = rawBefore > fees ? rawBefore - fees : 0;
-        uint256 projectedReserve = backingBefore + quantizedWei;
-        if (projectedReserve > maxTotalDepositWei) {
-            revert TotalDepositCapExceeded(projectedReserve, maxTotalDepositWei);
+        uint256 projectedOutstanding = outstandingDepositedWei(token) + quantizedWei;
+        if (projectedOutstanding > maxTotalDepositWei) {
+            revert TotalDepositCapExceeded(projectedOutstanding, maxTotalDepositWei);
         }
     }
 

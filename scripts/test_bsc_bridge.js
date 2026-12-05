@@ -1111,6 +1111,14 @@ function createTempDb() {
     });
     assert.strictEqual(ta.sent, true);
     assert.match(testAlertTitle, /TEST ALERT/);
+
+    // Surplus backing (e.g. forced BNB via selfdestruct or donated ERC-20) must be treated as solvent (no false alarm)
+    const surplusEval = watchtower.evaluateSolvency({
+      bscReserveAtomic: 2_000_000n, // 1.0 honest + 1.0 forced surplus
+      siriusCirculatingAtomic: 1_000_000n,
+    });
+    assert.strictEqual(surplusEval.solvent, true);
+    assert.strictEqual(surplusEval.surplusAtomic, '1000000');
   });
 
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);

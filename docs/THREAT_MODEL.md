@@ -47,3 +47,10 @@ Configure your exact Mainnet caps before launch:
 - **Safe Multisig (`admin` / `UNPAUSER_ROLE` / `RISK_REDUCER_ROLE`):** Offline hardware signers. Can lower caps, disable a token, remove a validator (down to floor), or unpause immediately. Raising caps or adding validators requires a **48-hour `BridgeTimelock` delay** (`admin = address(0)`), giving the external Watchtower 48 hours to alert before execution.
 - **Guardian (`GUARDIAN_ROLE`):** Offline hardware/phone wallet. Can **only** call `pause()`. Never stored on the VPS.
 - **External Watchtower (`scripts/external_watchtower.js`):** Runs outside the VPS (GitHub Actions cron) with **zero keys**, alerting Telegram on VPS downtime, reserve drift, Timelock scheduling, Vault events, and ≥80% daily cap consumption.
+
+---
+
+## 4. Forced / Donated Surplus Policy (Cap-Griefing Defense)
+- **Internal accounting cap:** `SiriusBridgeVault` enforces `maxTotalDepositWei` against internal net credited liability `outstandingDepositedWei(token) = totalDepositedWei[token] - totalWithdrawnWei[token]`, **not** raw `address(this).balance` or `IERC20.balanceOf(this)`.
+- **No cap griefing:** Anyone who force-sends BNB via `selfdestruct` or transfers BEP-20 tokens directly to the vault cannot inflate `outstandingDepositedWei` and cannot block honest deposits. Dust (`< 1e12`), withdrawal fees (`accruedFees`), and admin backing top-ups also do not inflate or bypass the cap.
+- **What happens to unsolicited surplus:** Forced or donated surplus remains in the vault as extra over-collateralization (Watchtower treats `bscReserve >= siriusCirculating` as solvent with zero false alarms). No admin function exists to sweep arbitrary surplus — keeping surplus permanently as extra backing eliminates any reserve-extraction backdoor. (If surplus recovery were ever desired in a future contract version, it would require a dedicated timelocked `sweepSurplus` restricted strictly to `rawBalance - accruedFees - outstandingDepositedWei`.)

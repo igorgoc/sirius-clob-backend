@@ -219,24 +219,37 @@ async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn 
   if (amountAtomic <= 0n) {
     throw new Error(`Non-positive transfer.amount_atomic for deposit delivery: ${rawAmountAtomic}`);
   }
-  // Item 4b: Enforce per-token total deposit cap at relayer level until on-chain maxTotalDepositWei is added
+  // Item 4b / Item 2: Enforce per-token net outstanding deposit cap at relayer level
+  // matching on-chain outstandingDepositedWei (completed deposits minus completed withdrawals).
   if (tok.maxTotalDepositAtomic && tok.maxTotalDepositAtomic > 0n) {
-    let deliveredSoFar = 0n;
+    let totalIn = 0n;
+    let totalOut = 0n;
     try {
-      const recent = clobDb.listBridgeTransfers ? clobDb.listBridgeTransfers({ direction: 'BSC_TO_SIRIUS', limit: 10000 }) : [];
-      for (const row of recent) {
+      const recentIn = clobDb.listBridgeTransfers ? clobDb.listBridgeTransfers({ direction: 'BSC_TO_SIRIUS', limit: 10000 }) : [];
+      for (const row of recentIn) {
         if (
           String(row.token || '').toUpperCase() === tok.symbol &&
           String(row.status || '').toUpperCase() === 'COMPLETED' &&
           row.transfer_id !== transfer.transfer_id &&
           /^\d+$/.test(String(row.amount_atomic || ''))
         ) {
-          deliveredSoFar += BigInt(row.amount_atomic);
+          totalIn += BigInt(row.amount_atomic);
+        }
+      }
+      const recentOut = clobDb.listBridgeTransfers ? clobDb.listBridgeTransfers({ direction: 'SIRIUS_TO_BSC', limit: 10000 }) : [];
+      for (const row of recentOut) {
+        if (
+          String(row.token || '').toUpperCase() === tok.symbol &&
+          String(row.status || '').toUpperCase() === 'COMPLETED' &&
+          /^\d+$/.test(String(row.amount_atomic || ''))
+        ) {
+          totalOut += BigInt(row.amount_atomic);
         }
       }
     } catch (_) {}
-    if (deliveredSoFar + amountAtomic > tok.maxTotalDepositAtomic) {
-      const msg = `Total deposit cap exceeded for ${tok.symbol}: projected=${(deliveredSoFar + amountAtomic).toString()} > cap=${tok.maxTotalDepositAtomic.toString()}`;
+    const netOutstanding = totalIn > totalOut ? totalIn - totalOut : 0n;
+    if (netOutstanding + amountAtomic > tok.maxTotalDepositAtomic) {
+      const msg = `Total deposit cap exceeded for ${tok.symbol}: projected=${(netOutstanding + amountAtomic).toString()} > cap=${tok.maxTotalDepositAtomic.toString()}`;
       bridgeAlerts
         .sendBridgeAlert(`DEPOSIT CAP EXCEEDED (${cfg.networkEnv})`, msg, { key: `depcap:${tok.symbol}`, cooldownMs: 120_000 })
         .catch(() => {});

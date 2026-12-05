@@ -1,5 +1,5 @@
 {
-  "abiVersion": 3,
+  "abiVersion": 4,
   "vaultAbi": [
     {
       "inputs": [
@@ -1225,6 +1225,25 @@
           "internalType": "bool",
           "name": "",
           "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "token",
+          "type": "address"
+        }
+      ],
+      "name": "outstandingDepositedWei",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
         }
       ],
       "stateMutability": "view",

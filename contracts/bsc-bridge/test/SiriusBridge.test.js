@@ -942,4 +942,89 @@ describe("SiriusBridgeVault & Keyless CREATE2 DepositForwarderFactory", function
     const okNonTest = await bridgeQuorum.assertAdminNotTestMultisigOnMainnet(await usdt.getAddress(), ethers.provider, true);
     expect(okNonTest.ok).to.equal(true);
   });
+
+  it("17. Cap griefing immunity: forced BNB (selfdestruct) & direct ERC-20 transfer at full cap do NOT block honest deposits", async function () {
+    const [deployer, multisig, sepGuardian, attacker, honestUser, tv1, tv2, tv3] = await ethers.getSigners();
+    const Vault = await ethers.getContractFactory("SiriusBridgeVault");
+    const capVault = await Vault.connect(deployer).deploy(
+      deployer.address, sepGuardian.address, multisig.address,
+      ethers.toUtf8Bytes("X"), [tv1.address, tv2.address, tv3.address], 2
+    );
+    await capVault.waitForDeployment();
+    const capVaultAddr = await capVault.getAddress();
+    const usdtAddr = await usdt.getAddress();
+
+    // Configure BNB cap = 1.0 BNB and USDT cap = 100 USDT
+    await capVault.connect(deployer).configureToken(
+      ethers.ZeroAddress, true,
+      ethers.parseEther("0.01"), ethers.parseEther("1"), ethers.parseEther("2"), ethers.parseEther("1"),
+      ethers.parseEther("0.002"), 15
+    );
+    await capVault.connect(deployer).configureToken(
+      usdtAddr, true,
+      ethers.parseEther("10"), ethers.parseEther("100"), ethers.parseEther("200"), ethers.parseEther("100"),
+      ethers.parseEther("1"), 15
+    );
+
+    // (a) Attacker force-sends the ENTIRE 1.0 BNB cap via selfdestruct AND transfers 100 USDT directly!
+    const ForceSender = await ethers.getContractFactory("MockForceSender");
+    await ForceSender.connect(attacker).deploy(capVaultAddr, { value: ethers.parseEther("1") });
+    await usdt.mint(attacker.address, ethers.parseEther("100"));
+    await usdt.connect(attacker).transfer(capVaultAddr, ethers.parseEther("100"));
+
+    // Raw vault balance is now 1.0 BNB & 100 USDT, yet outstandingDepositedWei is STILL 0!
+    expect(await ethers.provider.getBalance(capVaultAddr)).to.equal(ethers.parseEther("1"));
+    expect(await usdt.balanceOf(capVaultAddr)).to.equal(ethers.parseEther("100"));
+    expect(await capVault.outstandingDepositedWei(ethers.ZeroAddress)).to.equal(0n);
+    expect(await capVault.outstandingDepositedWei(usdtAddr)).to.equal(0n);
+
+    // (b) Honest deposits STILL SUCCEED right up to the exact cap (1.0 BNB & 100 USDT)!
+    await expect(
+      capVault.connect(honestUser).depositBNB(VALID_MAINNET_SIRIUS, { value: ethers.parseEther("1") })
+    ).to.emit(capVault, "Deposited");
+    await usdt.mint(honestUser.address, ethers.parseEther("200"));
+    await usdt.connect(honestUser).approve(capVaultAddr, ethers.parseEther("200"));
+    await expect(
+      capVault.connect(honestUser).depositToken(usdtAddr, ethers.parseEther("100"), VALID_MAINNET_SIRIUS)
+    ).to.emit(capVault, "Deposited");
+
+    // (c) Direct depositBNB & depositToken above the cap STILL REVERT with TotalDepositCapExceeded!
+    await expect(
+      capVault.connect(honestUser).depositBNB(VALID_MAINNET_SIRIUS, { value: ethers.parseEther("0.01") })
+    ).to.be.revertedWithCustomError(capVault, "TotalDepositCapExceeded");
+    await expect(
+      capVault.connect(honestUser).depositToken(usdtAddr, ethers.parseEther("10"), VALID_MAINNET_SIRIUS)
+    ).to.be.revertedWithCustomError(capVault, "TotalDepositCapExceeded");
+
+    // (d) Withdrawal of 0.4 BNB frees up exact 0.4 BNB room (even though forced 1.0 BNB surplus is still in vault!)
+    const blk = await ethers.provider.getBlock("latest");
+    const deadline = BigInt(blk.timestamp + 3600);
+    const wParams = {
+      siriusTxHash: ethers.id("GRIEF_FREE_ROOM"),
+      token: ethers.ZeroAddress,
+      recipient: honestUser.address,
+      amountWei: ethers.parseEther("0.4"),
+      feeWei: ethers.parseEther("0.002"),
+      deadline,
+    };
+    await capVault.withdraw(
+      wParams.siriusTxHash, wParams.token, wParams.recipient, wParams.amountWei, wParams.feeWei, deadline,
+      await signWithdraw([tv1, tv2], capVault, wParams)
+    );
+    expect(await capVault.outstandingDepositedWei(ethers.ZeroAddress)).to.equal(ethers.parseEther("0.6"));
+    await expect(
+      capVault.connect(honestUser).depositBNB(VALID_MAINNET_SIRIUS, { value: ethers.parseEther("0.4") })
+    ).to.emit(capVault, "Deposited");
+    await expect(
+      capVault.connect(honestUser).depositBNB(VALID_MAINNET_SIRIUS, { value: ethers.parseEther("0.01") })
+    ).to.be.revertedWithCustomError(capVault, "TotalDepositCapExceeded");
+
+    // (e) Reducer can still lower cap monotonically and cannot raise
+    await expect(
+      capVault.connect(multisig).emergencyLowerTotalDepositCap(ethers.ZeroAddress, ethers.parseEther("0.5"))
+    ).to.emit(capVault, "EmergencyCapsLowered");
+    await expect(
+      capVault.connect(multisig).emergencyLowerTotalDepositCap(ethers.ZeroAddress, ethers.parseEther("2"))
+    ).to.be.revertedWithCustomError(capVault, "InvalidTokenConfig");
+  });
 });

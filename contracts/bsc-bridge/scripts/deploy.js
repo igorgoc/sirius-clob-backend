@@ -299,7 +299,7 @@ async function main() {
   const outDir = path.join(__dirname, "..", "deployments");
   fs.mkdirSync(outDir, { recursive: true });
   const manifest = {
-    abiVersion: 3,
+    abiVersion: 4,
     network: netName,
     chainId: preset.chainId,
     siriusAddressPrefix: preset.siriusPrefix,

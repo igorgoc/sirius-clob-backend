@@ -44,7 +44,7 @@ const WITHDRAW_EIP712_TYPES = {
   ],
 };
 
-const EXPECTED_BRIDGE_ABI_VERSION = 3;
+const EXPECTED_BRIDGE_ABI_VERSION = 4;
 
 function loadDeploymentManifest(networkKey) {
   const file = path.join(__dirname, '..', 'contracts', 'bsc-bridge', 'deployments', `${networkKey}.json`);
