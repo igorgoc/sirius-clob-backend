@@ -1090,6 +1090,27 @@ function createTempDb() {
     // External watchtower refuses to run if any *_PK env var is set
     assert.throws(() => extWt.assertZeroKeys({ BSC_BRIDGE_GUARDIAN_PK: '0x1234' }), /must hold ZERO private keys/);
     assert.doesNotThrow(() => extWt.assertZeroKeys({ BRIDGE_TELEGRAM_BOT_TOKEN: 'tok', SIRIUS_NETWORK: 'mainnet' }));
+
+    // Item C: dead-man's-switch heartbeat rejects non-HTTPS & pings HTTPS cleanly; --test-alert calls alertFn
+    await assert.rejects(() => extWt.pingDeadMansSwitch('http://insecure.example/ping'), /must use https:\/\//);
+    let pingedUrl = '';
+    const hb = await extWt.pingDeadMansSwitch('https://hc-ping.com/test-uuid', async (u) => {
+      pingedUrl = u;
+      return { ok: true, status: 200 };
+    });
+    assert.strictEqual(hb.ok, true);
+    assert.strictEqual(pingedUrl, 'https://hc-ping.com/test-uuid');
+
+    let testAlertTitle = '';
+    const ta = await extWt.sendTestAlert({
+      cfg: mainnetCfg,
+      alertFn: async (title) => {
+        testAlertTitle = title;
+        return { ok: true, sent: true };
+      },
+    });
+    assert.strictEqual(ta.sent, true);
+    assert.match(testAlertTitle, /TEST ALERT/);
   });
 
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);

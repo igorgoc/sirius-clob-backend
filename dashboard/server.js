@@ -1066,7 +1066,24 @@ const server = http.createServer((req, res) => {
   }
 
   // SiriusCLOB DEX Endpoint: Circuit Breaker Status & 24h Global Withdrawal Volume Ceilings
-  if ((pathname === '/api/clob/circuit-breaker' || pathname === '/api/clob/health') && req.method === 'GET') {
+  // Public minimal health endpoint for external uptime monitors (UptimeRobot, Cloudflare, etc.)
+  // Intentionally leaks ZERO internal node names, state roots, volumes, paths, or build metadata.
+  if (pathname === '/api/clob/health' && req.method === 'GET') {
+    const clobApi = require('./clob_api');
+    if (typeof clobApi.loadCircuitBreakerState === 'function') clobApi.loadCircuitBreakerState();
+    const ok = !clobApi.exchangeCircuitBreaker.tripped;
+    res.writeHead(ok ? 200 : 503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(
+      JSON.stringify({
+        ok,
+        status: ok ? 'ok' : 'paused',
+        network: testnet2Config.NETWORK_ENV || (testnet2Config.NETWORK_TYPE === 184 ? 'mainnet' : 'testnet2'),
+      })
+    );
+    return;
+  }
+
+  if (pathname === '/api/clob/circuit-breaker' && req.method === 'GET') {
     const clobApi = require('./clob_api');
     if (typeof clobApi.loadCircuitBreakerState === 'function') clobApi.loadCircuitBreakerState();
     const h1 = clobApi.computeNodeMarketsHash('node1');

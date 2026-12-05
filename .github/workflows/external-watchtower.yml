@@ -1,3 +1,8 @@
+# NOTE: GitHub Actions scheduled workflows can be delayed during peak load and are
+# automatically disabled by GitHub after 60 days without repository commits.
+# ALWAYS configure WATCHTOWER_HEARTBEAT_URL (e.g. healthchecks.io) as a dead-man's-switch
+# so silence alerts you, AND run a second independent uptime monitor (e.g. UptimeRobot)
+# against GET /api/clob/health.
 name: External Bridge Watchtower (Alert-Only, Zero Keys)
 
 on:
@@ -30,4 +35,5 @@ jobs:
           BSC_TESTNET_TIMELOCK_ADDRESS: ${{ vars.BSC_TESTNET_TIMELOCK_ADDRESS }}
           BRIDGE_TELEGRAM_BOT_TOKEN: ${{ secrets.BRIDGE_TELEGRAM_BOT_TOKEN }}
           BRIDGE_TELEGRAM_CHAT_ID: ${{ secrets.BRIDGE_TELEGRAM_CHAT_ID }}
+          WATCHTOWER_HEARTBEAT_URL: ${{ secrets.WATCHTOWER_HEARTBEAT_URL }}
         run: node scripts/external_watchtower.js

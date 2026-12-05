@@ -54,14 +54,24 @@
 - **Encrypted on the VPS:** Validator keys are stored as AES-256-GCM + scrypt envelopes (`validator_key.enc`) readable ONLY by their dedicated unprivileged signer container UID (`1001`, `1002`, `1003`).
 - **Passphrases:** Supplied at boot via systemd credentials or root-owned `/etc/sirius-clob/secrets/*` files (never in git or plain `.env`).
 
-## 5. External Alert-Only Watchtower
-- Run `scripts/external_watchtower.js` **outside** the VPS (e.g. `.github/workflows/external-watchtower.yml` every 10 minutes). It holds **zero** private keys and alerts Telegram on:
+## 5. External Alert-Only Watchtower & Independent Uptime Monitoring
+- **External Watchtower (`scripts/external_watchtower.js`):** Runs **outside** the VPS (e.g. `.github/workflows/external-watchtower.yml` every 10 minutes, or a cheap secondary cron box). Holds **zero** private keys and alerts Telegram on:
   - VPS/API unreachable,
   - Reserve vs Sirius circulating supply drift,
   - Timelock `CallScheduled`, `CallExecuted`, `Cancelled`,
   - Vault `Paused`, `ValidatorSetUpdated`, `TokenConfigured`, `EmergencyCapsLowered`, `EmergencyTokenDisabled`, `EmergencyValidatorRemoved`,
   - Outflow approaching daily cap (≥80%).
-- **Manual Pause Procedure:** On any critical alert, open your offline Guardian hardware/phone wallet and call `SiriusBridgeVault.pause()` on BSC. Once resolved, the Safe multisig (`UNPAUSER_ROLE`) calls `unpause()` directly (no 48h delay).
+- **GitHub Actions Cron Caveats & Dead-Man's-Switch:**
+  - Scheduled GitHub Actions workflows can be delayed under GitHub load and are **automatically disabled after 60 days of repository inactivity**.
+  - Set `WATCHTOWER_HEARTBEAT_URL` (e.g. a `https://hc-ping.com/<uuid>` check on **healthchecks.io** with a 30-minute period + 15-minute grace) so **silence alerts you** if the watchtower stops running.
+- **End-to-End Alert Test:** Prove Telegram delivery works before launch:
+  ```bash
+  BRIDGE_TELEGRAM_BOT_TOKEN=... BRIDGE_TELEGRAM_CHAT_ID=... node scripts/external_watchtower.js --test-alert
+  ```
+- **Second Independent Uptime Monitor (UptimeRobot / Better Stack):**
+  - Configure an independent HTTP(S) monitor polling `GET https://<your-api-domain>/api/clob/health` every 5 minutes, alerting on non-200 or `"ok":true` missing.
+  - `/api/clob/health` returns ONLY `{ "ok": true, "status": "ok", "network": "mainnet" }` (no keys, paths, state roots, volumes, or commit hashes).
+- **Manual Pause Procedure:** On any critical alert, follow `docs/INCIDENT_RUNBOOK.md` and call `SiriusBridgeVault.pause()` from your offline Guardian hardware/phone wallet.
 
 ## 6. Nightly Off-Provider Backups with `age` Public-Key Encryption & 3am Restore Procedure
 

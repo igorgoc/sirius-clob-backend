@@ -13,6 +13,14 @@
  *      EmergencyCapsLowered, EmergencyTokenDisabled, EmergencyValidatorRemoved
  *   5. Daily outflow approaching the daily cap (>= 80% consumed)
  *
+ * Dead-man's-switch heartbeat:
+ *   Set WATCHTOWER_HEARTBEAT_URL (e.g. https://hc-ping.com/<uuid> from healthchecks.io).
+ *   The URL is pinged ONLY after a full watchtower cycle completes, so if GitHub Actions
+ *   delays or disables the scheduled workflow (after 60 days of repo inactivity), SILENCE alerts you.
+ *
+ * End-to-end Telegram test:
+ *   node scripts/external_watchtower.js --test-alert
+ *
  * Pausing is performed manually by the guardian using a hardware or mobile wallet.
  */
 'use strict';
@@ -59,12 +67,43 @@ async function checkVpsHealth(apiBaseUrl, alertFn) {
   }
 }
 
+async function pingDeadMansSwitch(heartbeatUrl, fetchFn = fetch) {
+  const url = String(heartbeatUrl || '').trim();
+  if (!url) return { ok: true, skipped: true };
+  if (!url.startsWith('https://')) {
+    throw new Error('WATCHTOWER_HEARTBEAT_URL must use https://');
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8_000);
+  try {
+    const res = await fetchFn(url, { method: 'GET', signal: controller.signal });
+    clearTimeout(timer);
+    return { ok: res.ok, status: res.status };
+  } catch (err) {
+    clearTimeout(timer);
+    return { ok: false, error: err.message };
+  }
+}
+
+async function sendTestAlert({ alertFn = bridgeAlerts.sendBridgeAlert, cfg = null } = {}) {
+  assertZeroKeys(process.env);
+  const activeCfg = cfg || bridgeQuorum.getActiveBridgeConfig();
+  const res = await alertFn(
+    `EXTERNAL WATCHTOWER TEST ALERT (${activeCfg.networkEnv})`,
+    `End-to-end Telegram alert test succeeded at ${new Date().toISOString()}.\nZero private keys loaded.`,
+    { key: `ext:test:${Date.now()}`, cooldownMs: 0 }
+  );
+  return res;
+}
+
 async function runExternalWatchtowerCycle({
   apiBaseUrl = process.env.WATCHTOWER_API_BASE_URL || '',
+  heartbeatUrl = process.env.WATCHTOWER_HEARTBEAT_URL || '',
   stateFile = process.env.WATCHTOWER_STATE_FILE || path.join('/tmp', 'sirius_ext_watchtower_state.json'),
   overrideConfig = null,
   overrideBscProvider = null,
   alertFn = bridgeAlerts.sendBridgeAlert,
+  fetchFn = fetch,
 } = {}) {
   assertZeroKeys(process.env);
   const cfg = overrideConfig || bridgeQuorum.getActiveBridgeConfig();
@@ -107,21 +146,40 @@ async function runExternalWatchtowerCycle({
     } catch (_) {}
   }
 
-  return { ok: true, health, reserves, gov, previousBlock: savedBlock };
+  // 4. Ping dead-man's-switch heartbeat ONLY after cycle completes cleanly
+  const heartbeat = await pingDeadMansSwitch(heartbeatUrl, fetchFn);
+
+  return { ok: true, health, reserves, gov, heartbeat, previousBlock: savedBlock };
 }
 
 if (require.main === module) {
-  runExternalWatchtowerCycle()
-    .then((res) => {
-      console.log(
-        `[ExternalWatchtower] Done: vpsOk=${res.health.ok} solvent=${res.reserves.allSolvent} govAlerts=${res.gov.alerts?.length || 0}`
-      );
-      process.exit(0);
-    })
-    .catch((err) => {
-      console.error('[ExternalWatchtower] Error:', err.message);
-      process.exit(1);
-    });
+  if (process.argv.includes('--test-alert')) {
+    sendTestAlert()
+      .then((res) => {
+        if (res && res.sent) {
+          console.log('[ExternalWatchtower] ✅ --test-alert delivered to Telegram.');
+          process.exit(0);
+        }
+        console.error('[ExternalWatchtower] ❌ --test-alert NOT sent (check BRIDGE_TELEGRAM_BOT_TOKEN & BRIDGE_TELEGRAM_CHAT_ID):', JSON.stringify(res));
+        process.exit(1);
+      })
+      .catch((err) => {
+        console.error('[ExternalWatchtower] ❌ --test-alert error:', err.message);
+        process.exit(1);
+      });
+  } else {
+    runExternalWatchtowerCycle()
+      .then((res) => {
+        console.log(
+          `[ExternalWatchtower] Done: vpsOk=${res.health.ok} solvent=${res.reserves.allSolvent} govAlerts=${res.gov.alerts?.length || 0} heartbeatOk=${res.heartbeat?.ok}`
+        );
+        process.exit(0);
+      })
+      .catch((err) => {
+        console.error('[ExternalWatchtower] Error:', err.message);
+        process.exit(1);
+      });
+  }
 }
 
-module.exports = { assertZeroKeys, checkVpsHealth, runExternalWatchtowerCycle };
+module.exports = { assertZeroKeys, checkVpsHealth, pingDeadMansSwitch, sendTestAlert, runExternalWatchtowerCycle };
