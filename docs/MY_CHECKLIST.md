@@ -6,7 +6,7 @@
 ---
 
 ## 1. Turn On 2FA (5 min)
-- **Hetzner Cloud** (`console.hetzner.cloud`) → top-right profile icon → **Security** → enable **2FA** (Authenticator app or YubiKey).
+- **Netcup CCP** (`customercontrolpanel.de`) → **Master Data / Security** → enable **2FA** (Authenticator app). Also enable 2FA in **Netcup SCP** (`servercontrolpanel.de`) if prompted separately.
 - **Cloudflare** (`dash.cloudflare.com`) → top-right profile → **My Profile** → **Authentication** → enable **2FA**.
 - **Check it worked:** Log out and log back in; both ask for a 6-digit code / key tap.
 
@@ -31,20 +31,20 @@
 - *(Tip)* In bucket **Settings**, enable a 30-day retention / lifecycle rule.
 - **Check it worked:** Bucket appears in R2 list and token is scoped to that single bucket.
 
-## 5. Rent Your Hetzner Server & Firewall (5 min)
-- **Hetzner Cloud** → **New Project** → **Add Server**:
-  - Location: **Falkenstein** or **Nuremberg** (EU)
-  - Image: **Ubuntu 24.04**
-  - Type: **Shared vCPU → x86 (Intel/AMD) → CX22** (2 vCPU, 4 GB RAM — **NOT ARM**)
-  - SSH Key: paste your laptop's `~/.ssh/id_ed25519.pub`
-- Left menu **Firewalls** → **Create Firewall** → attach to your CX22 server:
-  - Inbound **TCP 22 (SSH)**: Source = **Your home/VPN IP only**
-  - Inbound **TCP 443 (HTTPS)**: Source = **Cloudflare IPv4/IPv6 ranges only** (`cloudflare.com/ips`)
-  - Delete all other inbound rules.
+## 5. Rent Your Netcup Server & Firewall (5 min)
+- **Netcup** (`netcup.com`) → order **`VPS 500 G12.5`** (2 AMD EPYC x86 vCores, 4 GB RAM, 64 GB SSD — **NOT** `VPS 500 ARM G12.5`):
+  - Location: **Nuremberg** or **Vienna** (EU), with **1 IPv4 address**
+  - Billing: switch to **monthly** if you prefer not to lock into 12 months right away
+- Open **Netcup Server Control Panel (SCP)** (`servercontrolpanel.de`) → select your VPS:
+  - **Images:** install **Ubuntu 24.04 LTS** (minimal/standard) and add your laptop's SSH public key (`~/.ssh/id_ed25519.pub`) — or on first login run `ssh-copy-id root@<SERVER_IP>` so SSH works without a password.
+  - **Network → Firewall** (Layer 1 — optional if you prefer managing rules in `ufw`, recommended for extra defense):
+    - Inbound **TCP 22 (SSH)**: Source = **Your home/VPN IP only** (`<YOUR_IP>/32`)
+    - Inbound **TCP 443 (HTTPS)**: Source = **Cloudflare IPv4/IPv6 ranges only** (`cloudflare.com/ips`)
+    - Default inbound policy: **Drop / Reject** all other ports.
 - **Check it worked:** `ssh root@<SERVER_IP>` logs in with zero password prompt.
 
 ## 6. Run the One-Command Server Setup (5 min)
-- On your new Hetzner server, clone this repo and run:
+- On your new Netcup server, clone this repo and run:
   ```bash
   sudo bash scripts/setup_server.sh
   ```
@@ -63,7 +63,7 @@
 - **Check it worked:** Trigger GitHub Actions → **External Bridge Watchtower** → **Run workflow** → healthchecks.io turns green.
 
 ## 9. Run the Automated Testnet Rehearsal + Phone Pause Drill (10 min)
-- **Where to run this:** Run it **on your Hetzner server** inside `/opt/sirius-clob` (`cd /opt/sirius-clob`). Because Step 6 already installed Docker on the server, the scripts automatically run inside a clean Node 20 Docker container — you do **not** need to install Node.js or any tools by hand. *(You can also run the same commands on your Mac/Linux laptop if you prefer; the scripts install their own tools automatically.)*
+- **Where to run this:** Run it **on your Netcup server** inside `/opt/sirius-clob` (`cd /opt/sirius-clob`). Because Step 6 already installed Docker on the server, the scripts automatically run inside a clean Node 20 Docker container — you do **not** need to install Node.js or any tools by hand. *(You can also run the same commands on your Mac/Linux laptop if you prefer; the scripts install their own tools automatically.)*
 1. **Create a throwaway testnet wallet** (never used with real money):
    ```bash
    bash scripts/make_testnet_wallet.sh
@@ -95,10 +95,10 @@
 
 ## If Your Home IP Changes and You Can't SSH In (3 min)
 1. Find your new home IP by opening **`https://ifconfig.me`** in your browser.
-2. **Update Hetzner Cloud Firewall (Layer 1):**
-   - Log into **Hetzner Cloud** (`console.hetzner.cloud`) → **Firewalls** → click your firewall → edit the **TCP 22 (SSH)** rule → replace the old IP with `<NEW_IP>/32` → **Save**.
-3. **Update `ufw` via Hetzner Web Console (Layer 2):**
-   - In Hetzner Cloud → **Servers** → click your CX22 server → click the **`>_` Console** icon (top right) to open a browser terminal.
+2. **Update Netcup Firewall (Layer 1, if enabled):**
+   - Log into **Netcup SCP** (`servercontrolpanel.de`) → select your VPS → **Network → Firewall** → edit the **TCP 22 (SSH)** rule → replace the old IP with `<NEW_IP>/32` → **Save**.
+3. **Update `ufw` via Netcup VNC Web Console (Layer 2):**
+   - In **Netcup SCP** → select your VPS → click **Screen** (browser VNC console) to open a terminal directly in your browser.
    - Log in with your root/sudo user and run:
      ```bash
      sudo ufw allow from <NEW_IP> to any port 22 proto tcp comment "Operator SSH"
