@@ -1226,5 +1226,53 @@ function createTempDb() {
     db.close();
   });
 
+  await test('24. Hunt2 Batch 2: Testnet ready requires contractsDeployed, production deterministic key block, strict fatFinger & lock-key rejection', async () => {
+    const clobApi = require('../dashboard/clob_api');
+    const bftL1 = require('../dashboard/bft_l1_services');
+
+    // (a) Pass 1 H-2: Testnet ready MUST be false when contractsDeployed is false
+    const liveCfg = bridge.getActiveBridgeConfig();
+    if (!liveCfg.contractsDeployed) {
+      assert.strictEqual(liveCfg.ready, false, 'Testnet ready must be false when vault/factory are not deployed');
+    }
+
+    // (b) Pass 2 M-4: Deterministic test validator keys blocked when NODE_ENV=production unless explicitly allowed
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevAllow = process.env.ALLOW_DETERMINISTIC_TEST_VALIDATORS;
+    try {
+      process.env.NODE_ENV = 'production';
+      delete process.env.ALLOW_DETERMINISTIC_TEST_VALIDATORS;
+      assert.throws(
+        () => bridge.getEvmValidatorWallets(null, { ...baseCfg, isMainnet: false, bscChainId: 97 }),
+        /FAIL-CLOSED IN PRODUCTION/
+      );
+      process.env.ALLOW_DETERMINISTIC_TEST_VALIDATORS = 'true';
+      const allowed = bridge.getEvmValidatorWallets(null, { ...baseCfg, isMainnet: false, bscChainId: 97 });
+      assert.strictEqual(allowed.length, 3);
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prevNodeEnv;
+      if (prevAllow === undefined) delete process.env.ALLOW_DETERMINISTIC_TEST_VALIDATORS; else process.env.ALLOW_DETERMINISTIC_TEST_VALIDATORS = prevAllow;
+    }
+
+    // (c) Pass 1 M-7: checkFatFingerDeviation picks stricter (larger worse-side deviation) of markPrice vs l1MidPrice
+    const ff = bftL1.checkFatFingerDeviation({
+      pair: 'xpx_usdt',
+      side: 'BUY',
+      limitPrice: 0.00013, // +60.6% above markPrice (0.00008094) vs +23.2% above l1MidPrice (0.0001055)
+      bftOracle: { markPrice: 0.00008094, l1MidPrice: 0.0001055 },
+    });
+    assert.strictEqual(ff.severity, 'block', 'Diverging l1MidPrice must not mask >50% deviation from external markPrice');
+    assert.strictEqual(ff.referenceLabel, '2-of-3 BFT Fair Price');
+
+    // (d) Pass 1 M-4 / M-5 / L-4: Server guards present for UNSUPPORTED_PAIR, FAT_FINGER_BLOCKED, and circuit-breaker gate
+    const serverSrc = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'server.js'), 'utf8');
+    assert.ok(serverSrc.includes("code: 'UNSUPPORTED_PAIR'"), 'Quote endpoint must reject unknown pairs');
+    assert.ok(serverSrc.includes("code: 'FAT_FINGER_BLOCKED'"), 'Quote endpoint must block fat-finger severity=block');
+    assert.ok(serverSrc.includes("pathname === '/api/bridge/circuit-breaker'"), 'Admin bridge circuit-breaker route must exist');
+    assert.ok(serverSrc.includes('assertAdminNotTestMultisigOnMainnet'), 'Mainnet boot must invoke assertAdminNotTestMultisigOnMainnet');
+    // Verify malformed key throws in normalizeKey (no global mutex aliasing)
+    assert.throws(() => clobApi.normalizeKey('not-a-valid-key'), /Invalid public key or address/);
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();

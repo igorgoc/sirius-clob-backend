@@ -1084,6 +1084,11 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === '/api/clob/circuit-breaker' && req.method === 'GET') {
+    if (!isTelemetryAllowed(req)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Admin or telemetry key required (use /api/clob/health for public status)' }));
+      return;
+    }
     const clobApi = require('./clob_api');
     if (typeof clobApi.loadCircuitBreakerState === 'function') clobApi.loadCircuitBreakerState();
     const h1 = clobApi.computeNodeMarketsHash('node1');
@@ -2566,6 +2571,16 @@ const server = http.createServer((req, res) => {
       .then(async (body) => {
         try {
           const b = body && typeof body === 'object' ? body : {};
+          const rawPair = b.pair || b.market || b.symbol;
+          if (rawPair !== undefined && rawPair !== null && String(rawPair).trim() !== '') {
+            const normPair = String(rawPair).trim().toLowerCase().replace('/', '_');
+            const canonical = normPair === 'usdt_bnb' ? 'bnb_usdt' : normPair;
+            if (!nativeL1Exchange.SUPPORTED_PAIRS || !nativeL1Exchange.SUPPORTED_PAIRS[canonical]) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, code: 'UNSUPPORTED_PAIR', error: `Unsupported trading pair: ${rawPair}` }));
+              return;
+            }
+          }
           // Strictly whitelist client-controllable fields (never let clients override uiFeeBps or disable mempool overlay)
           const result = await nativeL1Exchange.buildOrderQuote({
             pair: b.pair,
@@ -2602,6 +2617,19 @@ const server = http.createServer((req, res) => {
                 limitPrice: Number(lp),
                 bftOracle: oracle,
               });
+              if (result.fatFinger && result.fatFinger.severity === 'block' && !b.confirmFatFinger) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                res.end(
+                  JSON.stringify({
+                    ok: false,
+                    code: 'FAT_FINGER_BLOCKED',
+                    error: result.fatFinger.message || 'Limit price exceeds fat-finger safety ceiling',
+                    fatFinger: result.fatFinger,
+                    bftOracle: result.bftOracle,
+                  })
+                );
+                return;
+              }
             } catch (oracleErr) {
               console.warn('[L1_EXCHANGE] BFT oracle check unavailable for quote:', oracleErr && oracleErr.message);
               result.bftWarning = 'BFT oracle temporarily unavailable';

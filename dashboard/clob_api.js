@@ -1932,8 +1932,16 @@ function tryNormalizeKey(pubKey) {
   }
 }
 
-function getAccountLockKey(pubKey) {
-  return tryNormalizeKey(pubKey) || 'global';
+function getAccountLockKey(pubKey, { allowGlobalFallback = false } = {}) {
+  if (allowGlobalFallback) {
+    const normalized = tryNormalizeKey(pubKey);
+    if (!normalized) {
+      console.warn(`[CLOB] ⚠️ Falling back to global lock for unnormalisable stored key`);
+      return 'global';
+    }
+    return normalized;
+  }
+  return normalizeKey(pubKey);
 }
 
 function getDriveBalances(publicKey) {
@@ -5081,7 +5089,7 @@ async function recoverPendingWithdrawals() {
   for (const [key, record] of withdrawals.entries()) {
     if (record.status === 'debited') {
       const res = await withAccountLock(
-        getAccountLockKey(record.callerKey),
+        getAccountLockKey(record.callerKey, { allowGlobalFallback: true }),
         () => resumeBroadcastAndConfirm(record, { waitForConfirmation: true })
       );
       recovered.push(res);

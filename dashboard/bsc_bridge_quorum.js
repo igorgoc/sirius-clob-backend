@@ -272,7 +272,7 @@ function getActiveBridgeConfig() {
           siriusBridgeAddress.startsWith('X') &&
           mainnetMosaicsConfigured
       )
-    : Boolean(siriusBridgeAddress.startsWith('V') && bscRpcUrls.length >= 1);
+    : Boolean(contractsDeployed && siriusBridgeAddress.startsWith('V') && bscRpcUrls.length >= 1);
 
   return {
     isMainnet,
@@ -686,7 +686,7 @@ function getEvmValidatorWallets(overrideWallets = null, overrideConfig = null) {
   const keyFingerprint = uniqueEnvKeys.length > 0
     ? crypto.createHash('sha256').update(uniqueEnvKeys.join('|')).digest('hex').slice(0, 16)
     : 'none';
-  const cacheKey = `${cfg.bscChainId}:${cfg.isMainnet ? 'main' : 'test'}:${uniqueEnvKeys.length}:${keyFingerprint}`;
+  const cacheKey = `${cfg.bscChainId}:${cfg.isMainnet ? 'main' : 'test'}:${uniqueEnvKeys.length}:${keyFingerprint}:${String(process.env.NODE_ENV || '').toLowerCase()}:${String(process.env.ALLOW_DETERMINISTIC_TEST_VALIDATORS || '').toLowerCase()}`;
   if (cachedEvmValidators && cachedEvmValidatorsKey === cacheKey) return cachedEvmValidators;
 
   if (uniqueEnvKeys.length > 0) {
@@ -705,6 +705,14 @@ function getEvmValidatorWallets(overrideWallets = null, overrideConfig = null) {
 
   if (cfg.isMainnet) {
     throw new Error('FAIL-CLOSED ON MAINNET: set BSC_BRIDGE_SIGNER_PK (1-server capped mode) or BSC_BRIDGE_VALIDATOR_*_PK');
+  }
+  if (
+    String(process.env.NODE_ENV || '').toLowerCase() === 'production' &&
+    String(process.env.ALLOW_DETERMINISTIC_TEST_VALIDATORS || '').toLowerCase() !== 'true'
+  ) {
+    throw new Error(
+      'FAIL-CLOSED IN PRODUCTION: set BSC_BRIDGE_SIGNER_PK or BSC_BRIDGE_VALIDATOR_*_PK (deterministic test keys require NODE_ENV!=production or ALLOW_DETERMINISTIC_TEST_VALIDATORS=true)'
+    );
   }
 
   // Deterministic Testnet-only EVM validator keys (NEVER used on Mainnet!)

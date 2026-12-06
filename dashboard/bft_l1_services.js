@@ -548,7 +548,11 @@ function checkFatFingerDeviation({ pair, side, limitPrice, bftOracle }) {
   if (l1Mid > 0 && fair > 0) {
     const vsL1 = calcWorse(l1Mid);
     const vsFair = calcWorse(fair);
-    if (vsL1.worse <= vsFair.worse) {
+    const refSpreadPct = (Math.abs(l1Mid - fair) / fair) * 100;
+    // If L1 mid and external BFT mark agree within 20%, allow trading at the live L1 mid without false positives.
+    // If they diverge by > 20% (thin/stale L1 book), pick the STRICTER reference so divergence cannot mask a fat-finger price.
+    const useL1 = refSpreadPct > 20 ? vsL1.worse >= vsFair.worse : vsL1.worse <= vsFair.worse;
+    if (useL1) {
       chosen = vsL1;
       chosenRef = l1Mid;
       chosenLabel = 'Sirius L1 Order Book Mid';
