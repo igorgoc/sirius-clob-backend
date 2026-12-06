@@ -37,6 +37,14 @@ let relayerTimer = null;
 let tickInFlight = false;
 const settlingDepositHashes = new Set();
 const relayingWithdrawHashes = new Set();
+const depositRetryState = new Map(); // bscTxHash -> { attempts, nextRetryAt, firstStuckAt }
+const STUCK_DEPOSIT_ALERT_MS = Math.max(1_000, Number(process.env.BRIDGE_STUCK_DEPOSIT_ALERT_MS) || 300_000);
+
+function makePreBroadcastError(message) {
+  const err = new Error(message);
+  err.preBroadcast = true;
+  return err;
+}
 
 const relayerMetrics = {
   startedAt: null,
@@ -197,64 +205,60 @@ function getSiriusDeliveryAccount(cfg) {
  * - Mainnet: uses a strictly separate capped hot-float account (SIRIUS_BRIDGE_HOT_FLOAT_PK)
  *   verified NOT to be the mosaic creator/minter (zero infinite-mint risk on server compromise).
  */
-async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn = null, overrideMosaicResp = null }) {
-  const deliveryAccount = getSiriusDeliveryAccount(cfg);
+async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn = null, overrideMosaicResp = null, customDb = null }) {
+  let deliveryAccount;
+  try {
+    deliveryAccount = getSiriusDeliveryAccount(cfg);
+  } catch (err) {
+    err.preBroadcast = true;
+    throw err;
+  }
   const tok = cfg.tokens[String(transfer.token || '').toUpperCase()];
-  if (!tok) throw new Error(`Unsupported token ${transfer.token}`);
+  if (!tok) throw makePreBroadcastError(`Unsupported token ${transfer.token}`);
 
   const destCheck = bridgeQuorum.validateSiriusAddress(transfer.dest_address, cfg.siriusNetworkType);
   if (!destCheck.valid) {
-    throw new Error(`Invalid Sirius delivery address for ${cfg.networkEnv}: ${destCheck.error}`);
+    throw makePreBroadcastError(`Invalid Sirius delivery address for ${cfg.networkEnv}: ${destCheck.error}`);
   }
 
   if (cfg.isMainnet) {
-    await assertHotFloatNotMosaicOwner(tok.siriusMosaicId, deliveryAccount.publicKey, overrideMosaicResp);
+    try {
+      await assertHotFloatNotMosaicOwner(tok.siriusMosaicId, deliveryAccount.publicKey, overrideMosaicResp);
+    } catch (err) {
+      err.preBroadcast = true;
+      throw err;
+    }
   }
 
   const rawAmountAtomic = String(transfer.amount_atomic || '').trim();
   if (!/^\d+$/.test(rawAmountAtomic)) {
-    throw new Error(`Invalid transfer.amount_atomic for deposit delivery: ${rawAmountAtomic}`);
+    throw makePreBroadcastError(`Invalid transfer.amount_atomic for deposit delivery: ${rawAmountAtomic}`);
   }
   const amountAtomic = BigInt(rawAmountAtomic);
   if (amountAtomic <= 0n) {
-    throw new Error(`Non-positive transfer.amount_atomic for deposit delivery: ${rawAmountAtomic}`);
+    throw makePreBroadcastError(`Non-positive transfer.amount_atomic for deposit delivery: ${rawAmountAtomic}`);
   }
-  // Item 4b / Item 2: Enforce per-token net outstanding deposit cap at relayer level
-  // matching on-chain outstandingDepositedWei (completed deposits minus completed withdrawals).
-  if (tok.maxTotalDepositAtomic && tok.maxTotalDepositAtomic > 0n) {
-    let totalIn = 0n;
-    let totalOut = 0n;
+  // Exact BigInt SQL aggregate scoped by networkEnv (NO 200-row pagination cap).
+  // Because SiriusBridgeVault already enforces maxTotalDepositWei on-chain BEFORE emitting Deposited,
+  // an off-chain drift here fires a high-priority Telegram alert instead of stranding already-accepted funds.
+  if (tok.maxTotalDepositAtomic && tok.maxTotalDepositAtomic > 0n && typeof clobDb.getBridgeNetOutstandingAtomic === 'function') {
     try {
-      const recentIn = clobDb.listBridgeTransfers ? clobDb.listBridgeTransfers({ direction: 'BSC_TO_SIRIUS', limit: 10000 }) : [];
-      for (const row of recentIn) {
-        if (
-          String(row.token || '').toUpperCase() === tok.symbol &&
-          String(row.status || '').toUpperCase() === 'COMPLETED' &&
-          row.transfer_id !== transfer.transfer_id &&
-          /^\d+$/.test(String(row.amount_atomic || ''))
-        ) {
-          totalIn += BigInt(row.amount_atomic);
-        }
-      }
-      const recentOut = clobDb.listBridgeTransfers ? clobDb.listBridgeTransfers({ direction: 'SIRIUS_TO_BSC', limit: 10000 }) : [];
-      for (const row of recentOut) {
-        if (
-          String(row.token || '').toUpperCase() === tok.symbol &&
-          String(row.status || '').toUpperCase() === 'COMPLETED' &&
-          /^\d+$/.test(String(row.amount_atomic || ''))
-        ) {
-          totalOut += BigInt(row.amount_atomic);
-        }
+      const netOutstanding = clobDb.getBridgeNetOutstandingAtomic(
+        {
+          token: tok.symbol,
+          networkEnv: cfg.networkEnv,
+          excludeTransferId: transfer.transfer_id,
+        },
+        customDb
+      );
+      if (netOutstanding + amountAtomic > tok.maxTotalDepositAtomic) {
+        const msg = `Off-chain net outstanding exceeds configured cap for ${tok.symbol}: projected=${(netOutstanding + amountAtomic).toString()} > cap=${tok.maxTotalDepositAtomic.toString()} (on-chain vault already accepted tx=${transfer.source_tx_hash})`;
+        console.warn(`[BridgeRelayer] ⚠️ ${msg}`);
+        bridgeAlerts
+          .sendBridgeAlert(`DEPOSIT CAP DRIFT ALERT (${cfg.networkEnv})`, msg, { key: `depcap:${tok.symbol}`, cooldownMs: 120_000 })
+          .catch(() => {});
       }
     } catch (_) {}
-    const netOutstanding = totalIn > totalOut ? totalIn - totalOut : 0n;
-    if (netOutstanding + amountAtomic > tok.maxTotalDepositAtomic) {
-      const msg = `Total deposit cap exceeded for ${tok.symbol}: projected=${(netOutstanding + amountAtomic).toString()} > cap=${tok.maxTotalDepositAtomic.toString()}`;
-      bridgeAlerts
-        .sendBridgeAlert(`DEPOSIT CAP EXCEEDED (${cfg.networkEnv})`, msg, { key: `depcap:${tok.symbol}`, cooldownMs: 120_000 })
-        .catch(() => {});
-      throw new Error(msg);
-    }
   }
   const memo = `BRIDGE:IN:${transfer.transfer_id}:${String(transfer.source_tx_hash).slice(0, 14)}`;
   const broadcastFn = overrideBroadcastFn || l1Client.broadcastVaultTransfer;
@@ -436,14 +440,22 @@ async function scanAndSettleBscDeposits({
   const deliverFn = overrideDeliverSiriusFn || defaultDeliverSiriusDeposit;
   const findExistingFn = overrideFindExistingDeliveryFn || findExistingSiriusDepositDelivery;
   let settled = 0;
-  let allEventsClean = true;
+  let allEventsIndexed = true;
+  const retryBaseMs = Number.isFinite(Number(process.env.BRIDGE_DEPOSIT_RETRY_BASE_MS))
+    ? Math.max(0, Number(process.env.BRIDGE_DEPOSIT_RETRY_BASE_MS))
+    : 5_000;
 
   for (const bscTxHash of txHashSet) {
     if (!bscTxHash || settlingDepositHashes.has(bscTxHash)) continue;
+    const retryInfo = depositRetryState.get(bscTxHash);
+    if (retryInfo && retryInfo.nextRetryAt && Date.now() < retryInfo.nextRetryAt) {
+      continue;
+    }
     settlingDepositHashes.add(bscTxHash);
     try {
       const existing = clobDb.getBridgeTransferBySourceTx(bscTxHash, customDb);
       if (existing && (existing.status === 'COMPLETED' || existing.dest_tx_hash)) {
+        depositRetryState.delete(bscTxHash);
         continue;
       }
 
@@ -478,12 +490,26 @@ async function scanAndSettleBscDeposits({
             },
             customDb
           );
+          depositRetryState.delete(bscTxHash);
           settled += 1;
           relayerMetrics.depositsSettled += 1;
           continue;
         }
-        // Fail closed rather than blind double-mint if previous attempt is ambiguous and not yet confirmed on-chain
-        allEventsClean = false;
+        // Row is already safely indexed in SQLite — do NOT freeze the BSC block cursor for other users.
+        // Alert operator if an ambiguous QUORUM_SIGNED row remains unconfirmed past STUCK_DEPOSIT_ALERT_MS.
+        const st = depositRetryState.get(bscTxHash) || { attempts: 0, nextRetryAt: 0, firstStuckAt: Date.now() };
+        if (!st.firstStuckAt) st.firstStuckAt = Date.now();
+        depositRetryState.set(bscTxHash, st);
+        const stuckMs = Date.now() - st.firstStuckAt;
+        if (stuckMs >= STUCK_DEPOSIT_ALERT_MS) {
+          bridgeAlerts
+            .sendBridgeAlert(
+              `STUCK DEPOSIT IN QUORUM_SIGNED (${cfg.networkEnv})`,
+              `Deposit ${bscTxHash} (${existing.token} atomic=${existing.amount_atomic}) has been in QUORUM_SIGNED with dest_tx_hash=NULL for ${Math.round(stuckMs / 1000)}s. Manual reconciliation required.`,
+              { key: `stuck:${bscTxHash}`, cooldownMs: 300_000 }
+            )
+            .catch(() => {});
+        }
         relayerMetrics.lastError = `deposit(${bscTxHash.slice(0, 10)}) awaiting Sirius L1 reconciliation (QUORUM_SIGNED)`;
         continue;
       }
@@ -494,12 +520,15 @@ async function scanAndSettleBscDeposits({
         customDb,
       });
       if (!verified.ok || !verified.finalConfirmed) {
-        if (!verified.ok) allEventsClean = false;
+        if (!verified.ok) allEventsIndexed = false;
         continue;
       }
 
       const transfer = verified.transfer;
-      if (transfer.status === 'COMPLETED' || transfer.dest_tx_hash) continue;
+      if (transfer.status === 'COMPLETED' || transfer.dest_tx_hash) {
+        depositRetryState.delete(bscTxHash);
+        continue;
+      }
 
       // Phase 1 (atomic SQLite CAS claim BEFORE Sirius L1 broadcast): only ONE process can win QUORUM_SIGNED!
       const claimed = clobDb.claimBridgeTransferTransition(
@@ -516,7 +545,7 @@ async function scanAndSettleBscDeposits({
       }
 
       // Phase 2: Deliver exact 6-decimal atomic units on Sirius L1
-      const delivery = await deliverFn({ cfg, transfer });
+      const delivery = await deliverFn({ cfg, transfer, customDb });
       if (delivery && delivery.siriusTxHash) {
         clobDb.upsertBridgeTransfer(
           {
@@ -538,19 +567,32 @@ async function scanAndSettleBscDeposits({
           },
           customDb
         );
+        depositRetryState.delete(bscTxHash);
         settled += 1;
         relayerMetrics.depositsSettled += 1;
       }
     } catch (err) {
-      allEventsClean = false;
+      if (err && err.preBroadcast === true) {
+        // Strictly pre-broadcast failure: guaranteed zero Sirius tx sent -> release claim for automatic backoff retry
+        clobDb.releaseBridgeTransferClaim({ sourceTxHash: bscTxHash, revertToStatus: 'CONFIRMING' }, customDb);
+        const prev = depositRetryState.get(bscTxHash) || { attempts: 0, nextRetryAt: 0, firstStuckAt: Date.now() };
+        const attempts = prev.attempts + 1;
+        const delayMs = retryBaseMs > 0 ? Math.min(300_000, retryBaseMs * Math.pow(2, attempts - 1)) : 0;
+        depositRetryState.set(bscTxHash, { attempts, nextRetryAt: Date.now() + delayMs, firstStuckAt: prev.firstStuckAt || Date.now() });
+      } else {
+        // Ambiguous / post-broadcast error: keep QUORUM_SIGNED to guarantee zero double-mint, reconcile on next tick
+        const prev = depositRetryState.get(bscTxHash) || { attempts: 0, nextRetryAt: 0, firstStuckAt: Date.now() };
+        depositRetryState.set(bscTxHash, { attempts: prev.attempts + 1, nextRetryAt: 0, firstStuckAt: prev.firstStuckAt || Date.now() });
+      }
       relayerMetrics.lastError = `settleDeposit(${bscTxHash.slice(0, 10)}): ${err.message}`;
     } finally {
       settlingDepositHashes.delete(bscTxHash);
     }
   }
 
-  // Only advance block cursor if every event in [fromBlock, toBlock] succeeded without error
-  if (allEventsClean && toBlock >= fromBlock) {
+  // Advance block cursor whenever all BSC events in [fromBlock, toBlock] were successfully indexed in SQLite
+  // (individual delivery retries/reconciliations are tracked in SQLite and never stall other users' deposits).
+  if (allEventsIndexed && toBlock >= fromBlock) {
     clobDb.setBridgeCursor(cursorKey, toBlock, customDb);
   }
 

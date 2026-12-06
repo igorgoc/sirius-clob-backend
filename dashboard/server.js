@@ -3070,6 +3070,33 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (pathname === '/api/bridge/circuit-breaker' && req.method === 'POST') {
+    parseJsonBody(req)
+      .then(async (body) => {
+        try {
+          const auth = verifyAdminAuth(req, body, 'BRIDGE_CIRCUIT_BREAKER');
+          if (!auth.authorized) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: auth.error }));
+            return;
+          }
+          const tripped = Boolean(body && body.tripped);
+          const reason = tripped ? String((body && body.reason) || 'Manually tripped by administrator') : null;
+          const updated = bscBridgeQuorum.setBridgeCircuitBreaker(tripped, reason);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, circuitBreaker: updated }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      })
+      .catch((err) => {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      });
+    return;
+  }
+
   if (pathname === '/api/bridge/reserves' && req.method === 'GET') {
     const forceRefresh = parsedUrl.searchParams.get('refresh') === '1' || parsedUrl.searchParams.get('refresh') === 'true';
     bridgeWatchtower
@@ -4249,6 +4276,9 @@ server.headersTimeout = 15_000;
 server.requestTimeout = 30_000;
 server.keepAliveTimeout = 60_000;
 server.listen(PORT, HOST, () => {
+  // Load persisted bridge circuit-breaker state immediately on boot (fail-closed if tripped/corrupt)
+  bscBridgeQuorum.loadBridgeCircuitBreakerState();
+
   // Item 4a & 4c: Enforce Mainnet single_host_capped boot guard & forbid offline keys on VPS
   if (
     testnet2Config.NETWORK_TYPE === 184 ||
@@ -4256,11 +4286,32 @@ server.listen(PORT, HOST, () => {
     String(process.env.SIRIUS_NETWORK || '').toLowerCase() === 'mainnet'
   ) {
     try {
-      bridgeQuorum.assertMainnetSingleHostCappedBoot();
+      bscBridgeQuorum.assertMainnetSingleHostCappedBoot();
     } catch (bootErr) {
       console.error(`[Server] 🚨 ${bootErr.message}`);
       process.exit(1);
     }
+    // Pass 1 M-1: Verify on-chain admin/timelock/multisig is NOT TestSafeMultisig on BSC Mainnet
+    (async () => {
+      try {
+        const cfg = bscBridgeQuorum.getActiveBridgeConfig();
+        const candidateAddrs = [
+          process.env.BSC_BRIDGE_ADMIN_ADDRESS,
+          cfg.timelockAddress,
+          cfg.vaultAddress,
+        ].filter((a) => a && /^0x[0-9a-fA-F]{40}$/.test(a));
+        if (candidateAddrs.length > 0 && Array.isArray(cfg.bscRpcUrls) && cfg.bscRpcUrls.length > 0) {
+          const { ethers } = require('ethers');
+          const provider = new ethers.JsonRpcProvider(cfg.bscRpcUrls[0], cfg.bscChainId, { staticNetwork: true });
+          for (const addr of candidateAddrs) {
+            await bscBridgeQuorum.assertAdminNotTestMultisigOnMainnet(addr, provider, true);
+          }
+        }
+      } catch (adminErr) {
+        console.error(`[Server] 🚨 ${adminErr.message}`);
+        process.exit(1);
+      }
+    })();
   }
   console.log(`==================================================================`);
   console.log(`🚀 Sirius Native L1 Exchange Gateway running at:`);

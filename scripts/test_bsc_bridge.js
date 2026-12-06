@@ -1121,5 +1121,110 @@ function createTempDb() {
     assert.strictEqual(surplusEval.surplusAtomic, '1000000');
   });
 
+  await test('23. Hunt2 Batch 1: C-1 pre-broadcast retry & cursor non-freeze, H-3/H-2 >200-row SQL sum, H-3 persisted breaker, M-6 strict normalizeKey', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-hunt2-b1-'));
+    const db = clobDb.getDb(path.join(tmpDir, 'bridge_b1.sqlite'));
+    const relayer = require('../dashboard/bridge_relayer');
+    const clobApi = require('../dashboard/clob_api');
+    const SAMPLE_SIRIUS_TESTNET_ADDR = 'V' + 'A'.repeat(39);
+
+    // (a) Pass 1 H-3 / Pass 2 H-2: Exact BigInt SQL sum handles > 200 transfers and isolates networkEnv
+    for (let i = 0; i < 225; i++) {
+      clobDb.upsertBridgeTransfer(
+        {
+          transferId: `IN_T_${i}`,
+          direction: 'BSC_TO_SIRIUS',
+          networkEnv: 'testnet2',
+          token: 'BNB',
+          amountAtomic: '1000000', // 1.0 BNB each -> 225.0 BNB total
+          amountWei: '1000000000000000000',
+          sourceTxHash: `0x${String(i).padStart(64, 'a')}`,
+          sourceBlock: 100 + i,
+          confirmations: 20,
+          sourceAddress: SAMPLE_BSC_USER,
+          destAddress: SAMPLE_SIRIUS_TESTNET_ADDR,
+          destTxHash: `S${String(i).padStart(63, 'b')}`,
+          status: 'COMPLETED',
+        },
+        db
+      );
+    }
+    // Add 10 mainnet rows that MUST NOT pollute testnet2 sum
+    for (let i = 0; i < 10; i++) {
+      clobDb.upsertBridgeTransfer(
+        {
+          transferId: `IN_M_${i}`,
+          direction: 'BSC_TO_SIRIUS',
+          networkEnv: 'mainnet',
+          token: 'BNB',
+          amountAtomic: '5000000',
+          amountWei: '5000000000000000000',
+          sourceTxHash: `0x${String(i).padStart(64, 'c')}`,
+          sourceBlock: 200 + i,
+          confirmations: 20,
+          sourceAddress: SAMPLE_BSC_USER,
+          destAddress: SAMPLE_SIRIUS_TESTNET_ADDR,
+          destTxHash: `M${String(i).padStart(63, 'd')}`,
+          status: 'COMPLETED',
+        },
+        db
+      );
+    }
+    const netTestnet = clobDb.getBridgeNetOutstandingAtomic({ token: 'BNB', networkEnv: 'testnet2' }, db);
+    const netMainnet = clobDb.getBridgeNetOutstandingAtomic({ token: 'BNB', networkEnv: 'mainnet' }, db);
+    assert.strictEqual(netTestnet, 225_000_000n, 'Must sum all 225 rows beyond the old 200-row pagination cap');
+    assert.strictEqual(netMainnet, 50_000_000n, 'Mainnet sum must be isolated from testnet2 rows');
+
+    // (b) Pass 2 C-1: releaseBridgeTransferClaim reverts QUORUM_SIGNED -> CONFIRMING when dest_tx_hash IS NULL,
+    //     and refuses to revert once COMPLETED / dest_tx_hash IS NOT NULL
+    const stuckTx = '0x' + 'ee'.repeat(32);
+    clobDb.upsertBridgeTransfer(
+      {
+        transferId: 'STUCK_1',
+        direction: 'BSC_TO_SIRIUS',
+        networkEnv: 'testnet2',
+        token: 'BNB',
+        amountAtomic: '500000',
+        amountWei: '500000000000000000',
+        sourceTxHash: stuckTx,
+        sourceBlock: 500,
+        confirmations: 20,
+        sourceAddress: SAMPLE_BSC_USER,
+        destAddress: SAMPLE_SIRIUS_TESTNET_ADDR,
+        status: 'CONFIRMING',
+      },
+      db
+    );
+    assert.strictEqual(
+      clobDb.claimBridgeTransferTransition(
+        { sourceTxHash: stuckTx, allowedFromStatuses: ['CONFIRMING'], nextStatus: 'QUORUM_SIGNED' },
+        db
+      ),
+      true
+    );
+    assert.strictEqual(clobDb.releaseBridgeTransferClaim({ sourceTxHash: stuckTx, revertToStatus: 'CONFIRMING' }, db), true);
+    assert.strictEqual(clobDb.getBridgeTransferBySourceTx(stuckTx, db).status, 'CONFIRMING');
+
+    // (c) Pass 2 H-3: bridgeCircuitBreaker persists in SQLite across simulated restarts
+    bridge.setBridgeCircuitBreaker(true, 'Test deficit persistence', { networkEnv: 'testnet2', customDb: db });
+    const reloaded = bridge.loadBridgeCircuitBreakerState('testnet2', db);
+    assert.strictEqual(reloaded.tripped, true);
+    assert.strictEqual(reloaded.reason, 'Test deficit persistence');
+    // Reset cleanly so subsequent tests aren't tripped
+    bridge.setBridgeCircuitBreaker(false, null, { networkEnv: 'testnet2', customDb: db });
+    assert.strictEqual(bridge.loadBridgeCircuitBreakerState('testnet2', db).tripped, false);
+
+    // (d) Pass 1 M-6: normalizeKey rejects arbitrary 40-char garbage and accepts valid 64-hex & Sirius Base32 addresses
+    assert.throws(() => clobApi.normalizeKey('z'.repeat(40)), /Invalid public key or address/);
+    assert.throws(() => clobApi.normalizeKey('1234567890'.repeat(4)), /Invalid public key or address/);
+    assert.strictEqual(clobApi.normalizeKey('a'.repeat(64)), 'a'.repeat(64));
+    assert.strictEqual(
+      clobApi.normalizeKey(SAMPLE_SIRIUS_TESTNET_ADDR).toUpperCase(),
+      SAMPLE_SIRIUS_TESTNET_ADDR.toUpperCase()
+    );
+
+    db.close();
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();

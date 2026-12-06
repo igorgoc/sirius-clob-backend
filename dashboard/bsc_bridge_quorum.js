@@ -600,18 +600,68 @@ function buildSiriusWithdrawInstruction({ token, amount, bscRecipient, overrideC
 // ============================================================================
 
 let bridgeCircuitBreaker = { tripped: false, reason: null, trippedAt: null };
+let bridgeCircuitBreakerLoadedEnv = null;
 let cachedEvmValidators = null;
 let cachedEvmValidatorsKey = '';
 
-function setBridgeCircuitBreaker(tripped, reason = null) {
+function resolveBreakerNetworkEnv(overrideNetworkEnv = null) {
+  if (overrideNetworkEnv) return String(overrideNetworkEnv).trim();
+  try {
+    return getActiveBridgeConfig().networkEnv;
+  } catch (_) {
+    return String(l1Config.NETWORK_ENV || (l1Config.NETWORK_TYPE === 184 ? 'mainnet' : 'testnet2'));
+  }
+}
+
+function loadBridgeCircuitBreakerState(overrideNetworkEnv = null, customDb = null) {
+  const env = resolveBreakerNetworkEnv(overrideNetworkEnv);
+  try {
+    if (typeof clobDb.getBridgeCircuitBreakerState === 'function') {
+      const persisted = clobDb.getBridgeCircuitBreakerState(env, customDb);
+      if (persisted) {
+        bridgeCircuitBreaker = {
+          tripped: Boolean(persisted.tripped),
+          reason: persisted.reason || null,
+          trippedAt: persisted.trippedAt || null,
+        };
+      }
+    }
+    bridgeCircuitBreakerLoadedEnv = env;
+  } catch (err) {
+    // Fail closed if SQLite breaker state cannot be read
+    bridgeCircuitBreaker = {
+      tripped: true,
+      reason: `Failed to load persisted bridge circuit-breaker state (${err.message}) — fail-closed halt`,
+      trippedAt: Date.now(),
+    };
+    bridgeCircuitBreakerLoadedEnv = env;
+  }
+  return { ...bridgeCircuitBreaker };
+}
+
+function setBridgeCircuitBreaker(tripped, reason = null, { networkEnv = null, customDb = null } = {}) {
+  const env = resolveBreakerNetworkEnv(networkEnv);
   bridgeCircuitBreaker = {
     tripped: Boolean(tripped),
     reason: tripped ? String(reason || 'Watchtower solvency guard tripped') : null,
     trippedAt: tripped ? Date.now() : null,
   };
+  bridgeCircuitBreakerLoadedEnv = env;
+  try {
+    if (typeof clobDb.saveBridgeCircuitBreakerState === 'function') {
+      clobDb.saveBridgeCircuitBreakerState(env, bridgeCircuitBreaker, customDb);
+    }
+  } catch (err) {
+    console.error(`[BridgeQuorum] ⚠️ Failed to persist bridge circuit-breaker state: ${err.message}`);
+  }
+  return { ...bridgeCircuitBreaker };
 }
 
-function getBridgeCircuitBreakerStatus() {
+function getBridgeCircuitBreakerStatus(overrideNetworkEnv = null, customDb = null) {
+  const env = resolveBreakerNetworkEnv(overrideNetworkEnv);
+  if (customDb || bridgeCircuitBreakerLoadedEnv !== env) {
+    loadBridgeCircuitBreakerState(env, customDb);
+  }
   return { ...bridgeCircuitBreaker };
 }
 
@@ -678,8 +728,9 @@ async function signWithdrawalQuorum(
   { siriusTxHash, token, recipient, amountWei, feeWei, deadline = null },
   { overrideWallets = null, overrideConfig = null } = {}
 ) {
-  if (bridgeCircuitBreaker.tripped) {
-    return { ok: false, code: 'CIRCUIT_BREAKER_TRIPPED', error: bridgeCircuitBreaker.reason };
+  const breaker = getBridgeCircuitBreakerStatus(overrideConfig?.networkEnv || null);
+  if (breaker.tripped) {
+    return { ok: false, code: 'CIRCUIT_BREAKER_TRIPPED', error: breaker.reason };
   }
 
   const cfg = overrideConfig || getActiveBridgeConfig();
@@ -957,8 +1008,9 @@ async function _processSiriusWithdrawalTxInner(
     customDb = null,
   } = {}
 ) {
-  if (bridgeCircuitBreaker.tripped) {
-    return { ok: false, code: 'CIRCUIT_BREAKER_TRIPPED', error: bridgeCircuitBreaker.reason };
+  const breaker = getBridgeCircuitBreakerStatus(overrideConfig?.networkEnv || null);
+  if (breaker.tripped) {
+    return { ok: false, code: 'CIRCUIT_BREAKER_TRIPPED', error: breaker.reason };
   }
   const cfg = overrideConfig || getActiveBridgeConfig();
   if (cfg.isMainnet && !cfg.ready) {
@@ -1229,8 +1281,8 @@ function getPublicBridgeInfo(overrideConfig = null) {
     isMainnet: cfg.isMainnet,
     ready: cfg.ready,
     contractsDeployed: cfg.contractsDeployed,
-    paused: bridgeCircuitBreaker.tripped,
-    pauseReason: bridgeCircuitBreaker.reason,
+    paused: getBridgeCircuitBreakerStatus(cfg.networkEnv).tripped,
+    pauseReason: getBridgeCircuitBreakerStatus(cfg.networkEnv).reason,
     bsc: {
       chainId: cfg.bscChainId,
       networkName: cfg.bscNetworkName,
@@ -1321,5 +1373,6 @@ module.exports = {
   getWithdrawalClaimProof,
   getPublicBridgeInfo,
   setBridgeCircuitBreaker,
+  loadBridgeCircuitBreakerState,
   getBridgeCircuitBreakerStatus,
 };

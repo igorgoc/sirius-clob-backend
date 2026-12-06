@@ -152,6 +152,12 @@ function getDb(customPath = null) {
       updated_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS bridge_kv_state (
+      state_key TEXT PRIMARY KEY,
+      state_json TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS bridge_watched_forwarders (
       sirius_address TEXT PRIMARY KEY,
       forwarder_address TEXT NOT NULL,
@@ -960,6 +966,121 @@ function claimBridgeTransferTransition(
     )
     .run(normNext, confVal, confVal, now, cleanHash, ...allowed);
   return info.changes === 1;
+}
+
+/**
+ * Safely release a QUORUM_SIGNED claim back to CONFIRMING ONLY when dest_tx_hash IS NULL
+ * and the failure occurred strictly BEFORE any Sirius L1 broadcast (prevents permanent stranding
+ * while preserving zero double-mint guarantees).
+ */
+function releaseBridgeTransferClaim(
+  { sourceTxHash, revertToStatus = 'CONFIRMING' },
+  customDb = null
+) {
+  const db = customDb || getDb();
+  const cleanHash = String(sourceTxHash || '').trim().toLowerCase();
+  const normRevert = String(revertToStatus || 'CONFIRMING').trim().toUpperCase();
+  if (!cleanHash || (normRevert !== 'CONFIRMING' && normRevert !== 'DETECTED')) {
+    return false;
+  }
+  const info = db
+    .prepare(
+      `UPDATE bridge_transfers
+         SET status = ?,
+             updated_at = ?
+       WHERE source_tx_hash = ? AND status = 'QUORUM_SIGNED' AND dest_tx_hash IS NULL`
+    )
+    .run(normRevert, Date.now(), cleanHash);
+  return info.changes === 1;
+}
+
+/**
+ * Exact BigInt sum of ALL COMPLETED bridge transfers for a given (direction, token, networkEnv)
+ * with NO pagination cap (replaces the 200-row clamped listBridgeTransfers scan).
+ */
+function sumCompletedBridgeTransferAtomic(
+  { direction, token, networkEnv = null, excludeTransferId = null },
+  customDb = null
+) {
+  const db = customDb || getDb();
+  const normDir = String(direction || '').trim().toUpperCase();
+  const normTok = String(token || '').trim().toUpperCase();
+  const env = String(networkEnv || defaultNetworkEnv()).trim();
+  const rows = db
+    .prepare(
+      `SELECT transfer_id, amount_atomic
+         FROM bridge_transfers
+        WHERE UPPER(direction) = ?
+          AND UPPER(token) = ?
+          AND UPPER(status) = 'COMPLETED'
+          AND network_env = ?`
+    )
+    .all(normDir, normTok, env);
+  let total = 0n;
+  for (const r of rows) {
+    if (excludeTransferId && r.transfer_id === excludeTransferId) continue;
+    const raw = String(r.amount_atomic || '').trim();
+    if (/^\d+$/.test(raw)) {
+      total += BigInt(raw);
+    }
+  }
+  return total;
+}
+
+function getBridgeNetOutstandingAtomic(
+  { token, networkEnv = null, excludeTransferId = null },
+  customDb = null
+) {
+  const totalIn = sumCompletedBridgeTransferAtomic(
+    { direction: 'BSC_TO_SIRIUS', token, networkEnv, excludeTransferId },
+    customDb
+  );
+  const totalOut = sumCompletedBridgeTransferAtomic(
+    { direction: 'SIRIUS_TO_BSC', token, networkEnv },
+    customDb
+  );
+  return totalIn > totalOut ? totalIn - totalOut : 0n;
+}
+
+function getBridgeCircuitBreakerState(networkEnv = null, customDb = null) {
+  const db = customDb || getDb();
+  const key = `bridge_circuit_breaker:${String(networkEnv || defaultNetworkEnv()).trim()}`;
+  const row = db.prepare('SELECT state_json FROM bridge_kv_state WHERE state_key = ?').get(key);
+  if (!row) return null;
+  try {
+    const parsed = JSON.parse(row.state_json);
+    return {
+      tripped: Boolean(parsed.tripped),
+      reason: parsed.reason || null,
+      trippedAt: parsed.trippedAt || null,
+    };
+  } catch (err) {
+    // Fail closed if persisted breaker state is corrupt
+    return {
+      tripped: true,
+      reason: `Corrupt persisted bridge circuit-breaker state (${err.message}) — fail-closed halt`,
+      trippedAt: Date.now(),
+    };
+  }
+}
+
+function saveBridgeCircuitBreakerState(networkEnv = null, state = {}, customDb = null) {
+  const db = customDb || getDb();
+  const key = `bridge_kv_state:${String(networkEnv || defaultNetworkEnv()).trim()}`;
+  const breakerKey = `bridge_circuit_breaker:${String(networkEnv || defaultNetworkEnv()).trim()}`;
+  void key;
+  const payload = JSON.stringify({
+    tripped: Boolean(state.tripped),
+    reason: state.reason || null,
+    trippedAt: state.tripped ? Number(state.trippedAt || Date.now()) : null,
+  });
+  db.prepare(`
+    INSERT INTO bridge_kv_state (state_key, state_json, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(state_key) DO UPDATE SET
+      state_json = excluded.state_json,
+      updated_at = excluded.updated_at
+  `).run(breakerKey, payload, Date.now());
 }
 
 function getBridgeTransferById(transferId, customDb = null) {
@@ -1855,6 +1976,11 @@ module.exports = {
   getBridgeRolling24hVolume,
   upsertBridgeTransfer,
   claimBridgeTransferTransition,
+  releaseBridgeTransferClaim,
+  sumCompletedBridgeTransferAtomic,
+  getBridgeNetOutstandingAtomic,
+  getBridgeCircuitBreakerState,
+  saveBridgeCircuitBreakerState,
   getBridgeTransferBySourceTx,
   getBridgeTransferById,
   listBridgeTransfers,

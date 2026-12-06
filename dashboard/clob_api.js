@@ -1914,8 +1914,10 @@ function normalizeKey(pubKey) {
   if (clean.includes('xbd4snfylgnl4ashgt4x4nhcyg5gcjjuwqi4kf4v') || clean.includes('vbd4snfylgnl4ashgt4x4nhcyg5gcjjuwqsnsjcp')) {
     return 'fb5ec2ab272bb2615257a6189b41083edbeb5afee32a679a211c86d53daee0a5';
   }
-  if (clean.length < 40) {
-    const err = new Error(`Invalid public key or address: expected >= 40 characters, got ${clean.length}`);
+  const is64Hex = /^[0-9a-f]{64}$/.test(clean);
+  const isSiriusAddr = /^[vx][a-z2-7]{39}$/.test(clean);
+  if (!is64Hex && !isSiriusAddr) {
+    const err = new Error('Invalid public key or address: expected 64-hex public key or 40-char Sirius address');
     err.statusCode = 400;
     throw err;
   }
@@ -2209,8 +2211,23 @@ async function syncAndGetAccountBalance(publicKeyOrAddr) {
   currentEntry.lastOnChainBnb = onChainBnb;
   currentEntry.lastUpdated = Date.now();
 
-  balances[key] = currentEntry;
-  saveBalances(balances, [key]);
+  const hadExistingRow = Boolean(balances[key]);
+  const hasNonZeroState =
+    rawLocalXpx > 0n ||
+    rawLocalUsdt > 0n ||
+    rawLocalBnb > 0n ||
+    lockedXpx > 0n ||
+    lockedUsdt > 0n ||
+    lockedBnb > 0n ||
+    onChainXpx > 0n ||
+    onChainUsdt > 0n ||
+    onChainBnb > 0n;
+
+  // Never persist brand-new zero-balance DB rows for arbitrary unauthenticated GET /api/clob/balance probes
+  if (hadExistingRow || hasNonZeroState) {
+    balances[key] = currentEntry;
+    saveBalances(balances, [key]);
+  }
 
   return {
     xpx: rawLocalXpx,
