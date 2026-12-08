@@ -147,7 +147,7 @@ echo "Running encrypted backup + restore self-test (age)..."
 if command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then
   bash "$REPO_DIR/scripts/test_backup_restore.sh"
 else
-  echo "  [WARN] 'age' not installed on this machine — run 'bash scripts/test_backup_restore.sh' on the Hetzner server."
+  echo "  [WARN] 'age' not installed on this machine — run 'bash scripts/test_backup_restore.sh' on your Ubuntu server."
 fi
 
 # 3. Optional Telegram end-to-end alert test
@@ -185,5 +185,5 @@ echo "      TestSafeMultisig, TVL cap, partial sweep, 2-of-3 EIP-712 withdraw, r
 echo "      Timelock delay, emergency validator removal) + local age backup/restore self-test."
 echo "  DID NOT verify:"
 echo "    - The backend relayer daemon, the web wallet UI, the Sirius L1 blockchain side,"
-echo "      the Hetzner VPS setup, live Cloudflare/R2, or a real Gnosis Safe on BSC Mainnet."
+echo "      your Ubuntu server setup, live Cloudflare/R2, or a real Gnosis Safe on BSC Mainnet."
 echo "=================================================================="

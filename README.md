@@ -7,7 +7,7 @@ Backend API, relayer, matching engine, and BSC bridge smart contracts for the Si
 - **Sirius Mainnet (Network ID `184`, `X...` addresses)** <-> **BSC Mainnet (Chain ID `56`)**
 
 ## Honest Trust Model (Single-Operator Capped Beta)
-Production runs on a **single Hetzner Cloud EU x86 VPS** (`BRIDGE_MODE=single_host_capped`, see [docker-compose.hetzner.yml](docker-compose.hetzner.yml) and [docs/HETZNER_HARDENING.md](docs/HETZNER_HARDENING.md)).
+Production runs on a **single dedicated Ubuntu 24.04 x86_64 server** (`BRIDGE_MODE=single_host_capped`, see [docker-compose.prod.yml](docker-compose.prod.yml) and [docs/SERVER_HARDENING.md](docs/SERVER_HARDENING.md)).
 
 - **This is an operator-run capped beta, NOT a decentralized protocol.**
 - Safety is enforced through **strict financial caps**, **offline governance & guardian key separation**, a **48-hour on-chain Timelock** (`BridgeTimelock`), and **external zero-key monitoring** — not validator decentralization.

@@ -1,4 +1,4 @@
-# Production Single-Host Capped Beta — Hetzner Cloud (EU x86, minimum CX22: 2 vCPU / 4 GB RAM)
+# Production Single-Host Capped Beta — Dedicated Ubuntu 24.04 x86_64 Server (min 2 vCPU / 4 GB RAM)
 #
 # Security architecture:
 # - Separate unprivileged containers (non-root UIDs, read-only rootfs, all Linux capabilities dropped).

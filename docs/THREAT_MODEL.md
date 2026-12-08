@@ -1,4 +1,4 @@
-# Threat Model — Single-Host Capped Beta (Hetzner Cloud EU x86)
+# Threat Model — Single-Host Capped Beta (Local Ubuntu x86_64 Server)
 
 > **Honest Classification:** This deployment is an **operator-run, single-host capped beta**.
 > It is **NOT** decentralized. Security is bounded by explicit caps, offline governance/guardian

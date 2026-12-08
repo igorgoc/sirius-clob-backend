@@ -44,6 +44,7 @@ cluster/validator_cluster_multisig.json
 cluster/node*/validator_key.json
 cluster/node*/data/
 
-# Local operator personal cheat sheet (never committed)
+# Local operator personal cheat sheet & rehearsal logs (never committed)
 MY_SERVER_COMMANDS.md
+rehearsal_report_*.txt
 

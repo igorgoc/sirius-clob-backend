@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # =============================================================================
-# One-Command Hetzner Ubuntu Server Setup (Single-Host Capped Beta)
+# One-Command Ubuntu Server Setup (Single-Host Capped Beta)
 # =============================================================================
-# Run once on a fresh Ubuntu 22.04 / 24.04 x86_64 Hetzner Cloud VPS:
+# Run once on a fresh Ubuntu 22.04 / 24.04 x86_64 server:
 #   sudo bash scripts/setup_server.sh
 #
 # What this script does automatically:
@@ -35,7 +35,7 @@ fi
 
 ARCH="$(uname -m)"
 if [ "$ARCH" != "x86_64" ]; then
-  echo -e "${RED}STOP: Expected x86_64 server, detected $ARCH. Please use a Hetzner x86 plan (CX22 or larger), not ARM.${NC}"
+  echo -e "${RED}STOP: Expected x86_64 server, detected $ARCH. Please use an x86_64 machine (not ARM).${NC}"
   exit 1
 fi
 
@@ -253,7 +253,7 @@ chmod 644 /etc/cron.d/sirius-backup
 # Build Docker image if Dockerfile is present
 if [ -f "$APP_DIR/Dockerfile" ]; then
   echo "Building Docker image (sirius-clob-backend:latest)..."
-  (cd "$APP_DIR" && docker compose -f docker-compose.hetzner.yml build --quiet) || true
+  (cd "$APP_DIR" && docker compose -f docker-compose.prod.yml build --quiet) || true
 fi
 
 # -----------------------------------------------------------------------------

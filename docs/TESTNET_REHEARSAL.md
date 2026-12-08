@@ -127,7 +127,7 @@ BRIDGE_TELEGRAM_BOT_TOKEN=<TOKEN> BRIDGE_TELEGRAM_CHAT_ID=<CHAT_ID> node scripts
 
 ## 14-Day Soak Checklist (Before Mainnet Launch)
 
-Run the testnet stack continuously on the target Hetzner CX22 x86 VPS for **14 consecutive days**.
+Run the testnet stack continuously on your target Ubuntu 24.04 x86_64 server (`sirius-server`) for **14 consecutive days**.
 
 ### Daily Checks (5 min/day)
 - [ ] **Uptime & Health:** UptimeRobot shows 100% (or only planned maintenance) on `GET /api/clob/health`; healthchecks.io dead-man's-switch has zero missed pings.

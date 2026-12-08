@@ -1,6 +1,6 @@
 # Design Note: Upgrading to Multi-Host Remote Signers (Post-Beta)
 
-This note outlines how to upgrade from `BRIDGE_MODE=single_host_capped` (single Hetzner VPS) to
+This note outlines how to upgrade from `BRIDGE_MODE=single_host_capped` (single Ubuntu x86_64 server) to
 independent multi-host signing **with zero smart-contract changes** (the deployed `SiriusBridgeVault`
 already verifies 3-of-5 EIP-712 signatures on-chain).
 
@@ -22,6 +22,6 @@ already verifies 3-of-5 EIP-712 signatures on-chain).
 | Criterion | Encrypted Keystore Files (`AES-256-GCM + scrypt`) | Cloud KMS / HSM (AWS KMS, GCP Cloud KMS, Azure Key Vault) |
 | :--- | :--- | :--- |
 | **Private key extraction** | Key exists in signer process RAM after boot unlock (root on that host can dump RAM). | Raw private key **never leaves the HSM**; host only sends digest and receives secp256k1 signature. |
-| **Operational complexity** | Low — works on any VPS (Hetzner, OVH, bare metal), easy offline backup. | Medium — requires IAM/VPC policies, cloud-specific SDK (`@aws-sdk/client-kms`), DER→(r,s,v) secp256k1 conversion, and vendor lock-in. |
+| **Operational complexity** | Low — works on any Ubuntu x86_64 server or bare-metal machine, easy offline backup. | Medium — requires IAM/VPC policies, cloud-specific SDK (`@aws-sdk/client-kms`), DER→(r,s,v) secp256k1 conversion, and vendor lock-in. |
 | **Cost** | €0 extra (included in VPS). | ~$1/key/month + per-signature API fees. |
 | **Recommended path** | Use encrypted keystore files during single-host capped beta (with strict caps + offline Safe/Guardian). | Adopt Cloud KMS (or dedicated YubiHSM / AWS Nitro Enclaves) for at least 3 of the 5 remote signers before raising Mainnet caps significantly. |

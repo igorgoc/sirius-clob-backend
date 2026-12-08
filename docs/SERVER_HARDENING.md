@@ -1,35 +1,35 @@
-# Hetzner Cloud VPS Hardening & Operations Guide (Single-Host Capped Beta)
+# Ubuntu x86_64 Server Hardening & Operations Guide (Single-Host Capped Beta)
 
 ## 1. Server Sizing & Architecture
-- **Plan:** Hetzner Cloud EU (Falkenstein / Nuremberg / Helsinki), **x86_64** (NOT ARM, to avoid native build issues with `better-sqlite3` and WASM tooling).
-- **Minimum plan:** **CX22 (2 vCPU, 4 GB RAM, 40 GB NVMe)** — benchmarked full stack (API + relayer + 3 executors + SQLite under stress tests) peaked at **463 MB RSS** and **112.7% CPU (1.13 vCPU)**, leaving >55% RAM headroom and >40% CPU headroom including OS + Docker + reverse proxy.
+- **Host:** Dedicated **Ubuntu 24.04 LTS x86_64** machine (Lenovo ThinkPad T440: Intel i5-4300U, 8 GB RAM, 233 GB SSD, wired Ethernet, dual built-in UPS batteries capped at 75–80% — **NOT ARM**, to avoid native build issues with `better-sqlite3` and WASM tooling).
+- **Minimum requirement:** **2 vCPU, 4 GB RAM, 40 GB SSD** — benchmarked full stack (API + relayer + 3 executors + SQLite under stress tests) peaked at **463 MB RSS** and **1.13 vCPU**, leaving ample RAM and CPU headroom including OS + Docker + tunnel.
 - **Trust model:** Single-operator capped beta. Safety comes from strict caps, offline key separation, and external alert-only monitoring — **not** decentralization.
 
 ## 2. Account Security (Do First)
-- Enable **hardware FIDO2/WebAuthn or TOTP 2FA** on both your **Hetzner Cloud** account and your **Cloudflare** account.
-- **Hetzner snapshots/backups are NOT your disaster recovery plan:** snapshots live in the same Hetzner account. If your Hetzner account is compromised, locked, or suspended, you lose both the VPS and its snapshots. Use the nightly off-provider encrypted backup to Cloudflare R2 or Backblaze B2 (Section 6).
+- Enable **hardware FIDO2/WebAuthn or TOTP 2FA** on your **Cloudflare**, **Tailscale**, and **GitHub** accounts.
+- **Local SSD backups are NOT your disaster recovery plan:** if the laptop SSD fails or is stolen, local copies are lost too. Use nightly off-site `age` public-key encrypted backups to **Cloudflare R2** (Section 6).
 
 ## 3. OS & Network Hardening Checklist
 1. **SSH Keys Only:**
-   - Edit `/etc/ssh/sshd_config`:
+   - `/etc/ssh/sshd_config.d/99-sirius-hardening.conf`:
      ```
      PermitRootLogin no
      PasswordAuthentication no
-     ChallengeResponseAuthentication no
+     KbdInteractiveAuthentication no
      PubkeyAuthentication yes
      AuthenticationMethods publickey
+     AllowUsers igor
      ```
    - `sudo systemctl reload ssh`
-2. **Hetzner Cloud Firewall (Layer 1 — Network Edge):**
-   - Inbound TCP `443`: allow **ONLY** official Cloudflare IPv4/IPv6 CIDR ranges (`https://www.cloudflare.com/ips/`).
-   - Inbound TCP `22`: allow **ONLY** your operator static IP / VPN IP.
-   - All other inbound ports (including `8088`, `5051–5053`): **DENY**.
-3. **Host Firewall `ufw` (Layer 2 — Defense in Depth):**
+2. **Zero Open Router Ports (Outbound Tunnels Only):**
+   - **Private SSH:** via **Tailscale** (`tailscale0`) only — blocked on home LAN and public internet.
+   - **Public HTTPS API:** via **Cloudflare Tunnel (`cloudflared`)** on Mainnet (or **Tailscale Funnel** on Testnet) forwarding to `127.0.0.1:8088`.
+   - Zero inbound port forwarding on the home router.
+3. **Host Firewall `ufw`:**
    ```bash
    sudo ufw default deny incoming
    sudo ufw default allow outgoing
-   sudo ufw allow from <YOUR_OPERATOR_IP> to any port 22 proto tcp
-   # Allow 443 from Cloudflare ranges only (scripted from cloudflare.com/ips-v4 & ips-v6)
+   sudo ufw allow in on tailscale0 to any port 22 proto tcp comment "Tailscale SSH only"
    sudo ufw enable
    ```
 4. **Intrusion Prevention (`fail2ban`):**
@@ -96,7 +96,7 @@ age-keygen -y backup-identity.agekey > backup_age_recipients.txt
   2. Encrypted validator keystores (`validator_key.enc` ONLY — never plaintext keys or passphrases).
   3. Deployment manifests (`contracts/bsc-bridge/deployments/*.json`).
   4. Non-secret environment template (`env.template`).
-- **Schedule:** Nightly at `02:30 UTC` via systemd timer / root cron, uploaded via `rclone` to **Cloudflare R2** or **Backblaze B2** (different provider/account from Hetzner).
+- **Schedule:** Nightly at `03:15 UTC` via `/etc/cron.d/sirius-backup`, uploaded via `rclone` to **Cloudflare R2** (`r2:sirius-clob-backups`, off-site from the local server).
 - **Retention:** Keep **30 daily** backups + **6 monthly** backups using R2/B2 lifecycle rules (enable object lock / versioning on the bucket so a compromised VPS R2 write token cannot delete old backups!).
 
 ### Automated Restore Self-Test
@@ -108,7 +108,7 @@ Run locally or in CI with zero production impact:
 
 ### 3am Disaster Recovery Restore Procedure
 1. **Pause first if compromise is suspected:** Use your offline Guardian hardware/phone wallet to call `SiriusBridgeVault.pause()` (see `docs/INCIDENT_RUNBOOK.md`).
-2. **Provision a clean x86_64 EU VPS** (Hetzner CX22 or alternative provider if Hetzner account is unavailable) and apply Section 3 firewall/SSH hardening.
+2. **Prepare a clean Ubuntu 24.04 x86_64 machine** (spare laptop or fresh x86 server) and apply Section 3 firewall/SSH hardening.
 3. **Fetch the latest `.tar.gz.age` backup** from R2/B2 to a trusted machine holding your offline `backup-identity.agekey`.
 4. **Verify & extract:**
    ```bash
@@ -121,7 +121,7 @@ Run locally or in CI with zero production impact:
    - Recreate `/etc/sirius-clob/api.env` from `env.template` and `/etc/sirius-clob/secrets/node*_keystore_pass` (`chmod 600`).
 6. **Start & verify:**
    ```bash
-   docker compose -f docker-compose.hetzner.yml up -d
+   docker compose -f docker-compose.prod.yml up -d
    curl -fsS http://127.0.0.1:8088/api/clob/health
    ```
 7. **Unpause** via Safe multisig (`UNPAUSER_ROLE`) only after confirming reserves and health match on-chain state.

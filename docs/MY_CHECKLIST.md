@@ -6,8 +6,8 @@
 ---
 
 ## 1. Turn On 2FA (5 min)
-- **Netcup CCP** (`customercontrolpanel.de`) → **Master Data / Security** → enable **2FA** (Authenticator app). Also enable 2FA in **Netcup SCP** (`servercontrolpanel.de`) if prompted separately.
 - **Cloudflare** (`dash.cloudflare.com`) → top-right profile → **My Profile** → **Authentication** → enable **2FA**.
+- **Tailscale** (`login.tailscale.com`) → enable **2FA** on your identity provider (Google/GitHub/Apple).
 - **Check it worked:** Log out and log back in; both ask for a 6-digit code / key tap.
 
 ## 2. Create Your Telegram Alert Bot (3 min)
@@ -31,26 +31,18 @@
 - *(Tip)* In bucket **Settings**, enable a 30-day retention / lifecycle rule.
 - **Check it worked:** Bucket appears in R2 list and token is scoped to that single bucket.
 
-## 5. Rent Your Netcup Server & Firewall (5 min)
-- **Netcup** (`netcup.com`) → order **`VPS 500 G12.5`** (2 AMD EPYC x86 vCores, 4 GB RAM, 64 GB SSD — **NOT** `VPS 500 ARM G12.5`):
-  - Location: **Nuremberg** or **Vienna** (EU), with **1 IPv4 address**
-  - Billing: switch to **monthly** if you prefer not to lock into 12 months right away
-- Open **Netcup Server Control Panel (SCP)** (`servercontrolpanel.de`) → select your VPS:
-  - **Images:** install **Ubuntu 24.04 LTS** (minimal/standard) and add your laptop's SSH public key (`~/.ssh/id_ed25519.pub`) — or on first login run `ssh-copy-id root@<SERVER_IP>` so SSH works without a password.
-  - **Network → Firewall** (Layer 1 — optional if you prefer managing rules in `ufw`, recommended for extra defense):
-    - Inbound **TCP 22 (SSH)**: Source = **Your home/VPN IP only** (`<YOUR_IP>/32`)
-    - Inbound **TCP 443 (HTTPS)**: Source = **Cloudflare IPv4/IPv6 ranges only** (`cloudflare.com/ips`)
-    - Default inbound policy: **Drop / Reject** all other ports.
-- **Check it worked:** `ssh root@<SERVER_IP>` logs in with zero password prompt.
+## 5. Prepare Your Local Ubuntu Server (`sirius-server`)
+- Dedicated **Lenovo ThinkPad T440** (x86_64, 8 GB RAM, 233 GB SSD, wired Ethernet) running **Ubuntu 24.04 LTS Server**:
+  - Ed25519 key-only SSH (`PermitRootLogin no`, `PasswordAuthentication no`, `AllowUsers igor`).
+  - `ufw` firewall locked to **Tailscale-only SSH** (`22/tcp on tailscale0`, zero open router ports).
+  - Lid-close sleep disabled + dual battery 75–80% charge cap for 24/7 operation.
+  - Docker Engine + Compose, `fail2ban`, `unattended-upgrades`, `age v1.4.0`, `rclone`, `tailscale`, `cloudflared` installed.
+- **Check it worked:** `ssh sirius-server` connects cleanly over Tailscale while LAN port 22 is blocked.
 
-## 6. Run the One-Command Server Setup (5 min)
-- On your new Netcup server, clone this repo and run:
-  ```bash
-  sudo bash scripts/setup_server.sh
-  ```
-- Answer the plain-language prompts (paste your `age1...` PUBLIC key, Telegram token/chat ID, and your chosen caps).
-- **Check it worked:** The script ends with **`ALL CHECKS PASSED!`** (all green `[OK]`).
-- Then run `bash scripts/status.sh --test-telegram` and confirm your phone buzzes with a Telegram test alert.
+## 6. Public HTTPS Tunnel (`cloudflared` / Tailscale Funnel)
+- **Testnet:** `sudo tailscale funnel --bg 8088` (free permanent URL: `https://sirius-server.tail4843ae.ts.net`).
+- **Mainnet:** Register a domain in Cloudflare Registrar and link **Cloudflare Tunnel (`cloudflared`)** (`https://api.<your-domain>` → `http://127.0.0.1:8088`) for DDoS protection and zero open router ports.
+- **Check it worked:** `curl -s https://<your-api-url>/api/clob/health` returns `{"ok":true,"status":"ok",...}`.
 
 ## 7. Create Your Mainnet Safe Multisig & Guardian Wallet (10 min — Before Mainnet Only)
 - **Guardian wallet (pause-only):** A dedicated hardware wallet or phone wallet with ~0.02 BNB for emergency gas. Keep its address (`0x...`) — **never** put its private key on the server.
@@ -63,7 +55,7 @@
 - **Check it worked:** Trigger GitHub Actions → **External Bridge Watchtower** → **Run workflow** → healthchecks.io turns green.
 
 ## 9. Run the Automated Testnet Rehearsal + Phone Pause Drill (10 min)
-- **Where to run this:** Run it **on your Netcup server** inside `/opt/sirius-clob` (`cd /opt/sirius-clob`). Because Step 6 already installed Docker on the server, the scripts automatically run inside a clean Node 20 Docker container — you do **not** need to install Node.js or any tools by hand. *(You can also run the same commands on your Mac/Linux laptop if you prefer; the scripts install their own tools automatically.)*
+- **Where to run this:** Run it **on your local Ubuntu server (`sirius-server`)** inside `/opt/sirius-clob` (or on your MacBook Air). The scripts automatically install dependencies or use Docker.
 1. **Create a throwaway testnet wallet** (never used with real money):
    ```bash
    bash scripts/make_testnet_wallet.sh
@@ -93,19 +85,15 @@
 
 ---
 
-## If Your Home IP Changes and You Can't SSH In (3 min)
-1. Find your new home IP by opening **`https://ifconfig.me`** in your browser.
-2. **Update Netcup Firewall (Layer 1, if enabled):**
-   - Log into **Netcup SCP** (`servercontrolpanel.de`) → select your VPS → **Network → Firewall** → edit the **TCP 22 (SSH)** rule → replace the old IP with `<NEW_IP>/32` → **Save**.
-3. **Update `ufw` via Netcup VNC Web Console (Layer 2):**
-   - In **Netcup SCP** → select your VPS → click **Screen** (browser VNC console) to open a terminal directly in your browser.
-   - Log in with your root/sudo user and run:
-     ```bash
-     sudo ufw allow from <NEW_IP> to any port 22 proto tcp comment "Operator SSH"
-     sudo ufw status numbered
-     sudo ufw delete <OLD_RULE_NUMBER>
-     ```
-4. **Check it worked:** From your laptop terminal, run `ssh root@<SERVER_IP>` — it should connect immediately.
+## If You Ever Can't SSH In Over Tailscale (1 min)
+1. Because `sirius-server` is your local ThinkPad, simply **open the laptop lid** and log in directly on its physical keyboard (`igor` + your password).
+2. Check network & Tailscale status:
+   ```bash
+   ip -brief addr
+   tailscale status
+   sudo ufw status numbered
+   ```
+3. Verify the Ethernet cable is firmly plugged in and Tailscale is connected (`sudo tailscale up`).
 
 ---
 

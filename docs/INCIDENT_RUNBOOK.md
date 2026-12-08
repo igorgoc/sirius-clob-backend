@@ -69,8 +69,8 @@ If you want to contain risk without staying paused for 48 hours, execute from th
 
 ## 6. Rebuild the VPS from `age` Backups
 1. Ensure vault is paused (Section 2) before touching keys if compromise is suspected.
-2. Follow the **3am Disaster Recovery Restore Procedure** in [docs/HETZNER_HARDENING.md](HETZNER_HARDENING.md) Section 6:
-   - Provision fresh Hetzner x86 CX22 (or alternate EU x86 VPS) + apply firewall/SSH hardening.
+2. Follow the **3am Disaster Recovery Restore Procedure** in [docs/SERVER_HARDENING.md](SERVER_HARDENING.md) Section 6:
+   - Prepare a clean Ubuntu 24.04 x86_64 server + apply firewall/SSH hardening.
    - Fetch latest `.tar.gz.age` from R2/B2, verify with `./scripts/test_backup_restore.sh <archive> <offline.agekey>`, decrypt, and restore `clob.db` + `validator_key.enc` files.
    - If VPS root was compromised, **rotate ALL validator keys, `BSC_BRIDGE_RELAYER_PK`, and `SIRIUS_BRIDGE_HOT_FLOAT_PK`** before unpausing!
 
