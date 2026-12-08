@@ -1002,11 +1002,12 @@ function createTempDb() {
       assert.ok(eventNames.includes(expected), `Missing governance alert for ${expected}`);
     }
 
-    // Legacy pre-Timelock bscTestnet.json (missing abiVersion: 2 / timelockAddress) MUST NOT be loaded by getActiveBridgeConfig()
+    // Valid abiVersion-4 bscTestnet.json with timelockAddress MUST be loaded cleanly by getActiveBridgeConfig()
     const liveCfg = bridge.getActiveBridgeConfig();
-    if (!process.env.BSC_TESTNET_VAULT_ADDRESS) {
-      assert.strictEqual(liveCfg.vaultAddress, '', 'Legacy bscTestnet.json without abiVersion=2/timelockAddress must be ignored');
-    }
+    assert.ok(/^0x[0-9a-fA-F]{40}$/.test(liveCfg.vaultAddress), 'abiVersion-4 bscTestnet.json vaultAddress must be loaded');
+    assert.ok(/^0x[0-9a-fA-F]{40}$/.test(liveCfg.timelockAddress), 'abiVersion-4 bscTestnet.json timelockAddress must be loaded');
+    assert.strictEqual(liveCfg.contractsDeployed, true, 'abiVersion-4 bscTestnet.json must report contractsDeployed=true');
+    assert.strictEqual(liveCfg.ready, true, 'abiVersion-4 bscTestnet.json must report ready=true');
 
     // Second poll at same latestBlock MUST NOT duplicate alerts (cursor persisted at 510)
     const r2 = await watchtower.pollGovernanceEvents({

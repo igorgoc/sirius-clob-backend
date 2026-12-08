@@ -1,15 +1,20 @@
 {
+  "abiVersion": 4,
   "network": "bscTestnet",
   "chainId": 97,
   "siriusAddressPrefix": "V",
-  "vaultAddress": "0x232583a83B7863C8128661Ba9F436f9BA7eF7914",
-  "factoryAddress": "0x379FF7f062a65829287fFbAAD73e9134EdCc0319",
+  "timelockAddress": "0x8D06a6D31B625FD143deE45179e21B7E324EB9a0",
+  "timelockMinDelay": 300,
+  "vaultAddress": "0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3",
+  "factoryAddress": "0xE71D982122d597842aA8Bee924de26250DbA8132",
   "usdtAddress": "0x337610d27c682E347C9cD60BD4b3b107C9d34dDd",
-  "admin": "0x2a35e52f92a5B573ebC8f704C08d86eb66525365",
-  "guardian": "0x2a35e52f92a5B573ebC8f704C08d86eb66525365",
+  "admin": "0x08CD369545363c550cB099e0873c3B96A413343a",
+  "unpauser": "0x08CD369545363c550cB099e0873c3B96A413343a",
+  "riskReducer": "0x08CD369545363c550cB099e0873c3B96A413343a",
+  "guardian": "0xc2be0f77ff7688437e276ab52f91d830185e5b83",
   "validators": [
-    "0x2a35e52f92a5B573ebC8f704C08d86eb66525365"
+    "0x08CD369545363c550cB099e0873c3B96A413343a"
   ],
   "threshold": 1,
-  "deployedAt": "2026-12-03T21:23:49.321Z"
+  "deployedAt": "2026-12-08T19:59:15.851Z"
 }
