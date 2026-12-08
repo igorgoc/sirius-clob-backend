@@ -29,7 +29,10 @@ jobs:
         with:
           node-version: '20'
           cache: 'npm'
-          cache-dependency-path: contracts/bsc-bridge/package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            contracts/bsc-bridge/package-lock.json
+      - run: npm ci
       - working-directory: contracts/bsc-bridge
         run: npm ci
       - working-directory: contracts/bsc-bridge
