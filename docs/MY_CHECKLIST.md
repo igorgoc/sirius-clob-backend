@@ -85,6 +85,47 @@
 
 ---
 
+## 10. Live Testnet Vault Phone Pause Drill (`0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3`)
+Before starting your 14-day soak (and before Mainnet), prove you can **freeze the live bridge from your phone in under 2 minutes**:
+
+- **Live Testnet Vault v4:** `0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3`
+- **Your Phone Guardian (`GUARDIAN_ROLE`):** `0xc2be0f77ff7688437e276ab52f91d830185e5b83` (ensure `>= 0.01 tBNB` on BSC Testnet)
+
+1. Start the interactive pause drill helper on `sirius-server` (or your MacBook):
+   ```bash
+   cd /opt/sirius-clob
+   node scripts/pause_drill.js \
+     --network bscTestnet \
+     --vault 0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3
+   ```
+2. Start a stopwatch on your phone.
+3. Open BSC Testnet BscScan on your phone:
+   `https://testnet.bscscan.com/address/0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3#writeContract`
+4. Tap **Connect to Web3** → connect your Guardian wallet (`0xc2be...5b83` on **BNB Smart Chain Testnet**).
+5. Expand **`pause()`** → tap **Write** → confirm in MetaMask.
+6. Stop the stopwatch when `pause_drill.js` reports `PAUSED` (**Pass target: < 120 seconds**).
+7. Verify the API reports paused (`curl -s https://sirius-server.tail4843ae.ts.net/api/bridge/info | grep paused`) and that a small test deposit/withdrawal is blocked.
+8. **Unpause after the drill** using the rehearsal `UNPAUSER_ROLE` key (`~/.sirius-testnet-rehearsal.key`) and verify `paused() == false`:
+   ```bash
+   node -e '
+     const fs = require("fs");
+     const { ethers } = require("./contracts/bsc-bridge/node_modules/ethers");
+     (async () => {
+       const p = new ethers.JsonRpcProvider("https://data-seed-prebsc-1-s1.bnbchain.org:8545/");
+       const pk = fs.readFileSync(process.env.HOME + "/.sirius-testnet-rehearsal.key", "utf8").trim();
+       const w = new ethers.Wallet(pk.startsWith("0x") ? pk : "0x" + pk, p);
+       const v = new ethers.Contract("0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3", ["function unpause() external", "function paused() view returns (bool)"], w);
+       const tx = await v.unpause();
+       console.log("unpause tx:", tx.hash);
+       await tx.wait(1);
+       console.log("paused():", await v.paused());
+     })();
+   '
+   ```
+9. Record your stopwatch time in `docs/SOAK_14DAY_LOG_TEMPLATE.md` and run the **14-day Testnet Soak** (`docs/TESTNET_2OF3_SOAK_GUIDE.md`).
+
+---
+
 ## If You Ever Can't SSH In Over Tailscale (1 min)
 1. Because `sirius-server` is your local ThinkPad, simply **open the laptop lid** and log in directly on its physical keyboard (`igor` + your password).
 2. Check network & Tailscale status:
