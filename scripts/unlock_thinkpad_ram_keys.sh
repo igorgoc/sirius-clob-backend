@@ -190,7 +190,12 @@ if [ -f "$SEALED_FILE" ]; then
     exit 1
   fi
   echo "Unlocking $SEALED_FILE into RAM-only tmpfs ($RAM_DIR)..."
-  DECRYPTED="$(age -d "$SEALED_FILE")"
+  TMP_UNLOCK="$RAM_DIR/.unlock_tmp"
+  umask 077
+  rm -f "$TMP_UNLOCK"
+  age -d -o "$TMP_UNLOCK" "$SEALED_FILE"
+  DECRYPTED="$(cat "$TMP_UNLOCK")"
+  rm -f "$TMP_UNLOCK"
   write_ram_files_from_env_text "$DECRYPTED"
   unset DECRYPTED
 else
