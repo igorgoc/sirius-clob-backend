@@ -25,7 +25,7 @@ services:
       SIRIUS_NETWORK: mainnet
       SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node1_keystore_pass
     volumes:
-      - ./secrets/node1:/app/cluster/node1:ro
+      - ./secrets/node1/validator_key.enc:/app/cluster/node1/validator_key.enc:ro
       - ./data/node1:/app/cluster/node1/data:rw
     secrets:
       - node1_keystore_pass
@@ -45,7 +45,7 @@ services:
       SIRIUS_NETWORK: mainnet
       SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node2_keystore_pass
     volumes:
-      - ./secrets/node2:/app/cluster/node2:ro
+      - ./secrets/node2/validator_key.enc:/app/cluster/node2/validator_key.enc:ro
       - ./data/node2:/app/cluster/node2/data:rw
     secrets:
       - node2_keystore_pass
@@ -65,7 +65,7 @@ services:
       SIRIUS_NETWORK: mainnet
       SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node3_keystore_pass
     volumes:
-      - ./secrets/node3:/app/cluster/node3:ro
+      - ./secrets/node3/validator_key.enc:/app/cluster/node3/validator_key.enc:ro
       - ./data/node3:/app/cluster/node3/data:rw
     secrets:
       - node3_keystore_pass

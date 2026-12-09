@@ -20,7 +20,7 @@ services:
       SIRIUS_NETWORK: testnet2
       SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node1_keystore_pass
     volumes:
-      - ./soak-secrets/node1:/app/cluster/node1:ro
+      - ./soak-secrets/node1/validator_key.enc:/app/cluster/node1/validator_key.enc:ro
       - ./soak-data/node1:/app/cluster/node1/data:rw
     secrets:
       - node1_keystore_pass
@@ -40,7 +40,7 @@ services:
       SIRIUS_NETWORK: testnet2
       SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node2_keystore_pass
     volumes:
-      - ./soak-secrets/node2:/app/cluster/node2:ro
+      - ./soak-secrets/node2/validator_key.enc:/app/cluster/node2/validator_key.enc:ro
       - ./soak-data/node2:/app/cluster/node2/data:rw
     secrets:
       - node2_keystore_pass
@@ -60,7 +60,7 @@ services:
       SIRIUS_NETWORK: testnet2
       SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node3_keystore_pass
     volumes:
-      - ./soak-secrets/node3:/app/cluster/node3:ro
+      - ./soak-secrets/node3/validator_key.enc:/app/cluster/node3/validator_key.enc:ro
       - ./soak-data/node3:/app/cluster/node3/data:rw
     secrets:
       - node3_keystore_pass
