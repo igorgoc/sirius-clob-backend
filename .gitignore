@@ -48,3 +48,7 @@ cluster/node*/data/
 MY_SERVER_COMMANDS.md
 rehearsal_report_*.txt
 
+
+# 2-of-3 Testnet soak runtime data & encrypted keystores
+soak-data/
+soak-secrets/
