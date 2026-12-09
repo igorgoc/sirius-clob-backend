@@ -32,6 +32,10 @@ SECRET_FILES=(
   bsc_bridge_validator_1_pk
   bsc_bridge_validator_2_pk
   bsc_bridge_validator_3_pk
+  bsc_signer_auth_token_api
+  bsc_signer_auth_token_1
+  bsc_signer_auth_token_2
+  bsc_signer_auth_token_3
   node1_keystore_pass
   node2_keystore_pass
   node3_keystore_pass
@@ -77,10 +81,13 @@ prompt_secret() {
 
 secret_owner_uid() {
   case "$1" in
-    node1_keystore_pass) echo "1001" ;;
-    node2_keystore_pass) echo "1002" ;;
-    node3_keystore_pass) echo "1003" ;;
-    *)                   echo "1004" ;; # clob-api hot keys
+    node1_keystore_pass)        echo "1001" ;;
+    node2_keystore_pass)        echo "1002" ;;
+    node3_keystore_pass)        echo "1003" ;;
+    bsc_bridge_validator_1_pk|bsc_signer_auth_token_1) echo "1011" ;;
+    bsc_bridge_validator_2_pk|bsc_signer_auth_token_2) echo "1012" ;;
+    bsc_bridge_validator_3_pk|bsc_signer_auth_token_3) echo "1013" ;;
+    *)                          echo "1004" ;; # clob-api hot keys & auth token
   esac
 }
 
@@ -119,6 +126,15 @@ write_ram_files_from_env_text() {
       NODE3_KEYSTORE_PASS=*)          write_secret_file "node3_keystore_pass"          "${line#NODE3_KEYSTORE_PASS=}" ;;
     esac
   done <<< "$content"
+
+  # Auto-generate an ephemeral 256-bit RAM-only auth token for clob-api <-> bsc-signer-1..3
+  local signer_tok
+  signer_tok="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  write_secret_file "bsc_signer_auth_token_api" "$signer_tok"
+  write_secret_file "bsc_signer_auth_token_1"   "$signer_tok"
+  write_secret_file "bsc_signer_auth_token_2"   "$signer_tok"
+  write_secret_file "bsc_signer_auth_token_3"   "$signer_tok"
+  unset signer_tok
 }
 
 if [ "$MODE" = "status" ]; then

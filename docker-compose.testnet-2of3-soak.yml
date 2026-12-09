@@ -1,11 +1,9 @@
 # Mainnet-Shaped 2-of-3 Soak Stack on BSC Testnet + Sirius Testnet 2
-# Mirrors docker-compose.prod.yml (3 separate non-root signer containers with
-# separate encrypted keystores + Docker secrets from RAM-only tmpfs + restart: "no"),
-# pointed at the live Testnet Vault v4 (0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3).
-#
-# Do NOT start until you have rotated the Testnet Vault to 2-of-3 via:
-#   node contracts/bsc-bridge/scripts/testnet_rotate_to_2of3_timelock.js --rotate
-# See docs/TESTNET_2OF3_SOAK_GUIDE.md for exact start, verify, reboot recovery, and rollback steps.
+# Mirrors docker-compose.prod.yml:
+#   - signer-1..3 (UIDs 1001..1003): Sirius L1 gRPC/WASM executors with encrypted keystores
+#   - bsc-signer-1..3 (UIDs 1011..1013): Isolated BSC EVM bridge signers (1 validator key each;
+#     independently verify Sirius L1 burn finality before signing)
+#   - clob-api (UID 1004): ZERO BSC EVM validator keys mounted; fans out to bsc-signer-1..3
 
 services:
   signer-1:
@@ -68,6 +66,87 @@ services:
     networks: [soak-internal]
     restart: "no"
 
+  bsc-signer-1:
+    image: sirius-clob-backend:latest
+    user: "1011:1011"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node", "dashboard/bsc_evm_signer_daemon.js", "7001"]
+    env_file:
+      - /etc/sirius-clob/testnet2-soak.env
+    environment:
+      NODE_ENV: production
+      SIRIUS_NETWORK: testnet2
+      BSC_SIGNER_NODE_NAME: bsc-signer-1
+      BSC_SIGNER_PORT: "7001"
+      SIRIUS_SIGNER_RPC_URL: https://api-2.testnet2.xpxsirius.io
+      BSC_SIGNER_PK_FILE: /run/secrets/bsc_bridge_validator_1_pk
+      BSC_SIGNER_AUTH_TOKEN_FILE: /run/secrets/bsc_signer_auth_token_1
+      BSC_SIGNER_DB_PATH: /app/signer-data/signer.db
+    volumes:
+      - ./soak-data/bsc-signer-1:/app/signer-data:rw
+    secrets:
+      - bsc_bridge_validator_1_pk
+      - bsc_signer_auth_token_1
+    tmpfs: ["/tmp"]
+    networks: [soak-internal]
+    restart: "no"
+
+  bsc-signer-2:
+    image: sirius-clob-backend:latest
+    user: "1012:1012"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node", "dashboard/bsc_evm_signer_daemon.js", "7002"]
+    env_file:
+      - /etc/sirius-clob/testnet2-soak.env
+    environment:
+      NODE_ENV: production
+      SIRIUS_NETWORK: testnet2
+      BSC_SIGNER_NODE_NAME: bsc-signer-2
+      BSC_SIGNER_PORT: "7002"
+      SIRIUS_SIGNER_RPC_URL: https://api-1.testnet2.xpxsirius.io
+      BSC_SIGNER_PK_FILE: /run/secrets/bsc_bridge_validator_2_pk
+      BSC_SIGNER_AUTH_TOKEN_FILE: /run/secrets/bsc_signer_auth_token_2
+      BSC_SIGNER_DB_PATH: /app/signer-data/signer.db
+    volumes:
+      - ./soak-data/bsc-signer-2:/app/signer-data:rw
+    secrets:
+      - bsc_bridge_validator_2_pk
+      - bsc_signer_auth_token_2
+    tmpfs: ["/tmp"]
+    networks: [soak-internal]
+    restart: "no"
+
+  bsc-signer-3:
+    image: sirius-clob-backend:latest
+    user: "1013:1013"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node", "dashboard/bsc_evm_signer_daemon.js", "7003"]
+    env_file:
+      - /etc/sirius-clob/testnet2-soak.env
+    environment:
+      NODE_ENV: production
+      SIRIUS_NETWORK: testnet2
+      BSC_SIGNER_NODE_NAME: bsc-signer-3
+      BSC_SIGNER_PORT: "7003"
+      SIRIUS_SIGNER_RPC_URL: https://api-2.testnet2.xpxsirius.io
+      BSC_SIGNER_PK_FILE: /run/secrets/bsc_bridge_validator_3_pk
+      BSC_SIGNER_AUTH_TOKEN_FILE: /run/secrets/bsc_signer_auth_token_3
+      BSC_SIGNER_DB_PATH: /app/signer-data/signer.db
+    volumes:
+      - ./soak-data/bsc-signer-3:/app/signer-data:rw
+    secrets:
+      - bsc_bridge_validator_3_pk
+      - bsc_signer_auth_token_3
+    tmpfs: ["/tmp"]
+    networks: [soak-internal]
+    restart: "no"
+
   clob-api:
     image: sirius-clob-backend:latest
     user: "1004:1004"
@@ -86,15 +165,12 @@ services:
       BRIDGE_WATCHTOWER_AUTO_PAUSE: "false"
       BSC_BRIDGE_RELAYER_PK_FILE: /run/secrets/bsc_bridge_relayer_pk
       SIRIUS_BRIDGE_HOT_FLOAT_PK_FILE: /run/secrets/sirius_bridge_hot_float_pk
-      BSC_BRIDGE_VALIDATOR_1_PK_FILE: /run/secrets/bsc_bridge_validator_1_pk
-      BSC_BRIDGE_VALIDATOR_2_PK_FILE: /run/secrets/bsc_bridge_validator_2_pk
-      BSC_BRIDGE_VALIDATOR_3_PK_FILE: /run/secrets/bsc_bridge_validator_3_pk
+      BSC_SIGNER_ENDPOINTS: http://bsc-signer-1:7001,http://bsc-signer-2:7002,http://bsc-signer-3:7003
+      BSC_SIGNER_AUTH_TOKEN_FILE: /run/secrets/bsc_signer_auth_token_api
     secrets:
       - bsc_bridge_relayer_pk
       - sirius_bridge_hot_float_pk
-      - bsc_bridge_validator_1_pk
-      - bsc_bridge_validator_2_pk
-      - bsc_bridge_validator_3_pk
+      - bsc_signer_auth_token_api
     ports:
       - "127.0.0.1:8088:8088"
     volumes:
@@ -104,6 +180,9 @@ services:
       - signer-1
       - signer-2
       - signer-3
+      - bsc-signer-1
+      - bsc-signer-2
+      - bsc-signer-3
     networks: [soak-internal]
     restart: "no"
 
@@ -124,6 +203,14 @@ secrets:
     file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_bridge_validator_2_pk
   bsc_bridge_validator_3_pk:
     file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_bridge_validator_3_pk
+  bsc_signer_auth_token_api:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_signer_auth_token_api
+  bsc_signer_auth_token_1:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_signer_auth_token_1
+  bsc_signer_auth_token_2:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_signer_auth_token_2
+  bsc_signer_auth_token_3:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_signer_auth_token_3
 
 networks:
   soak-internal:
