@@ -6,9 +6,10 @@
 ---
 
 ## 1. Turn On 2FA (5 min)
+- **GitHub** (`github.com/settings/security`) → enable **2FA** (authenticator app or hardware key; print recovery codes offline) + enable **Branch Protection on `main`** (block force-push/deletion and require CI checks `backend-tests`, `bridge-contracts`, `solidity-security`). Your server deploys directly from GitHub, so protecting GitHub protects your server!
 - **Cloudflare** (`dash.cloudflare.com`) → top-right profile → **My Profile** → **Authentication** → enable **2FA**.
 - **Tailscale** (`login.tailscale.com`) → enable **2FA** on your identity provider (Google/GitHub/Apple).
-- **Check it worked:** Log out and log back in; both ask for a 6-digit code / key tap.
+- **Check it worked:** Log out and log back in; all three ask for a 6-digit code / key tap.
 
 ## 2. Create Your Telegram Alert Bot (3 min)
 - Open Telegram → search **`@BotFather`** → send `/newbot` → choose a name → copy the **Bot Token**.

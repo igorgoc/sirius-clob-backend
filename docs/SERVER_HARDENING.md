@@ -125,3 +125,23 @@ Run locally or in CI with zero production impact:
    curl -fsS http://127.0.0.1:8088/api/clob/health
    ```
 7. **Unpause** via Safe multisig (`UNPAUSER_ROLE`) only after confirming reserves and health match on-chain state.
+
+---
+
+## 9. Protecting Your GitHub Account & `main` Branch (Supply-Chain Defense)
+
+Because `sirius-server` pulls and builds production images from `github.com/igorgoc/sirius-clob-backend` (and Cloudflare Workers deploys `web-wallet-exchange` directly from GitHub `main`), a compromised GitHub account equals code execution on your server and wallet UI.
+
+1. **Mandatory 2FA on GitHub:**
+   - Enable **TOTP authenticator app or hardware security key (YubiKey/Passkey)** in GitHub → **Settings → Password and authentication**.
+   - Print your GitHub recovery codes offline (with your `age` backup key); **never** store them on `sirius-server`.
+2. **Branch Protection on `main`** (GitHub Repo → **Settings → Branches → Add branch protection rule** for `main` on both `sirius-clob-backend` and `web-wallet-exchange`):
+   - **Block force pushes** and **block branch deletions**.
+   - **Require status checks to pass before merging** (and require branches to be up to date):
+     - `backend-tests`
+     - `bridge-contracts`
+     - `solidity-security` (Foundry fuzz/invariants + Slither `--fail-medium`)
+   - *(Recommended)* Require a pull request before merging to `main` (even for solo work, so you review the exact diff on GitHub before merging).
+3. **Human-in-the-Loop Server Deploy (`scripts/update_sirius.sh`):**
+   - `scripts/update_sirius.sh` fetches `origin/main`, prints the **exact list of new commits and changed files**, and requires you to type `yes` before pulling, rebuilding, or restarting containers (use `--yes` only in tested automation).
+   - Never grant `sirius-server` write/push SSH keys to GitHub — the server only needs read-only `git fetch`/`git pull`.

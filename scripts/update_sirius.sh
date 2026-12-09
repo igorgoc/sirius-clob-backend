@@ -14,8 +14,9 @@
 #   4. Verifies `/api/clob/health` returns ok=true; auto-warns with rollback cmd on failure.
 #
 # Usage:
-#   sudo bash scripts/update_sirius.sh                          # Update default compose stack
+#   sudo bash scripts/update_sirius.sh                          # Update default compose stack (shows diff + requires "yes")
 #   sudo SIRIUS_COMPOSE_FILE=/opt/sirius-clob/docker-compose.testnet-2of3-soak.yml bash scripts/update_sirius.sh
+#   sudo bash scripts/update_sirius.sh --yes                    # Non-interactive (tested automation ONLY)
 #   sudo bash scripts/update_sirius.sh --rollback               # Instant rollback to previous image
 # ==============================================================================
 set -euo pipefail
@@ -29,11 +30,13 @@ ROLLBACK_IMAGE="sirius-clob-backend:rollback"
 HEALTH_URL="${SIRIUS_HEALTH_URL:-http://127.0.0.1:8088/api/clob/health}"
 
 MODE="update"
+AUTO_YES=false
 for arg in "$@"; do
   case "$arg" in
     --rollback) MODE="rollback" ;;
+    --yes) AUTO_YES=true ;;
     -h|--help)
-      sed -n '2,23p' "$0"
+      sed -n '2,24p' "$0"
       exit 0
       ;;
     *)
@@ -97,13 +100,36 @@ fi
 # Default: UPDATE mode
 require_ram_unlocked
 
-echo "=== 1. Pulling latest code ($BRANCH) in $REPO_DIR ==="
+echo "=== 1. Fetching latest code ($BRANCH) in $REPO_DIR ==="
 cd "$REPO_DIR"
 PREV_SHA="$(git rev-parse --short HEAD)"
 git fetch origin "$BRANCH"
+REMOTE_SHA="$(git rev-parse --short "origin/$BRANCH")"
+
+echo ""
+echo "=== New commits ($PREV_SHA..origin/$BRANCH) ==="
+COMMITS="$(git log --oneline "HEAD..origin/$BRANCH")"
+if [ -z "$COMMITS" ]; then
+  echo "(Already up to date at $PREV_SHA)"
+else
+  echo "$COMMITS"
+  echo ""
+  echo "=== Files changed ($PREV_SHA..origin/$BRANCH) ==="
+  git diff --stat "HEAD..origin/$BRANCH"
+fi
+echo ""
+
+if [ "$AUTO_YES" != true ]; then
+  read -r -p 'Type "yes" to pull, rebuild, and restart the bridge stack (anything else aborts): ' CONFIRM
+  if [ "$CONFIRM" != "yes" ]; then
+    echo "[ABORTED] No changes pulled, built, or restarted."
+    exit 1
+  fi
+fi
+
 git pull --ff-only origin "$BRANCH"
 NEW_SHA="$(git rev-parse --short HEAD)"
-echo "Git: $PREV_SHA -> $NEW_SHA"
+echo "Git: $PREV_SHA -> $NEW_SHA ($REMOTE_SHA)"
 
 echo "=== 2. Tagging current image as $ROLLBACK_IMAGE ==="
 if docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
