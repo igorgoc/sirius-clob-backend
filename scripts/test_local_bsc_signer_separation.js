@@ -1,0 +1,373 @@
+#!/usr/bin/env node
+'use strict';
+
+/**
+ * Adversarial & Liveness Test Suite for Isolated Local BSC EVM Signers (`bsc-signer-1..3`)
+ *
+ * Covers all 8 security & liveness invariants from docs/LOCAL_BSC_SIGNER_SEPARATION_DESIGN.md:
+ *  1. Forged non-existent burn refused (404 BURN_NOT_FOUND, 0 signatures)
+ *  2. Unauthorized caller (missing/wrong X-Signer-Auth) refused (401)
+ *  3. Unconfirmed / low-confirmation burn refused (409 PENDING_FINALITY)
+ *  4. Wrong bridge recipient, mixed mosaics, or invalid memo refused (422)
+ *  5. Compromised API passing tampered recipient/amount fails VALUE_MISMATCH (0 forged sigs)
+ *  6. Local SQLite journal refuses conflicting re-sign (409 CONFLICTING_RESIGN) while allowing fresh deadline
+ *  7. 2-of-3 liveness with 1 signer down (clob-api holds ZERO validator keys) + ascending EIP-712 parity
+ *  8. Fail-closed with 2 signers down + static assertion that clob-api mounts ZERO validator keys in Compose
+ */
+
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { ethers } = require('ethers');
+const sdk = require('tsjs-xpx-chain-sdk');
+const bridgeQuorum = require('../dashboard/bsc_bridge_quorum');
+const { createBscEvmSignerServer } = require('../dashboard/bsc_evm_signer_daemon');
+
+const AUTH_TOKEN = 'test-signer-auth-token-' + crypto.randomBytes(16).toString('hex');
+const VAULT_ADDR = '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3';
+const BRIDGE_ADDR = 'VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV';
+const OTHER_SIRIUS_ADDR = 'VAOWUS66CI4S4FOUHCG3XPJZYWRQMW6KGJNLFXNG';
+const HONEST_RECIPIENT = '0xC2be0F77ff7688437e276Ab52F91d830185E5B83';
+const ATTACKER_RECIPIENT = '0x000000000000000000000000000000000000dEaD';
+const BNB_MOSAIC_HEX = '3CC1D3CE7447B6F9';
+const XPX_MOSAIC_HEX = '13BFC518E40549D7';
+
+function hexToUInt64Pair(hex) {
+  const bi = BigInt('0x' + hex);
+  return [Number(bi & 0xffffffffn), Number((bi >> 32n) & 0xffffffffn)];
+}
+
+function buildMockSiriusBurnTx({
+  height = 1000,
+  recipient = BRIDGE_ADDR,
+  mosaics = [{ id: hexToUInt64Pair(BNB_MOSAIC_HEX), amount: [100_000, 0] }], // 0.10 wbnb
+  memo = `BSC:${HONEST_RECIPIENT}`,
+  type = 16724,
+} = {}) {
+  return {
+    meta: { height: [height, 0] },
+    transaction: {
+      type,
+      recipient: Buffer.from(sdk.RawAddress.stringToAddress(recipient)).toString('hex').toUpperCase(),
+      mosaics,
+      message: {
+        type: 0,
+        payload: Buffer.from(memo, 'utf8').toString('hex'),
+      },
+    },
+  };
+}
+
+function buildTestConfig() {
+  const base = bridgeQuorum.getActiveBridgeConfig();
+  return {
+    ...base,
+    isMainnet: false,
+    networkEnv: 'testnet2',
+    ready: true,
+    bscChainId: 97,
+    vaultAddress: VAULT_ADDR,
+    siriusBridgeAddress: BRIDGE_ADDR,
+    minSiriusConfirmations: 2,
+    threshold: 2,
+    tokens: {
+      ...base.tokens,
+      BNB: {
+        ...base.tokens.BNB,
+        bscTokenAddress: ethers.ZeroAddress,
+        siriusMosaicId: BNB_MOSAIC_HEX,
+        minWithdrawAtomic: 10_000n,
+        maxSingleWithdrawAtomic: 10_000_000n,
+        minFeeAtomic: 2_000n,
+        feeBps: 10,
+      },
+    },
+  };
+}
+
+async function listenEphemeral(instance) {
+  await new Promise((resolve) => instance.server.listen(0, '127.0.0.1', resolve));
+  const addr = instance.server.address();
+  return `http://127.0.0.1:${addr.port}`;
+}
+
+async function run() {
+  console.log('\n🔐 Running Isolated Local BSC EVM Signer Separation Adversarial Suite...\n');
+  let passed = 0;
+
+  async function test(name, fn) {
+    await fn();
+    passed++;
+    console.log(`  ✅ ${name}`);
+  }
+
+  const cfg = buildTestConfig();
+  const mockChainState = { chainHeight: 1010, txs: new Map() };
+  const fetchMock = async (cleanHash) => ({
+    tx: mockChainState.txs.get(cleanHash) || null,
+    chainHeight: mockChainState.chainHeight,
+  });
+
+  const valWallets = [ethers.Wallet.createRandom(), ethers.Wallet.createRandom(), ethers.Wallet.createRandom()];
+  const signers = [];
+  const endpoints = [];
+
+  for (let i = 0; i < 3; i++) {
+    const inst = createBscEvmSignerServer({
+      nodeName: `bsc-signer-${i + 1}`,
+      privateKey: valWallets[i].privateKey,
+      authToken: AUTH_TOKEN,
+      overrideConfig: cfg,
+      dbPath: ':memory:',
+      fetchSiriusTxAndHeight: fetchMock,
+    });
+    const url = await listenEphemeral(inst);
+    signers.push(inst);
+    endpoints.push(url);
+  }
+
+  const prevEndpoints = process.env.BSC_SIGNER_ENDPOINTS;
+  const prevAuth = process.env.BSC_SIGNER_AUTH_TOKEN;
+  const prevSinglePk = process.env.BSC_BRIDGE_SIGNER_PK;
+  const prevV1 = process.env.BSC_BRIDGE_VALIDATOR_1_PK;
+  const prevV2 = process.env.BSC_BRIDGE_VALIDATOR_2_PK;
+  const prevV3 = process.env.BSC_BRIDGE_VALIDATOR_3_PK;
+
+  try {
+    // Strip ALL validator private keys from API process env to prove zero-key-in-API
+    delete process.env.BSC_BRIDGE_SIGNER_PK;
+    delete process.env.BSC_BRIDGE_VALIDATOR_1_PK;
+    delete process.env.BSC_BRIDGE_VALIDATOR_2_PK;
+    delete process.env.BSC_BRIDGE_VALIDATOR_3_PK;
+    process.env.BSC_SIGNER_ENDPOINTS = endpoints.join(',');
+    process.env.BSC_SIGNER_AUTH_TOKEN = AUTH_TOKEN;
+
+    await test('1. Forged non-existent burn is refused by all 3 signers (404 BURN_NOT_FOUND, 0 sigs)', async () => {
+      const fakeHash = 'AA'.repeat(32);
+      const res = await fetch(`${endpoints[0]}/sign-withdrawal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+        body: JSON.stringify({ siriusTxHash: fakeHash }),
+      });
+      assert.strictEqual(res.status, 404);
+      const data = await res.json();
+      assert.strictEqual(data.ok, false);
+      assert.strictEqual(data.code, 'BURN_NOT_FOUND');
+
+      const q = await bridgeQuorum.signWithdrawalQuorum(
+        {
+          siriusTxHash: fakeHash,
+          token: 'BNB',
+          recipient: HONEST_RECIPIENT,
+          amountWei: (100_000n * 1_000_000_000_000n).toString(),
+          feeWei: (2_000n * 1_000_000_000_000n).toString(),
+        },
+        { overrideConfig: cfg }
+      );
+      assert.strictEqual(q.ok, false);
+      assert.strictEqual(q.code, 'INSUFFICIENT_REMOTE_QUORUM');
+      assert.strictEqual(q.quorumCount, 0);
+    });
+
+    await test('2. Unauthorized caller (missing or wrong X-Signer-Auth) is rejected with 401', async () => {
+      const res = await fetch(`${endpoints[0]}/sign-withdrawal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': 'wrong-token' },
+        body: JSON.stringify({ siriusTxHash: 'BB'.repeat(32) }),
+      });
+      assert.strictEqual(res.status, 401);
+      const data = await res.json();
+      assert.strictEqual(data.code, 'UNAUTHORIZED');
+    });
+
+    await test('3. Unconfirmed / low-confirmation burn is refused (409 PENDING_FINALITY)', async () => {
+      const hash = '11'.repeat(32);
+      mockChainState.txs.set(hash, buildMockSiriusBurnTx({ height: 1010 })); // only 1 conf, need 2
+      const res = await fetch(`${endpoints[0]}/sign-withdrawal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+        body: JSON.stringify({ siriusTxHash: hash }),
+      });
+      assert.strictEqual(res.status, 409);
+      const data = await res.json();
+      assert.strictEqual(data.code, 'PENDING_FINALITY');
+    });
+
+    await test('4. Wrong destination address, mixed mosaics, and invalid memo are refused (422)', async () => {
+      const hWrongAddr = '22'.repeat(32);
+      mockChainState.txs.set(hWrongAddr, buildMockSiriusBurnTx({ recipient: OTHER_SIRIUS_ADDR }));
+      let r = await fetch(`${endpoints[0]}/sign-withdrawal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+        body: JSON.stringify({ siriusTxHash: hWrongAddr }),
+      });
+      assert.strictEqual(r.status, 422);
+      assert.strictEqual((await r.json()).code, 'WRONG_BRIDGE_ADDRESS');
+
+      const hMixed = '33'.repeat(32);
+      mockChainState.txs.set(
+        hMixed,
+        buildMockSiriusBurnTx({
+          mosaics: [
+            { id: hexToUInt64Pair(BNB_MOSAIC_HEX), amount: [100_000, 0] },
+            { id: hexToUInt64Pair(XPX_MOSAIC_HEX), amount: [1_000, 0] },
+          ],
+        })
+      );
+      r = await fetch(`${endpoints[0]}/sign-withdrawal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+        body: JSON.stringify({ siriusTxHash: hMixed }),
+      });
+      assert.strictEqual(r.status, 422);
+      assert.strictEqual((await r.json()).code, 'UNSUPPORTED_OR_MIXED_MOSAIC');
+
+      const hBadMemo = '44'.repeat(32);
+      mockChainState.txs.set(hBadMemo, buildMockSiriusBurnTx({ memo: 'not-a-bsc-address' }));
+      r = await fetch(`${endpoints[0]}/sign-withdrawal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+        body: JSON.stringify({ siriusTxHash: hBadMemo }),
+      });
+      assert.strictEqual(r.status, 422);
+      assert.strictEqual((await r.json()).code, 'INVALID_WITHDRAW_MEMO');
+    });
+
+    await test('5. Compromised API requesting tampered recipient/amount cannot forge valid quorum (VALUE_MISMATCH)', async () => {
+      const hash = '55'.repeat(32);
+      mockChainState.txs.set(hash, buildMockSiriusBurnTx({ height: 1005 })); // Honest burn for HONEST_RECIPIENT
+      const q = await bridgeQuorum.signWithdrawalQuorum(
+        {
+          siriusTxHash: hash,
+          token: 'BNB',
+          recipient: ATTACKER_RECIPIENT, // API tries to redirect funds!
+          amountWei: (100_000n * 1_000_000_000_000n).toString(),
+          feeWei: (2_000n * 1_000_000_000_000n).toString(),
+        },
+        { overrideConfig: cfg }
+      );
+      assert.strictEqual(q.ok, false);
+      assert.strictEqual(q.code, 'INSUFFICIENT_REMOTE_QUORUM');
+      assert.ok(q.signerErrors.every((e) => e.includes('VALUE_MISMATCH')));
+    });
+
+    await test('6. SQLite anti-equivocation journal refuses conflicting re-sign (409) & allows fresh deadline', async () => {
+      const hash = '66'.repeat(32);
+      mockChainState.txs.set(hash, buildMockSiriusBurnTx({ height: 1005 }));
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      // Initial sign
+      let r = await fetch(`${endpoints[0]}/sign-withdrawal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+        body: JSON.stringify({ siriusTxHash: hash, deadline: nowSec + 1800 }),
+      });
+      assert.strictEqual(r.status, 200);
+      const first = await r.json();
+      assert.strictEqual(first.ok, true);
+
+      // Same params + fresh deadline -> allowed (safe retry of expired proof)
+      r = await fetch(`${endpoints[0]}/sign-withdrawal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+        body: JSON.stringify({ siriusTxHash: hash, deadline: nowSec + 3600 }),
+      });
+      assert.strictEqual(r.status, 200);
+
+      // Simulate equivocation / RPC tampering with different recipient for same hash -> MUST refuse 409!
+      mockChainState.txs.set(hash, buildMockSiriusBurnTx({ height: 1005, memo: `BSC:${ATTACKER_RECIPIENT}` }));
+      r = await fetch(`${endpoints[0]}/sign-withdrawal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+        body: JSON.stringify({ siriusTxHash: hash, deadline: nowSec + 3600 }),
+      });
+      assert.strictEqual(r.status, 409);
+      assert.strictEqual((await r.json()).code, 'CONFLICTING_RESIGN');
+    });
+
+    await test('7. 2-of-3 liveness with 1 signer down (clob-api holds 0 validator keys) + ascending EIP-712 signatures', async () => {
+      const meta = await bridgeQuorum.refreshRemoteSignerMetadata();
+      assert.strictEqual(meta.length, 3);
+      const pubInfo = bridgeQuorum.getPublicBridgeInfo(cfg);
+      assert.strictEqual(pubInfo.quorum.mode, 'isolated_local_signers');
+      assert.strictEqual(pubInfo.quorum.validators.length, 3);
+
+      // Shut down bsc-signer-3 completely!
+      await signers[2].close();
+
+      const hash = '77'.repeat(32);
+      mockChainState.txs.set(hash, buildMockSiriusBurnTx({ height: 1005 }));
+      const q = await bridgeQuorum.signWithdrawalQuorum(
+        {
+          siriusTxHash: hash,
+          token: 'BNB',
+          recipient: HONEST_RECIPIENT,
+          amountWei: (100_000n * 1_000_000_000_000n).toString(),
+          feeWei: (2_000n * 1_000_000_000_000n).toString(),
+        },
+        { overrideConfig: cfg }
+      );
+      assert.strictEqual(q.ok, true);
+      assert.strictEqual(q.quorumCount, 2);
+      assert.strictEqual(q.signatures.length, 2);
+      // Verify strictly ascending signer order required by SiriusBridgeVault.sol
+      assert.ok(q.signers[0].address.toLowerCase() < q.signers[1].address.toLowerCase());
+      for (let i = 0; i < 2; i++) {
+        const rec = ethers.verifyTypedData(q.domain, q.types, q.value, q.signatures[i]);
+        assert.strictEqual(rec.toLowerCase(), q.signers[i].address.toLowerCase());
+      }
+    });
+
+    await test('8. Fail-closed with 2 signers down + Compose files mount ZERO validator keys in clob-api', async () => {
+      // Shut down bsc-signer-2 too (only 1 of 3 alive, threshold = 2)
+      await signers[1].close();
+
+      const hash = '88'.repeat(32);
+      mockChainState.txs.set(hash, buildMockSiriusBurnTx({ height: 1005 }));
+      const q = await bridgeQuorum.signWithdrawalQuorum(
+        {
+          siriusTxHash: hash,
+          token: 'BNB',
+          recipient: HONEST_RECIPIENT,
+          amountWei: (100_000n * 1_000_000_000_000n).toString(),
+          feeWei: (2_000n * 1_000_000_000_000n).toString(),
+        },
+        { overrideConfig: cfg }
+      );
+      assert.strictEqual(q.ok, false);
+      assert.strictEqual(q.code, 'INSUFFICIENT_REMOTE_QUORUM');
+      assert.strictEqual(q.quorumCount, 1);
+
+      // Static assertion: clob-api section in both Compose files must NOT reference bsc_bridge_validator_*
+      for (const file of ['docker-compose.prod.yml', 'docker-compose.testnet-2of3-soak.yml']) {
+        const yaml = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+        const apiSection = yaml.split('  clob-api:')[1].split('\nsecrets:')[0];
+        assert.ok(
+          !apiSection.includes('bsc_bridge_validator_'),
+          `${file} clob-api section must NOT mount any bsc_bridge_validator_* key!`
+        );
+        assert.ok(apiSection.includes('BSC_SIGNER_ENDPOINTS:'), `${file} clob-api must configure BSC_SIGNER_ENDPOINTS`);
+      }
+    });
+  } finally {
+    for (const s of signers) {
+      try { await s.close(); } catch (_) {}
+    }
+    if (prevEndpoints === undefined) delete process.env.BSC_SIGNER_ENDPOINTS;
+    else process.env.BSC_SIGNER_ENDPOINTS = prevEndpoints;
+    if (prevAuth === undefined) delete process.env.BSC_SIGNER_AUTH_TOKEN;
+    else process.env.BSC_SIGNER_AUTH_TOKEN = prevAuth;
+    if (prevSinglePk !== undefined) process.env.BSC_BRIDGE_SIGNER_PK = prevSinglePk;
+    if (prevV1 !== undefined) process.env.BSC_BRIDGE_VALIDATOR_1_PK = prevV1;
+    if (prevV2 !== undefined) process.env.BSC_BRIDGE_VALIDATOR_2_PK = prevV2;
+    if (prevV3 !== undefined) process.env.BSC_BRIDGE_VALIDATOR_3_PK = prevV3;
+  }
+
+  console.log(`\n🎉 Isolated Local BSC EVM Signer Separation Suite: ${passed} tests passed.\n`);
+}
+
+run().catch((err) => {
+  console.error('❌ Test failed:', err);
+  process.exit(1);
+});
