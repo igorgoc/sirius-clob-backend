@@ -1,0 +1,110 @@
+# Mainnet-Shaped 2-of-3 Soak Stack on BSC Testnet + Sirius Testnet 2
+# Mirrors docker-compose.prod.yml (3 separate non-root signer containers with
+# separate encrypted keystores + RAM-only tmpfs secrets), pointed at the live
+# Testnet Vault v4 (0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3).
+#
+# Do NOT start until you have rotated the Testnet Vault to 2-of-3 via:
+#   node contracts/bsc-bridge/scripts/testnet_rotate_to_2of3_timelock.js --rotate
+# See docs/TESTNET_2OF3_SOAK_GUIDE.md for exact start, verify, and rollback steps.
+
+services:
+  signer-1:
+    image: sirius-clob-backend:latest
+    user: "1001:1001"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node", "executor/grpc_vm_server.js", "5051", "node1"]
+    environment:
+      NODE_ENV: production
+      SIRIUS_NETWORK: testnet2
+      SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node1_keystore_pass
+    volumes:
+      - ./soak-secrets/node1:/app/cluster/node1:ro
+      - ./soak-data/node1:/app/cluster/node1/data:rw
+    secrets:
+      - node1_keystore_pass
+    tmpfs: ["/tmp"]
+    networks: [soak-internal]
+    restart: unless-stopped
+
+  signer-2:
+    image: sirius-clob-backend:latest
+    user: "1002:1002"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node", "executor/grpc_vm_server.js", "5052", "node2"]
+    environment:
+      NODE_ENV: production
+      SIRIUS_NETWORK: testnet2
+      SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node2_keystore_pass
+    volumes:
+      - ./soak-secrets/node2:/app/cluster/node2:ro
+      - ./soak-data/node2:/app/cluster/node2/data:rw
+    secrets:
+      - node2_keystore_pass
+    tmpfs: ["/tmp"]
+    networks: [soak-internal]
+    restart: unless-stopped
+
+  signer-3:
+    image: sirius-clob-backend:latest
+    user: "1003:1003"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node", "executor/grpc_vm_server.js", "5053", "node3"]
+    environment:
+      NODE_ENV: production
+      SIRIUS_NETWORK: testnet2
+      SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node3_keystore_pass
+    volumes:
+      - ./soak-secrets/node3:/app/cluster/node3:ro
+      - ./soak-data/node3:/app/cluster/node3/data:rw
+    secrets:
+      - node3_keystore_pass
+    tmpfs: ["/tmp"]
+    networks: [soak-internal]
+    restart: unless-stopped
+
+  clob-api:
+    image: sirius-clob-backend:latest
+    user: "1004:1004"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node", "dashboard/server.js"]
+    env_file:
+      - /etc/sirius-clob/testnet2-soak.env # Non-secret config only
+      - ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/hot_keys.env # RAM-only tmpfs: RELAYER_PK, HOT_FLOAT_PK, VALIDATOR_1/2/3_PK
+    environment:
+      NODE_ENV: production
+      PORT: "8088"
+      HOST: "0.0.0.0"
+      SIRIUS_NETWORK: testnet2
+      BRIDGE_MODE: single_host_capped
+      BRIDGE_WATCHTOWER_AUTO_PAUSE: "false"
+    ports:
+      - "127.0.0.1:8088:8088"
+    volumes:
+      - ./soak-data/sqlite:/app/cluster/db:rw
+    tmpfs: ["/tmp"]
+    depends_on:
+      - signer-1
+      - signer-2
+      - signer-3
+    networks: [soak-internal]
+    restart: unless-stopped
+
+secrets:
+  node1_keystore_pass:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/node1_keystore_pass
+  node2_keystore_pass:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/node2_keystore_pass
+  node3_keystore_pass:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/node3_keystore_pass
+
+networks:
+  soak-internal:
+    driver: bridge
