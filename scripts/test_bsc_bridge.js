@@ -1275,5 +1275,47 @@ function createTempDb() {
     assert.throws(() => clobApi.normalizeKey('not-a-valid-key'), /Invalid public key or address/);
   });
 
+  await test('25. Secret *_FILE loading reads Docker RAM secrets without env plaintext and fails closed when missing', async () => {
+    const relayer = require('../dashboard/bridge_relayer');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-secret-file-test-'));
+    const relayerFile = path.join(tmpDir, 'bsc_bridge_relayer_pk');
+    const hotFloatFile = path.join(tmpDir, 'sirius_bridge_hot_float_pk');
+    const fakeRelayerPk = '0x' + '11'.repeat(32);
+    const fakeHotFloatPk = '22'.repeat(32);
+    fs.writeFileSync(relayerFile, `${fakeRelayerPk}\n`, { mode: 0o600 });
+    fs.writeFileSync(hotFloatFile, `${fakeHotFloatPk}\n`, { mode: 0o600 });
+
+    const prevRelayerFile = process.env.BSC_BRIDGE_RELAYER_PK_FILE;
+    const prevRelayer = process.env.BSC_BRIDGE_RELAYER_PK;
+    const prevHotFile = process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK_FILE;
+    const prevHot = process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK;
+    try {
+      delete process.env.BSC_BRIDGE_RELAYER_PK;
+      delete process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK;
+      process.env.BSC_BRIDGE_RELAYER_PK_FILE = relayerFile;
+      process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK_FILE = hotFloatFile;
+
+      assert.strictEqual(bridge.readSecretEnv('BSC_BRIDGE_RELAYER_PK'), fakeRelayerPk);
+      assert.strictEqual(bridge.readSecretEnv('SIRIUS_BRIDGE_HOT_FLOAT_PK'), fakeHotFloatPk);
+      assert.strictEqual(relayer.getRelayerStatus().hasBscRelayerKey, true);
+
+      // Missing *_FILE MUST fail closed (never fall back to stale/plain env)
+      process.env.BSC_BRIDGE_RELAYER_PK = '0x' + '99'.repeat(32);
+      process.env.BSC_BRIDGE_RELAYER_PK_FILE = path.join(tmpDir, 'does_not_exist');
+      assert.strictEqual(bridge.readSecretEnv('BSC_BRIDGE_RELAYER_PK'), '');
+      assert.strictEqual(relayer.getRelayerStatus().hasBscRelayerKey, false);
+    } finally {
+      if (prevRelayerFile === undefined) delete process.env.BSC_BRIDGE_RELAYER_PK_FILE;
+      else process.env.BSC_BRIDGE_RELAYER_PK_FILE = prevRelayerFile;
+      if (prevRelayer === undefined) delete process.env.BSC_BRIDGE_RELAYER_PK;
+      else process.env.BSC_BRIDGE_RELAYER_PK = prevRelayer;
+      if (prevHotFile === undefined) delete process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK_FILE;
+      else process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK_FILE = prevHotFile;
+      if (prevHot === undefined) delete process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK;
+      else process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK = prevHot;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();
