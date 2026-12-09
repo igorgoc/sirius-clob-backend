@@ -78,7 +78,8 @@ services:
     security_opt: ["no-new-privileges:true"]
     command: ["node", "dashboard/server.js"]
     env_file:
-      - /etc/sirius-clob/api.env # Root-owned 0600 file OUTSIDE git; NEVER contains admin/unpauser/guardian PKs
+      - /etc/sirius-clob/api.env # Non-secret config ONLY (caps, RPCs, vault, alerts) — NO private keys on disk
+      - ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/hot_keys.env # RAM-only tmpfs (BSC_BRIDGE_RELAYER_PK, SIRIUS_BRIDGE_HOT_FLOAT_PK) loaded by scripts/unlock_thinkpad_ram_keys.sh
     environment:
       NODE_ENV: production
       PORT: "8088"
@@ -106,11 +107,11 @@ services:
 
 secrets:
   node1_keystore_pass:
-    file: /etc/sirius-clob/secrets/node1_keystore_pass
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/node1_keystore_pass
   node2_keystore_pass:
-    file: /etc/sirius-clob/secrets/node2_keystore_pass
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/node2_keystore_pass
   node3_keystore_pass:
-    file: /etc/sirius-clob/secrets/node3_keystore_pass
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/node3_keystore_pass
 
 networks:
   internal:
