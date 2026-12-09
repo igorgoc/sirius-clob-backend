@@ -1,0 +1,7 @@
+{
+  "filter_paths": "(node_modules|contracts/test|contracts/TestSafeMultisig.sol|test/foundry)",
+  "exclude_dependencies": true,
+  "solc_remaps": [
+    "@openzeppelin/=node_modules/@openzeppelin/"
+  ]
+}
