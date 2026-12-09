@@ -1,27 +1,41 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Sirius ThinkPad Option B — RAM-Only (tmpfs) Hot-Key & Keystore Unlock Script
+# Sirius ThinkPad Option B — RAM-Only (tmpfs) Docker Secrets Unlock Script
 # ==============================================================================
 # Keeps ALL hot bridge keys (BSC_BRIDGE_RELAYER_PK, SIRIUS_BRIDGE_HOT_FLOAT_PK,
-# validator signer PKs, and node1/2/3 keystore passphrases) strictly in RAM
-# tmpfs (/run/sirius-secrets) — NEVER plaintext on the SSD.
+# BSC_BRIDGE_SIGNER_PK, BSC_BRIDGE_VALIDATOR_{1,2,3}_PK, and node{1,2,3}
+# keystore passphrases) as separate chmod-600 files strictly in RAM tmpfs
+# (/run/sirius-secrets) — NEVER in env_file and NEVER in Docker config.v2.json.
 #
 # When power is cut or the ThinkPad reboots, /run/sirius-secrets is wiped
-# automatically. After reboot, SSH in via Tailscale and run this script once.
+# automatically and `restart: "no"` prevents bridge containers from starting
+# until you explicitly unlock and run `--up`.
 #
 # Usage:
 #   sudo bash scripts/unlock_thinkpad_ram_keys.sh --seal     # One-time: create encrypted /etc/sirius-clob/ram-keys.age
-#   sudo bash scripts/unlock_thinkpad_ram_keys.sh            # After reboot: prompt once, decrypt into RAM tmpfs
-#   sudo bash scripts/unlock_thinkpad_ram_keys.sh --up       # Unlock into RAM tmpfs + start docker-compose.prod.yml
-#   sudo bash scripts/unlock_thinkpad_ram_keys.sh --status   # Verify tmpfs mount, loaded files, and clean api.env
-#   sudo bash scripts/unlock_thinkpad_ram_keys.sh --lock     # Wipe & unmount /run/sirius-secrets immediately
+#   sudo bash scripts/unlock_thinkpad_ram_keys.sh            # After reboot: prompt once, decrypt into RAM tmpfs files
+#   sudo bash scripts/unlock_thinkpad_ram_keys.sh --up       # Unlock into RAM tmpfs + start compose stack
+#   sudo bash scripts/unlock_thinkpad_ram_keys.sh --status   # Verify tmpfs mount, loaded secrets, and zero-keys-on-disk
+#   sudo bash scripts/unlock_thinkpad_ram_keys.sh --lock     # Stop & remove containers + wipe & unmount /run/sirius-secrets
 # ==============================================================================
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RAM_DIR="${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}"
 SEALED_FILE="${SIRIUS_RAM_KEYS_AGE:-/etc/sirius-clob/ram-keys.age}"
-API_ENV_FILE="${SIRIUS_API_ENV:-/etc/sirius-clob/api.env}"
 COMPOSE_FILE="${SIRIUS_COMPOSE_FILE:-/opt/sirius-clob/docker-compose.prod.yml}"
+
+SECRET_FILES=(
+  bsc_bridge_relayer_pk
+  sirius_bridge_hot_float_pk
+  bsc_bridge_signer_pk
+  bsc_bridge_validator_1_pk
+  bsc_bridge_validator_2_pk
+  bsc_bridge_validator_3_pk
+  node1_keystore_pass
+  node2_keystore_pass
+  node3_keystore_pass
+)
 
 MODE="unlock"
 START_COMPOSE=false
@@ -33,7 +47,7 @@ for arg in "$@"; do
     --lock) MODE="lock" ;;
     --up) START_COMPOSE=true ;;
     -h|--help)
-      sed -n '2,22p' "$0"
+      sed -n '2,23p' "$0"
       exit 0
       ;;
     *)
@@ -52,16 +66,6 @@ ensure_tmpfs() {
   chmod 700 "$RAM_DIR"
 }
 
-check_api_env_clean() {
-  if [ -f "$API_ENV_FILE" ]; then
-    if grep -qE '^[[:space:]]*(BSC_BRIDGE_RELAYER_PK|SIRIUS_BRIDGE_HOT_FLOAT_PK|BSC_BRIDGE_SIGNER_PK|BSC_BRIDGE_VALIDATOR_[0-9]+_PK)=' "$API_ENV_FILE"; then
-      echo "[WARN] $API_ENV_FILE still contains plaintext private keys! Move them into $SEALED_FILE (--seal) and delete them from $API_ENV_FILE." >&2
-      return 1
-    fi
-  fi
-  return 0
-}
-
 prompt_secret() {
   local label="$1"
   local varname="$2"
@@ -71,31 +75,36 @@ prompt_secret() {
   printf -v "$varname" '%s' "$val"
 }
 
+write_secret_file() {
+  local name="$1"
+  local val="$2"
+  umask 077
+  printf '%s' "$val" > "$RAM_DIR/$name"
+  chmod 600 "$RAM_DIR/$name"
+}
+
 write_ram_files_from_env_text() {
   local content="$1"
   umask 077
-  : > "$RAM_DIR/hot_keys.env"
-  chmod 600 "$RAM_DIR/hot_keys.env"
+  # Ensure every expected secret file exists (empty if unused) so compose bind mounts never fail
+  for sf in "${SECRET_FILES[@]}"; do
+    : > "$RAM_DIR/$sf"
+    chmod 600 "$RAM_DIR/$sf"
+  done
 
   while IFS= read -r line || [ -n "$line" ]; do
     [ -z "$line" ] && continue
     case "$line" in
       \#*) continue ;;
-      NODE1_KEYSTORE_PASS=*)
-        printf '%s' "${line#NODE1_KEYSTORE_PASS=}" > "$RAM_DIR/node1_keystore_pass"
-        chmod 600 "$RAM_DIR/node1_keystore_pass"
-        ;;
-      NODE2_KEYSTORE_PASS=*)
-        printf '%s' "${line#NODE2_KEYSTORE_PASS=}" > "$RAM_DIR/node2_keystore_pass"
-        chmod 600 "$RAM_DIR/node2_keystore_pass"
-        ;;
-      NODE3_KEYSTORE_PASS=*)
-        printf '%s' "${line#NODE3_KEYSTORE_PASS=}" > "$RAM_DIR/node3_keystore_pass"
-        chmod 600 "$RAM_DIR/node3_keystore_pass"
-        ;;
-      *)
-        printf '%s\n' "$line" >> "$RAM_DIR/hot_keys.env"
-        ;;
+      BSC_BRIDGE_RELAYER_PK=*)        write_secret_file "bsc_bridge_relayer_pk"        "${line#BSC_BRIDGE_RELAYER_PK=}" ;;
+      SIRIUS_BRIDGE_HOT_FLOAT_PK=*)   write_secret_file "sirius_bridge_hot_float_pk"   "${line#SIRIUS_BRIDGE_HOT_FLOAT_PK=}" ;;
+      BSC_BRIDGE_SIGNER_PK=*)         write_secret_file "bsc_bridge_signer_pk"         "${line#BSC_BRIDGE_SIGNER_PK=}" ;;
+      BSC_BRIDGE_VALIDATOR_1_PK=*)    write_secret_file "bsc_bridge_validator_1_pk"    "${line#BSC_BRIDGE_VALIDATOR_1_PK=}" ;;
+      BSC_BRIDGE_VALIDATOR_2_PK=*)    write_secret_file "bsc_bridge_validator_2_pk"    "${line#BSC_BRIDGE_VALIDATOR_2_PK=}" ;;
+      BSC_BRIDGE_VALIDATOR_3_PK=*)    write_secret_file "bsc_bridge_validator_3_pk"    "${line#BSC_BRIDGE_VALIDATOR_3_PK=}" ;;
+      NODE1_KEYSTORE_PASS=*)          write_secret_file "node1_keystore_pass"          "${line#NODE1_KEYSTORE_PASS=}" ;;
+      NODE2_KEYSTORE_PASS=*)          write_secret_file "node2_keystore_pass"          "${line#NODE2_KEYSTORE_PASS=}" ;;
+      NODE3_KEYSTORE_PASS=*)          write_secret_file "node3_keystore_pass"          "${line#NODE3_KEYSTORE_PASS=}" ;;
     esac
   done <<< "$content"
 }
@@ -107,33 +116,34 @@ if [ "$MODE" = "status" ]; then
   echo "Filesystem : $FSTYPE"
   if [ "$FSTYPE" = "tmpfs" ]; then
     echo "RAM-only   : YES (wiped automatically on power-off/reboot)"
-    for f in hot_keys.env node1_keystore_pass node2_keystore_pass node3_keystore_pass; do
+    for f in "${SECRET_FILES[@]}"; do
       if [ -s "$RAM_DIR/$f" ]; then
         echo "  [LOADED] $f"
       else
         echo "  [EMPTY ] $f"
       fi
     done
-    if [ -s "$RAM_DIR/hot_keys.env" ]; then
-      echo "Loaded env keys (names only):"
-      grep -oE '^[A-Z0-9_]+' "$RAM_DIR/hot_keys.env" | sed 's/^/  - /'
-    fi
   else
     echo "RAM-only   : LOCKED (not mounted)"
   fi
-  if check_api_env_clean; then
-    echo "Disk check : OK (no bridge private keys in $API_ENV_FILE)"
+  echo ""
+  if [ -x "$SCRIPT_DIR/check_no_keys_on_disk.sh" ]; then
+    bash "$SCRIPT_DIR/check_no_keys_on_disk.sh" || true
   fi
   exit 0
 fi
 
 if [ "$MODE" = "lock" ]; then
+  if [ -f "$COMPOSE_FILE" ] && command -v docker >/dev/null 2>&1; then
+    echo "Stopping and removing bridge containers ($COMPOSE_FILE)..."
+    docker compose -f "$COMPOSE_FILE" down --remove-orphans || true
+  fi
   if findmnt -n "$RAM_DIR" >/dev/null 2>&1; then
     rm -rf "${RAM_DIR:?}/"*
     umount "$RAM_DIR"
-    echo "[OK] Wiped and unmounted $RAM_DIR from RAM."
+    echo "[OK] Stopped containers, wiped and unmounted $RAM_DIR from RAM."
   else
-    echo "[OK] $RAM_DIR is already unmounted."
+    echo "[OK] Containers stopped and $RAM_DIR is already unmounted."
   fi
   exit 0
 fi
@@ -149,12 +159,16 @@ if [ "$MODE" = "seal" ]; then
 
   echo "=== One-Time Seal: Encrypt Hot Keys + Keystore Passphrases ==="
   echo "Values are typed silently and NEVER written plaintext to disk."
+  echo "Use a strong master passphrase (at least 5 random Diceware words)."
   echo "Leave optional fields blank and press Enter to skip."
   echo ""
 
   prompt_secret "BSC_BRIDGE_RELAYER_PK (relayer gas wallet, 0x...)" RELAYER_PK
   prompt_secret "SIRIUS_BRIDGE_HOT_FLOAT_PK (Sirius capped hot-float wallet)" HOT_FLOAT_PK
   prompt_secret "BSC_BRIDGE_SIGNER_PK (optional single-signer key, or blank)" SIGNER_PK
+  prompt_secret "BSC_BRIDGE_VALIDATOR_1_PK (validator 1 EVM key, or blank)" VAL1_PK
+  prompt_secret "BSC_BRIDGE_VALIDATOR_2_PK (validator 2 EVM key, or blank)" VAL2_PK
+  prompt_secret "BSC_BRIDGE_VALIDATOR_3_PK (validator 3 EVM key, or blank)" VAL3_PK
   prompt_secret "NODE1_KEYSTORE_PASS (signer-1 keystore passphrase, or blank)" N1_PASS
   prompt_secret "NODE2_KEYSTORE_PASS (signer-2 keystore passphrase, or blank)" N2_PASS
   prompt_secret "NODE3_KEYSTORE_PASS (signer-3 keystore passphrase, or blank)" N3_PASS
@@ -165,19 +179,22 @@ if [ "$MODE" = "seal" ]; then
     [ -n "$RELAYER_PK" ] && echo "BSC_BRIDGE_RELAYER_PK=$RELAYER_PK"
     [ -n "$HOT_FLOAT_PK" ] && echo "SIRIUS_BRIDGE_HOT_FLOAT_PK=$HOT_FLOAT_PK"
     [ -n "$SIGNER_PK" ] && echo "BSC_BRIDGE_SIGNER_PK=$SIGNER_PK"
+    [ -n "$VAL1_PK" ] && echo "BSC_BRIDGE_VALIDATOR_1_PK=$VAL1_PK"
+    [ -n "$VAL2_PK" ] && echo "BSC_BRIDGE_VALIDATOR_2_PK=$VAL2_PK"
+    [ -n "$VAL3_PK" ] && echo "BSC_BRIDGE_VALIDATOR_3_PK=$VAL3_PK"
     [ -n "$N1_PASS" ] && echo "NODE1_KEYSTORE_PASS=$N1_PASS"
     [ -n "$N2_PASS" ] && echo "NODE2_KEYSTORE_PASS=$N2_PASS"
     [ -n "$N3_PASS" ] && echo "NODE3_KEYSTORE_PASS=$N3_PASS"
   } > "$TMP_PLAIN"
 
   echo ""
-  echo "Now choose ONE master unlock passphrase for $SEALED_FILE:"
+  echo "Now enter ONE strong master passphrase (5+ random words) for $SEALED_FILE:"
   age -p -o "$SEALED_FILE" "$TMP_PLAIN"
   chmod 600 "$SEALED_FILE"
   rm -f "$TMP_PLAIN"
   echo "[OK] Encrypted bundle written to $SEALED_FILE (chmod 600)."
-  echo "Next: remove any *_PK lines from $API_ENV_FILE, then test with:"
-  echo "  sudo bash $0"
+  echo "Next: verify zero plaintext keys on disk with:"
+  echo "  sudo bash $0 --status"
   exit 0
 fi
 
@@ -204,6 +221,9 @@ else
   prompt_secret "BSC_BRIDGE_RELAYER_PK" RELAYER_PK
   prompt_secret "SIRIUS_BRIDGE_HOT_FLOAT_PK" HOT_FLOAT_PK
   prompt_secret "BSC_BRIDGE_SIGNER_PK (optional, Enter to skip)" SIGNER_PK
+  prompt_secret "BSC_BRIDGE_VALIDATOR_1_PK (optional, Enter to skip)" VAL1_PK
+  prompt_secret "BSC_BRIDGE_VALIDATOR_2_PK (optional, Enter to skip)" VAL2_PK
+  prompt_secret "BSC_BRIDGE_VALIDATOR_3_PK (optional, Enter to skip)" VAL3_PK
   prompt_secret "NODE1_KEYSTORE_PASS (optional, Enter to skip)" N1_PASS
   prompt_secret "NODE2_KEYSTORE_PASS (optional, Enter to skip)" N2_PASS
   prompt_secret "NODE3_KEYSTORE_PASS (optional, Enter to skip)" N3_PASS
@@ -211,18 +231,20 @@ else
   [ -n "$RELAYER_PK" ] && BUF+="BSC_BRIDGE_RELAYER_PK=$RELAYER_PK"$'\n'
   [ -n "$HOT_FLOAT_PK" ] && BUF+="SIRIUS_BRIDGE_HOT_FLOAT_PK=$HOT_FLOAT_PK"$'\n'
   [ -n "$SIGNER_PK" ] && BUF+="BSC_BRIDGE_SIGNER_PK=$SIGNER_PK"$'\n'
+  [ -n "$VAL1_PK" ] && BUF+="BSC_BRIDGE_VALIDATOR_1_PK=$VAL1_PK"$'\n'
+  [ -n "$VAL2_PK" ] && BUF+="BSC_BRIDGE_VALIDATOR_2_PK=$VAL2_PK"$'\n'
+  [ -n "$VAL3_PK" ] && BUF+="BSC_BRIDGE_VALIDATOR_3_PK=$VAL3_PK"$'\n'
   [ -n "$N1_PASS" ] && BUF+="NODE1_KEYSTORE_PASS=$N1_PASS"$'\n'
   [ -n "$N2_PASS" ] && BUF+="NODE2_KEYSTORE_PASS=$N2_PASS"$'\n'
   [ -n "$N3_PASS" ] && BUF+="NODE3_KEYSTORE_PASS=$N3_PASS"$'\n'
   write_ram_files_from_env_text "$BUF"
-  unset BUF RELAYER_PK HOT_FLOAT_PK SIGNER_PK N1_PASS N2_PASS N3_PASS
+  unset BUF RELAYER_PK HOT_FLOAT_PK SIGNER_PK VAL1_PK VAL2_PK VAL3_PK N1_PASS N2_PASS N3_PASS
 fi
 
-check_api_env_clean || true
-echo "[OK] Secrets loaded into RAM-only tmpfs ($RAM_DIR)."
+echo "[OK] Separate secret files loaded into RAM-only tmpfs ($RAM_DIR)."
 
 if [ "$START_COMPOSE" = true ]; then
-  echo "Starting production stack ($COMPOSE_FILE)..."
+  echo "Starting bridge stack ($COMPOSE_FILE)..."
   SIRIUS_SECRETS_DIR="$RAM_DIR" docker compose -f "$COMPOSE_FILE" up -d
-  echo "[OK] Containers started."
+  echo "[OK] Containers started (restart: no; Docker metadata contains ZERO plaintext keys)."
 fi

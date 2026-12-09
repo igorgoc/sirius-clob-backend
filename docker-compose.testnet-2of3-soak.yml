@@ -1,11 +1,11 @@
 # Mainnet-Shaped 2-of-3 Soak Stack on BSC Testnet + Sirius Testnet 2
 # Mirrors docker-compose.prod.yml (3 separate non-root signer containers with
-# separate encrypted keystores + RAM-only tmpfs secrets), pointed at the live
-# Testnet Vault v4 (0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3).
+# separate encrypted keystores + Docker secrets from RAM-only tmpfs + restart: "no"),
+# pointed at the live Testnet Vault v4 (0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3).
 #
 # Do NOT start until you have rotated the Testnet Vault to 2-of-3 via:
 #   node contracts/bsc-bridge/scripts/testnet_rotate_to_2of3_timelock.js --rotate
-# See docs/TESTNET_2OF3_SOAK_GUIDE.md for exact start, verify, and rollback steps.
+# See docs/TESTNET_2OF3_SOAK_GUIDE.md for exact start, verify, reboot recovery, and rollback steps.
 
 services:
   signer-1:
@@ -26,7 +26,7 @@ services:
       - node1_keystore_pass
     tmpfs: ["/tmp"]
     networks: [soak-internal]
-    restart: unless-stopped
+    restart: "no"
 
   signer-2:
     image: sirius-clob-backend:latest
@@ -46,7 +46,7 @@ services:
       - node2_keystore_pass
     tmpfs: ["/tmp"]
     networks: [soak-internal]
-    restart: unless-stopped
+    restart: "no"
 
   signer-3:
     image: sirius-clob-backend:latest
@@ -66,7 +66,7 @@ services:
       - node3_keystore_pass
     tmpfs: ["/tmp"]
     networks: [soak-internal]
-    restart: unless-stopped
+    restart: "no"
 
   clob-api:
     image: sirius-clob-backend:latest
@@ -76,8 +76,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     command: ["node", "dashboard/server.js"]
     env_file:
-      - /etc/sirius-clob/testnet2-soak.env # Non-secret config only
-      - ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/hot_keys.env # RAM-only tmpfs: RELAYER_PK, HOT_FLOAT_PK, VALIDATOR_1/2/3_PK
+      - /etc/sirius-clob/testnet2-soak.env # Non-secret config ONLY — ZERO private keys
     environment:
       NODE_ENV: production
       PORT: "8088"
@@ -85,6 +84,17 @@ services:
       SIRIUS_NETWORK: testnet2
       BRIDGE_MODE: single_host_capped
       BRIDGE_WATCHTOWER_AUTO_PAUSE: "false"
+      BSC_BRIDGE_RELAYER_PK_FILE: /run/secrets/bsc_bridge_relayer_pk
+      SIRIUS_BRIDGE_HOT_FLOAT_PK_FILE: /run/secrets/sirius_bridge_hot_float_pk
+      BSC_BRIDGE_VALIDATOR_1_PK_FILE: /run/secrets/bsc_bridge_validator_1_pk
+      BSC_BRIDGE_VALIDATOR_2_PK_FILE: /run/secrets/bsc_bridge_validator_2_pk
+      BSC_BRIDGE_VALIDATOR_3_PK_FILE: /run/secrets/bsc_bridge_validator_3_pk
+    secrets:
+      - bsc_bridge_relayer_pk
+      - sirius_bridge_hot_float_pk
+      - bsc_bridge_validator_1_pk
+      - bsc_bridge_validator_2_pk
+      - bsc_bridge_validator_3_pk
     ports:
       - "127.0.0.1:8088:8088"
     volumes:
@@ -95,7 +105,7 @@ services:
       - signer-2
       - signer-3
     networks: [soak-internal]
-    restart: unless-stopped
+    restart: "no"
 
 secrets:
   node1_keystore_pass:
@@ -104,6 +114,16 @@ secrets:
     file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/node2_keystore_pass
   node3_keystore_pass:
     file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/node3_keystore_pass
+  bsc_bridge_relayer_pk:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_bridge_relayer_pk
+  sirius_bridge_hot_float_pk:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/sirius_bridge_hot_float_pk
+  bsc_bridge_validator_1_pk:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_bridge_validator_1_pk
+  bsc_bridge_validator_2_pk:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_bridge_validator_2_pk
+  bsc_bridge_validator_3_pk:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_bridge_validator_3_pk
 
 networks:
   soak-internal:
