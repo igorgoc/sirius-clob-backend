@@ -38,9 +38,13 @@ In `docker-compose.prod.yml`, **ALL** server-side hot secrets are split out of `
 | `/etc/sirius-clob/api.env` | SSD (`chmod 600`) | Yes — **non-secret config ONLY** (RPC URLs, Vault address, caps, Telegram). **NO** `*_PK` keys. |
 | `./secrets/node{1,2,3}/validator_key.enc` | SSD (`chmod 600`) | Yes — **AES-256-GCM + scrypt encrypted** validator keystores (useless without passphrases). |
 | `/etc/sirius-clob/ram-keys.age` | SSD (`chmod 600`) | Yes — **passphrase-encrypted (`age -p`)** bundle of hot keys + keystore passphrases. |
-| `/run/sirius-secrets/hot_keys.env` | **RAM `tmpfs` ONLY** (`4M`, `mode=0700`) | **NO — wiped instantly on power-off/reboot.** Holds `BSC_BRIDGE_RELAYER_PK`, `SIRIUS_BRIDGE_HOT_FLOAT_PK` (and optional `BSC_BRIDGE_SIGNER_PK`). |
+| `/run/sirius-secrets/bsc_bridge_*_pk`, `sirius_bridge_hot_float_pk` | **RAM `tmpfs` ONLY** (`4M`, `mode=0700`) | **NO — wiped instantly on power-off/reboot.** Mounted into `clob-api` as Docker Compose `secrets:` (`*_FILE=/run/secrets/...`) — **NEVER** via `env_file`, so `/var/lib/docker/containers/*/config.v2.json` contains **zero** plaintext keys. |
 | `/run/sirius-secrets/node{1,2,3}_keystore_pass` | **RAM `tmpfs` ONLY** (`4M`, `mode=0700`) | **NO — wiped instantly on power-off/reboot.** Mounted as Docker secrets into `signer-1..3` only. |
 | Gnosis Safe (2-of-3 HW), Guardian phone key, Sirius cold minting key, printed `age` backup key | **OFF THE SERVER** | Never stored on the ThinkPad at all. |
+
+> **Master Passphrase Strength Requirement:** Protect `/etc/sirius-clob/ram-keys.age` with **at least 5 random Diceware words** (≥ 64 bits of entropy, e.g., generated offline or in a password manager — never a reused password or dictionary phrase). Keep a backup copy offline (e.g., in your password manager or printed in your safe), never on the ThinkPad.
+
+> **Why `restart: "no"` Is Mandatory:** All bridge services in `docker-compose.prod.yml` and `docker-compose.testnet-2of3-soak.yml` use `restart: "no"` so Docker never tries to auto-start bridge containers after a reboot before you unlock `/run/sirius-secrets`. Running `--lock` also stops and removes the containers before unmounting `/run/sirius-secrets`.
 
 ---
 

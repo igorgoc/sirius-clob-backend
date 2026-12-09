@@ -27,8 +27,8 @@ curl -sf https://sirius-server.tail4843ae.ts.net/api/clob/health
 # 2. Container uptime & zero unexpected restarts
 ssh sirius-server "docker ps --format 'table {{.Names}}\t{{.Status}}' && free -h && df -h /"
 
-# 3. RAM-only secrets intact & zero plaintext keys on disk
-ssh sirius-server "sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --status"
+# 3. RAM-only secrets intact & zero plaintext keys on disk / Docker metadata
+ssh -t sirius-server "sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --status && sudo bash /opt/sirius-clob/scripts/check_no_keys_on_disk.sh"
 
 # 4. Nightly encrypted R2 backup exists for today
 ssh sirius-server "rclone ls r2:sirius-clob-backups | tail -n 3"

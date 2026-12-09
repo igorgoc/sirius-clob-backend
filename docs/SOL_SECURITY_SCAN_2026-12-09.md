@@ -24,7 +24,9 @@
 
 ## 2. Slither Findings & Triage
 
-To preserve **100% bit-for-bit identical Solidity bytecode and CREATE2 forwarder addresses** with the deployed Testnet Vault v4 (`0x1602...60f3`) and `DepositForwarderFactory` (`0xE71D...8132`), we do **not** alter `.sol` source files with inline comments. Instead, the 4 detectors that trigger exclusively on audited, intentional bridge mechanics (`arbitrary-send-eth`, `divide-before-multiply`, `incorrect-equality`, `unused-return`) are excluded in `contracts/bsc-bridge/slither.config.json`, while all remaining **98 Slither detectors** stay active with `--fail-medium` in CI:
+To preserve **100% bit-for-bit identical Solidity bytecode and CREATE2 forwarder addresses** with the deployed Testnet Vault v4 (`0x1602...60f3`) and `DepositForwarderFactory` (`0xE71D...8132`), we do **not** alter `.sol` source files with inline comments. Instead, the 4 detectors that trigger exclusively on audited, intentional bridge mechanics (`arbitrary-send-eth`, `divide-before-multiply`, `incorrect-equality`, `unused-return`) are excluded in `contracts/bsc-bridge/slither.config.json`, while all remaining **98 Slither detectors** stay active with `--fail-medium` in CI.
+
+> **Pre-Audit Freeze Note:** Before handing a frozen Mainnet build to an external auditor (when matching the deployed Testnet bytecode is no longer required), remove `detectors_to_exclude` from `slither.config.json`, replace them with inline per-line `// slither-disable-next-line <detector> -- <justification>` comments, and re-export `dashboard/bridge_abi.json` from that frozen build.
 
 | Severity | Detector | Location | Disposition |
 |---|---|---|---|
