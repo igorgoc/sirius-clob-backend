@@ -1,6 +1,8 @@
 # Mainnet-Shaped 2-of-3 Testnet Soak Guide (and Rollback)
 
-This guide runs the **exact Mainnet container & signing topology** (3 separate non-root signer containers with separate encrypted keystores + 2-of-3 EIP-712 validator threshold via `BridgeTimelock` + RAM-only `tmpfs` Docker secrets + `restart: "no"`) against your **live BSC Testnet Vault v4**:
+This guide runs the **current `BRIDGE_MODE=single_host_capped` 4-container topology** (`signer-1..3` Sirius L1 gRPC/WASM executors + `clob-api` with 2-of-3 on-chain EIP-712 validator threshold via `BridgeTimelock` + RAM-only `tmpfs` Docker secrets + `restart: "no"`) against your **live BSC Testnet Vault v4**:
+
+> **Honest Architecture Disclosure:** In this `single_host_capped` topology, all 3 BSC EVM validator keys (`BSC_BRIDGE_VALIDATOR_{1,2,3}_PK_FILE`), the relayer key (`BSC_BRIDGE_RELAYER_PK_FILE`), and the Sirius hot-float key (`SIRIUS_BRIDGE_HOT_FLOAT_PK_FILE`) are mounted into `clob-api`, and `signWithdrawalQuorum()` signs EIP-712 withdrawals **in-process**. The 3 `signer-1..3` containers are **Sirius L1 executors**, not BSC EVM bridge signers. A compromise of the `clob-api` process gives an attacker the BSC-side quorum, relayer gas key, and Sirius hot-float; protection comes from the on-chain caps, 48h Timelock, phone Guardian `pause()`, offline Safe, and external Watchtower — **not** process separation. (See `docs/LOCAL_BSC_SIGNER_SEPARATION_DESIGN.md` for the planned local BSC signer separation design.)
 
 - **Vault v4:** `0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3`
 - **BridgeTimelock (300s):** `0x8D06a6D31B625FD143deE45179e21B7E324EB9a0`

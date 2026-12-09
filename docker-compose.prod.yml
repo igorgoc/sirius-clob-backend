@@ -2,8 +2,10 @@
 #
 # Security architecture:
 # - Separate unprivileged containers (non-root UIDs, read-only rootfs, all Linux capabilities dropped).
-# - ONLY signer containers mount encrypted validator keystores (:ro).
-# - API and relayer containers NEVER mount validator keystores.
+# - signer-1..3 are Sirius L1 gRPC/WASM executors mounting encrypted Sirius keystores (:ro).
+# - DISCLOSURE: In BRIDGE_MODE=single_host_capped, clob-api mounts the BSC EVM validator keys,
+#   relayer key, and Sirius hot-float key via RAM Docker secrets and signs BSC withdrawals in-process
+#   (NOT process-separated). Protection is on-chain caps, 48h Timelock, Guardian pause & Watchtower.
 # - Admin, unpauser, and guardian private keys NEVER exist on this host.
 # - ALL hot private keys and keystore passphrases are delivered as Docker secrets from RAM-only
 #   tmpfs (/run/sirius-secrets) via *_FILE env vars — NEVER via env_file, so Docker's on-disk
