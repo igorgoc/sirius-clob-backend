@@ -4376,6 +4376,13 @@ server.listen(PORT, HOST, () => {
   // Start autonomous BSC <-> Sirius Cross-Chain Swap Relayer, Bridge Relayer & Proof-of-Reserves Watchtower
   swapApi.startAutoRelayer();
   bridgeWatchtower.startWatchtower();
+  if (bscBridgeQuorum.getRemoteBscSignerEndpoints().length > 0) {
+    bscBridgeQuorum.refreshRemoteSignerMetadata().catch(() => {});
+    const signerMetaTimer = setInterval(() => {
+      bscBridgeQuorum.refreshRemoteSignerMetadata().catch(() => {});
+    }, 60_000);
+    if (typeof signerMetaTimer.unref === 'function') signerMetaTimer.unref();
+  }
   bridgeRelayer.startBridgeRelayer();
 
   // Optional Pillar 2: Smart Deadband Native L1 Market Maker (0 gas when quiet, ±3% BFT collar)
