@@ -50,12 +50,17 @@ function readSecretEnv(envName) {
   const filePath = String(process.env[`${envName}_FILE`] || '').trim();
   if (filePath) {
     try {
-      if (fs.existsSync(filePath)) {
-        return fs.readFileSync(filePath, 'utf8').trim();
+      return fs.readFileSync(filePath, 'utf8').trim();
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        throw new Error(`Secret file for ${envName} not found at ${filePath} (ENOENT)`);
       }
-      return '';
-    } catch (_) {
-      return '';
+      if (err && (err.code === 'EACCES' || err.code === 'EPERM')) {
+        throw new Error(
+          `Permission denied reading secret file for ${envName} at ${filePath} (${err.code}) — verify file UID/mode`
+        );
+      }
+      throw new Error(`Failed reading secret file for ${envName} at ${filePath}: ${err?.message || err}`);
     }
   }
   return String(process.env[envName] || '').trim();

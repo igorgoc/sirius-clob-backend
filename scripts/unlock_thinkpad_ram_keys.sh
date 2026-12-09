@@ -75,21 +75,33 @@ prompt_secret() {
   printf -v "$varname" '%s' "$val"
 }
 
+secret_owner_uid() {
+  case "$1" in
+    node1_keystore_pass) echo "1001" ;;
+    node2_keystore_pass) echo "1002" ;;
+    node3_keystore_pass) echo "1003" ;;
+    *)                   echo "1004" ;; # clob-api hot keys
+  esac
+}
+
 write_secret_file() {
   local name="$1"
   local val="$2"
+  local uid
+  uid="$(secret_owner_uid "$name")"
   umask 077
+  rm -f "$RAM_DIR/$name"
   printf '%s' "$val" > "$RAM_DIR/$name"
-  chmod 600 "$RAM_DIR/$name"
+  chown "${uid}:${uid}" "$RAM_DIR/$name"
+  chmod 400 "$RAM_DIR/$name"
 }
 
 write_ram_files_from_env_text() {
   local content="$1"
   umask 077
-  # Ensure every expected secret file exists (empty if unused) so compose bind mounts never fail
+  # Ensure every expected secret file exists (empty if unused, owned by its service UID, 0400)
   for sf in "${SECRET_FILES[@]}"; do
-    : > "$RAM_DIR/$sf"
-    chmod 600 "$RAM_DIR/$sf"
+    write_secret_file "$sf" ""
   done
 
   while IFS= read -r line || [ -n "$line" ]; do
@@ -117,10 +129,11 @@ if [ "$MODE" = "status" ]; then
   if [ "$FSTYPE" = "tmpfs" ]; then
     echo "RAM-only   : YES (wiped automatically on power-off/reboot)"
     for f in "${SECRET_FILES[@]}"; do
+      meta="$(stat -c '%u:%g %a' "$RAM_DIR/$f" 2>/dev/null || echo 'missing')"
       if [ -s "$RAM_DIR/$f" ]; then
-        echo "  [LOADED] $f"
+        echo "  [LOADED] $f ($meta)"
       else
-        echo "  [EMPTY ] $f"
+        echo "  [EMPTY ] $f ($meta)"
       fi
     done
   else
