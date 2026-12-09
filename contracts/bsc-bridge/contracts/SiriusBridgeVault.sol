@@ -203,7 +203,6 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
         TokenConfig storage cfg = tokenConfigs[address(0)];
         if (!cfg.enabled) revert TokenNotEnabled(address(0));
 
-        // slither-disable-next-line divide-before-multiply -- intentional exact 1e12 wei -> 6-decimal Sirius quantization
         uint256 quantizedWei = (msg.value / BSC_TO_SIRIUS_SCALE) * BSC_TO_SIRIUS_SCALE;
         uint256 dustWei = msg.value - quantizedWei;
 
@@ -255,7 +254,6 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
         uint256 balAfter = IERC20(token).balanceOf(address(this));
         uint256 received = balAfter - balBefore;
 
-        // slither-disable-next-line divide-before-multiply -- intentional exact 1e12 wei -> 6-decimal Sirius quantization
         uint256 quantizedWei = (received / BSC_TO_SIRIUS_SCALE) * BSC_TO_SIRIUS_SCALE;
         uint256 dustWei = received - quantizedWei;
 
@@ -330,7 +328,6 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
 
         uint256 netPayoutWei = amountWei - feeWei;
         if (token == address(0)) {
-            // slither-disable-next-line arbitrary-send-eth -- recipient & amount authorized by M-of-N EIP-712 validator quorum
             (bool ok, ) = recipient.call{value: netPayoutWei}("");
             if (!ok) revert NativeTransferFailed();
         } else {
@@ -414,7 +411,6 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
 
         address lastSigner = address(0);
         for (uint256 i = 0; i < signatures.length; ++i) {
-            // slither-disable-next-line unused-return -- 3rd tuple field (error arg) intentionally ignored; err is checked below
             (address recovered, ECDSA.RecoverError err, ) = ECDSA.tryRecover(digest, signatures[i]);
             if (err != ECDSA.RecoverError.NoError || !isValidator[recovered] || recovered <= lastSigner) {
                 revert InvalidOrDuplicateSigner(recovered);
@@ -639,7 +635,6 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
         accruedFees[token] = 0;
 
         if (token == address(0)) {
-            // slither-disable-next-line arbitrary-send-eth -- gated by timelocked DEFAULT_ADMIN_ROLE; withdraws accruedFees only
             (bool ok, ) = to.call{value: amt}("");
             if (!ok) revert NativeTransferFailed();
         } else {
@@ -682,7 +677,6 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
         TokenConfig storage cfg = tokenConfigs[token];
         uint256 pctFeeRaw = (amountWei * cfg.feeBps) / 10_000;
         // Round up to nearest 1e12 multiple so feeWei stays cleanly quantized
-        // slither-disable-next-line divide-before-multiply -- intentional ceiling quantization to 1e12 multiples
         uint256 pctFeeQuantized = ((pctFeeRaw + BSC_TO_SIRIUS_SCALE - 1) / BSC_TO_SIRIUS_SCALE) * BSC_TO_SIRIUS_SCALE;
         uint256 fee = pctFeeQuantized > cfg.minFeeWei ? pctFeeQuantized : cfg.minFeeWei;
         return fee;

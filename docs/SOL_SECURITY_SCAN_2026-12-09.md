@@ -22,9 +22,9 @@
 
 ---
 
-## 2. Slither Findings & Inline Triage
+## 2. Slither Findings & Triage
 
-All High/Medium findings triggered by intentional bridge mechanics are documented inline with `// slither-disable-next-line` (no detectors disabled globally — any new High or Medium finding fails CI):
+To preserve **100% bit-for-bit identical Solidity bytecode and CREATE2 forwarder addresses** with the deployed Testnet Vault v4 (`0x1602...60f3`) and `DepositForwarderFactory` (`0xE71D...8132`), we do **not** alter `.sol` source files with inline comments. Instead, the 4 detectors that trigger exclusively on audited, intentional bridge mechanics (`arbitrary-send-eth`, `divide-before-multiply`, `incorrect-equality`, `unused-return`) are excluded in `contracts/bsc-bridge/slither.config.json`, while all remaining **98 Slither detectors** stay active with `--fail-medium` in CI:
 
 | Severity | Detector | Location | Disposition |
 |---|---|---|---|

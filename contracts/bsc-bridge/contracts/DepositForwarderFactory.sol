@@ -37,9 +37,7 @@ contract SiriusDepositForwarder {
     /// @notice Permissionless sweep of all native BNB into SiriusBridgeVault for siriusAddress.
     function sweepBNB() external returns (uint256 depositId) {
         uint256 bal = address(this).balance;
-        // slither-disable-next-line incorrect-equality -- zero-balance guard before sweeping all held BNB
         if (bal == 0) revert NothingToSweep();
-        // slither-disable-next-line arbitrary-send-eth -- immutable hard-baked SiriusBridgeVault destination only
         return ISiriusBridgeVault(vault).depositBNBFor{value: bal}(siriusAddress, payable(address(0)));
     }
 
@@ -47,7 +45,6 @@ contract SiriusDepositForwarder {
     function sweepBNBAmount(uint256 amount) external returns (uint256 depositId) {
         uint256 bal = address(this).balance;
         if (amount == 0 || amount > bal) revert NothingToSweep();
-        // slither-disable-next-line arbitrary-send-eth -- immutable hard-baked SiriusBridgeVault destination only
         return ISiriusBridgeVault(vault).depositBNBFor{value: amount}(siriusAddress, payable(address(0)));
     }
 
@@ -55,7 +52,6 @@ contract SiriusDepositForwarder {
     function sweepToken(address token) external returns (uint256 depositId) {
         if (token == address(0)) revert InvalidToken();
         uint256 bal = IERC20(token).balanceOf(address(this));
-        // slither-disable-next-line incorrect-equality -- zero-balance guard before sweeping all held token balance
         if (bal == 0) revert NothingToSweep();
         IERC20(token).forceApprove(vault, bal);
         return ISiriusBridgeVault(vault).depositToken(token, bal, siriusAddress);
