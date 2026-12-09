@@ -22,6 +22,7 @@ umask 077
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 SQLITE_DB="${SQLITE_DB:-/opt/sirius-clob/data/sqlite/clob.db}"
 SECRETS_DIR="${SECRETS_DIR:-/opt/sirius-clob/secrets}"
+SOAK_SECRETS_DIR="${SOAK_SECRETS_DIR:-/opt/sirius-clob/soak-secrets}"
 DEPLOYMENTS_DIR="${DEPLOYMENTS_DIR:-$REPO_DIR/contracts/bsc-bridge/deployments}"
 ENV_TEMPLATE="${ENV_TEMPLATE:-$REPO_DIR/env.template}"
 AGE_RECIPIENTS_FILE="${AGE_RECIPIENTS_FILE:-/etc/sirius-clob/backup_age_recipients.txt}"
@@ -77,6 +78,15 @@ if [ -d "$SECRETS_DIR" ]; then
       rel="${f#'"$SECRETS_DIR"'/}"
       mkdir -p "'"$WORK_DIR"'/payload/keystores/$(dirname "$rel")"
       cp "$f" "'"$WORK_DIR"'/payload/keystores/$rel"
+    done
+  ' _ {} +
+fi
+if [ -d "$SOAK_SECRETS_DIR" ]; then
+  find "$SOAK_SECRETS_DIR" -maxdepth 3 -name "validator_key.enc" -exec sh -c '
+    for f in "$@"; do
+      rel="${f#'"$SOAK_SECRETS_DIR"'/}"
+      mkdir -p "'"$WORK_DIR"'/payload/soak-keystores/$(dirname "$rel")"
+      cp "$f" "'"$WORK_DIR"'/payload/soak-keystores/$rel"
     done
   ' _ {} +
 fi

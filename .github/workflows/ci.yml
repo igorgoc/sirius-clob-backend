@@ -2,7 +2,7 @@ name: Backend & Bridge Smart Contracts CI
 
 on:
   push:
-    branches: [main, 'fix/**']
+    branches: [main, 'fix/**', 'ops/**']
   pull_request:
     branches: [main]
 
@@ -39,3 +39,29 @@ jobs:
         env:
           HARDHAT_DISABLE_TELEMETRY_PROMPT: 'true'
         run: npx hardhat test
+
+  solidity-security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: contracts/bsc-bridge/package-lock.json
+      - working-directory: contracts/bsc-bridge
+        run: npm ci
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+      - name: Run Foundry fuzz & invariant tests
+        working-directory: contracts/bsc-bridge
+        run: forge test -vv
+      - name: Set up Python & Slither
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Slither
+        run: pip install --quiet slither-analyzer
+      - name: Run Slither static analysis (fail on High/Medium)
+        working-directory: contracts/bsc-bridge
+        run: slither . --config-file slither.config.json --fail-medium

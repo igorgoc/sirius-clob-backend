@@ -61,7 +61,7 @@ const relayerMetrics = {
 
 function getRelayerBscSigner(cfg, overrideProvider = null, overrideSigner = null) {
   if (overrideSigner) return overrideSigner;
-  const rawPk = String(process.env.BSC_BRIDGE_RELAYER_PK || '').trim();
+  const rawPk = bridgeQuorum.readSecretEnv('BSC_BRIDGE_RELAYER_PK');
   if (!rawPk) return null;
   const pk = rawPk.startsWith('0x') ? rawPk : `0x${rawPk}`;
   const provider =
@@ -183,7 +183,7 @@ async function assertHotFloatNotMosaicOwner(mosaicIdHex, hotFloatPublicKey, over
 }
 
 function getSiriusDeliveryAccount(cfg) {
-  const hotFloatPk = String(process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK || '').trim();
+  const hotFloatPk = bridgeQuorum.readSecretEnv('SIRIUS_BRIDGE_HOT_FLOAT_PK');
   if (hotFloatPk) {
     return sdk.Account.createFromPrivateKey(hotFloatPk, cfg.siriusNetworkType, 1);
   }
@@ -854,7 +854,7 @@ function getRelayerStatus() {
     tickInFlight,
     networkEnv: cfg.networkEnv,
     contractsDeployed: cfg.contractsDeployed,
-    hasBscRelayerKey: Boolean(String(process.env.BSC_BRIDGE_RELAYER_PK || '').trim()),
+    hasBscRelayerKey: Boolean(bridgeQuorum.readSecretEnv('BSC_BRIDGE_RELAYER_PK')),
     telegramAlertsEnabled: bridgeAlerts.isTelegramConfigured(),
     intervalMs: RELAYER_INTERVAL_MS,
     circuitBreaker: bridgeQuorum.getBridgeCircuitBreakerStatus(),

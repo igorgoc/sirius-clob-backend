@@ -2,11 +2,16 @@
 #
 # Security architecture:
 # - Separate unprivileged containers (non-root UIDs, read-only rootfs, all Linux capabilities dropped).
-# - ONLY signer containers mount encrypted validator keystores (:ro).
-# - API and relayer containers NEVER mount validator keystores.
+# - signer-1..3 are Sirius L1 gRPC/WASM executors mounting encrypted Sirius keystores (:ro).
+# - DISCLOSURE: In BRIDGE_MODE=single_host_capped, clob-api mounts the BSC EVM validator keys,
+#   relayer key, and Sirius hot-float key via RAM Docker secrets and signs BSC withdrawals in-process
+#   (NOT process-separated). Protection is on-chain caps, 48h Timelock, Guardian pause & Watchtower.
 # - Admin, unpauser, and guardian private keys NEVER exist on this host.
-# - All ports bound to 127.0.0.1; reverse proxy (Caddy/nginx) exposes ONLY :443 to Cloudflare IPs.
-# - Passphrases supplied via systemd/Docker secret files (/run/secrets/*), never in git or plain .env.
+# - ALL hot private keys and keystore passphrases are delivered as Docker secrets from RAM-only
+#   tmpfs (/run/sirius-secrets) via *_FILE env vars — NEVER via env_file, so Docker's on-disk
+#   /var/lib/docker/containers/*/config.v2.json contains ZERO plaintext private keys.
+# - restart: "no" ensures a host reboot NEVER starts bridge services without an operator RAM unlock
+#   (`sudo bash scripts/unlock_thinkpad_ram_keys.sh --up`).
 
 services:
   signer-1:
@@ -22,13 +27,13 @@ services:
       SIRIUS_NETWORK: mainnet
       SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node1_keystore_pass
     volumes:
-      - ./secrets/node1:/app/cluster/node1:ro
+      - ./secrets/node1/validator_key.enc:/app/cluster/node1/validator_key.enc:ro
       - ./data/node1:/app/cluster/node1/data:rw
     secrets:
       - node1_keystore_pass
     tmpfs: ["/tmp"]
     networks: [internal]
-    restart: unless-stopped
+    restart: "no"
 
   signer-2:
     image: sirius-clob-backend:latest
@@ -42,13 +47,13 @@ services:
       SIRIUS_NETWORK: mainnet
       SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node2_keystore_pass
     volumes:
-      - ./secrets/node2:/app/cluster/node2:ro
+      - ./secrets/node2/validator_key.enc:/app/cluster/node2/validator_key.enc:ro
       - ./data/node2:/app/cluster/node2/data:rw
     secrets:
       - node2_keystore_pass
     tmpfs: ["/tmp"]
     networks: [internal]
-    restart: unless-stopped
+    restart: "no"
 
   signer-3:
     image: sirius-clob-backend:latest
@@ -62,13 +67,13 @@ services:
       SIRIUS_NETWORK: mainnet
       SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node3_keystore_pass
     volumes:
-      - ./secrets/node3:/app/cluster/node3:ro
+      - ./secrets/node3/validator_key.enc:/app/cluster/node3/validator_key.enc:ro
       - ./data/node3:/app/cluster/node3/data:rw
     secrets:
       - node3_keystore_pass
     tmpfs: ["/tmp"]
     networks: [internal]
-    restart: unless-stopped
+    restart: "no"
 
   clob-api:
     image: sirius-clob-backend:latest
@@ -78,39 +83,53 @@ services:
     security_opt: ["no-new-privileges:true"]
     command: ["node", "dashboard/server.js"]
     env_file:
-      - /etc/sirius-clob/api.env # Root-owned 0600 file OUTSIDE git; NEVER contains admin/unpauser/guardian PKs
+      - /etc/sirius-clob/api.env # Non-secret config ONLY (caps, RPCs, vault, alerts) — ZERO private keys
     environment:
       NODE_ENV: production
       PORT: "8088"
       HOST: "0.0.0.0"
       SIRIUS_NETWORK: mainnet
       BRIDGE_MODE: single_host_capped
-      # Operator caps — fill in /etc/sirius-clob/api.env (server refuses to boot if unset):
-      # BSC_MAINNET_BNB_MAX_DAILY=[FILL IN]
-      # BSC_MAINNET_USDT_MAX_DAILY=[FILL IN]
-      # BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT=[FILL IN]
-      # BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT=[FILL IN]
-      # SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT=[FILL IN]
-      # SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT=[FILL IN]
+      BSC_BRIDGE_RELAYER_PK_FILE: /run/secrets/bsc_bridge_relayer_pk
+      SIRIUS_BRIDGE_HOT_FLOAT_PK_FILE: /run/secrets/sirius_bridge_hot_float_pk
+      BSC_BRIDGE_VALIDATOR_1_PK_FILE: /run/secrets/bsc_bridge_validator_1_pk
+      BSC_BRIDGE_VALIDATOR_2_PK_FILE: /run/secrets/bsc_bridge_validator_2_pk
+      BSC_BRIDGE_VALIDATOR_3_PK_FILE: /run/secrets/bsc_bridge_validator_3_pk
+    secrets:
+      - bsc_bridge_relayer_pk
+      - sirius_bridge_hot_float_pk
+      - bsc_bridge_validator_1_pk
+      - bsc_bridge_validator_2_pk
+      - bsc_bridge_validator_3_pk
     ports:
       - "127.0.0.1:8088:8088"
     volumes:
-      - ./data/sqlite:/app/cluster/db:rw
+      - ./data/sqlite:/app/cluster:rw
     tmpfs: ["/tmp"]
     depends_on:
       - signer-1
       - signer-2
       - signer-3
     networks: [internal]
-    restart: unless-stopped
+    restart: "no"
 
 secrets:
   node1_keystore_pass:
-    file: /etc/sirius-clob/secrets/node1_keystore_pass
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/node1_keystore_pass
   node2_keystore_pass:
-    file: /etc/sirius-clob/secrets/node2_keystore_pass
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/node2_keystore_pass
   node3_keystore_pass:
-    file: /etc/sirius-clob/secrets/node3_keystore_pass
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/node3_keystore_pass
+  bsc_bridge_relayer_pk:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_bridge_relayer_pk
+  sirius_bridge_hot_float_pk:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/sirius_bridge_hot_float_pk
+  bsc_bridge_validator_1_pk:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_bridge_validator_1_pk
+  bsc_bridge_validator_2_pk:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_bridge_validator_2_pk
+  bsc_bridge_validator_3_pk:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_bridge_validator_3_pk
 
 networks:
   internal:

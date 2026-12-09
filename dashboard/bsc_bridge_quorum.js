@@ -46,6 +46,26 @@ const WITHDRAW_EIP712_TYPES = {
 
 const EXPECTED_BRIDGE_ABI_VERSION = 4;
 
+function readSecretEnv(envName) {
+  const filePath = String(process.env[`${envName}_FILE`] || '').trim();
+  if (filePath) {
+    try {
+      return fs.readFileSync(filePath, 'utf8').trim();
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        throw new Error(`Secret file for ${envName} not found at ${filePath} (ENOENT)`);
+      }
+      if (err && (err.code === 'EACCES' || err.code === 'EPERM')) {
+        throw new Error(
+          `Permission denied reading secret file for ${envName} at ${filePath} (${err.code}) — verify file UID/mode`
+        );
+      }
+      throw new Error(`Failed reading secret file for ${envName} at ${filePath}: ${err?.message || err}`);
+    }
+  }
+  return String(process.env[envName] || '').trim();
+}
+
 function loadDeploymentManifest(networkKey) {
   const file = path.join(__dirname, '..', 'contracts', 'bsc-bridge', 'deployments', `${networkKey}.json`);
   try {
@@ -140,7 +160,7 @@ function getActiveBridgeConfig() {
     .trim()
     .toUpperCase();
   if (!siriusHotFloatAddress) {
-    const hotPk = String(process.env.SIRIUS_BRIDGE_HOT_FLOAT_PK || '').trim();
+    const hotPk = readSecretEnv('SIRIUS_BRIDGE_HOT_FLOAT_PK');
     if (/^[0-9a-fA-F]{64}$/.test(hotPk)) {
       try {
         const sdk = require('tsjs-xpx-chain-sdk');
@@ -201,7 +221,7 @@ function getActiveBridgeConfig() {
     !FORBIDDEN_MAINNET_MOSAICS.has(usdtSiriusMosaicId) &&
     !FORBIDDEN_MAINNET_MOSAICS.has(bnbSiriusMosaicId);
 
-  const hasSingleSignerEnv = Boolean(String(process.env.BSC_BRIDGE_SIGNER_PK || '').trim());
+  const hasSingleSignerEnv = Boolean(readSecretEnv('BSC_BRIDGE_SIGNER_PK'));
   const defaultThreshold = hasSingleSignerEnv ? 1 : (manifest.threshold || 2);
   const parsedThreshold = Number(process.env.BSC_BRIDGE_THRESHOLD || defaultThreshold);
   const threshold = Number.isInteger(parsedThreshold) && parsedThreshold >= 1 ? parsedThreshold : 1;
@@ -671,12 +691,12 @@ function getEvmValidatorWallets(overrideWallets = null, overrideConfig = null) {
   }
 
   const cfg = overrideConfig || getActiveBridgeConfig();
-  const singleSignerPk = String(process.env.BSC_BRIDGE_SIGNER_PK || '').trim();
+  const singleSignerPk = readSecretEnv('BSC_BRIDGE_SIGNER_PK');
   const envKeys = [
     singleSignerPk,
-    process.env.BSC_BRIDGE_VALIDATOR_1_PK,
-    process.env.BSC_BRIDGE_VALIDATOR_2_PK,
-    process.env.BSC_BRIDGE_VALIDATOR_3_PK,
+    readSecretEnv('BSC_BRIDGE_VALIDATOR_1_PK'),
+    readSecretEnv('BSC_BRIDGE_VALIDATOR_2_PK'),
+    readSecretEnv('BSC_BRIDGE_VALIDATOR_3_PK'),
   ]
     .map((k) => String(k || '').trim())
     .filter(Boolean);
@@ -1383,4 +1403,5 @@ module.exports = {
   setBridgeCircuitBreaker,
   loadBridgeCircuitBreakerState,
   getBridgeCircuitBreakerStatus,
+  readSecretEnv,
 };

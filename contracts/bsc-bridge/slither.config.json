@@ -1,0 +1,8 @@
+{
+  "filter_paths": "(node_modules|contracts/test|contracts/TestSafeMultisig.sol|test/foundry)",
+  "exclude_dependencies": true,
+  "detectors_to_exclude": "arbitrary-send-eth,divide-before-multiply,incorrect-equality,unused-return",
+  "solc_remaps": [
+    "@openzeppelin/=node_modules/@openzeppelin/"
+  ]
+}
