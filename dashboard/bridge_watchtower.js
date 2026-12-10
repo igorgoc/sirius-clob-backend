@@ -577,8 +577,10 @@ const VAULT_WITHDRAWN_IFACE = new ethers.Interface([
   'event Withdrawn(bytes32 indexed siriusTxHash, address indexed token, address indexed recipient, uint256 amountWei, uint256 feeWei, uint256 netPayoutWei, address relayer)',
 ]);
 const VAULT_WITHDRAWN_TOPIC = VAULT_WITHDRAWN_IFACE.getEvent('Withdrawn').topicHash;
+const WITHDRAWN_AUDIT_LOOKBACK_BLOCKS = 1200; // ~15-60 min on BSC (0.75s-3s/block) — prevents blind gaps on ephemeral 10m GitHub Actions runners
+const WITHDRAWN_AUDIT_CHUNK_SIZE = 500;
 
-async function defaultVerifySiriusBurnExists(siriusTxHash, cfg) {
+async function defaultVerifySiriusBurnExists(siriusTxHash, cfg, expectedEvent = null) {
   const cleanHash = String(siriusTxHash || '').replace(/^0x/i, '').trim().toUpperCase();
   if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
     return { exists: false, reason: 'INVALID_HASH' };
@@ -590,6 +592,12 @@ async function defaultVerifySiriusBurnExists(siriusTxHash, cfg) {
   let anyNodeReachable = false;
   let allReturned404 = true;
   const sdk = require('tsjs-xpx-chain-sdk');
+  const expectedNetType = Number(cfg.siriusNetworkType || (cfg.isMainnet ? 184 : 168));
+  const forbiddenSenders = new Set(
+    [cfg.siriusBridgeAddress, cfg.siriusHotFloatAddress, cfg.siriusColdIssuerAddress]
+      .map((a) => String(a || '').replace(/[- ]/g, '').trim().toUpperCase())
+      .filter((a) => /^[VX][A-Z2-7]{39}$/.test(a))
+  );
 
   for (const rawBase of nodes) {
     const base = String(rawBase || '').replace(/\/$/, '');
@@ -605,9 +613,31 @@ async function defaultVerifySiriusBurnExists(siriusTxHash, cfg) {
       allReturned404 = false;
       const txWrap = await res.json();
       const tx = txWrap?.transaction;
+      const meta = txWrap?.meta || {};
       if (!tx || Number(tx.type) !== 16724) {
         return { exists: false, reason: 'NOT_TRANSFER_TX' };
       }
+      if (meta.aggregateHash) {
+        return { exists: false, reason: 'AGGREGATE_INNER_TX' };
+      }
+      if (meta.hash && String(meta.hash).replace(/^0x/i, '').toUpperCase() !== cleanHash) {
+        return { exists: false, reason: 'META_HASH_MISMATCH' };
+      }
+      if (tx.version !== undefined && ((Number(tx.version) >>> 24) & 0xff) !== expectedNetType) {
+        return { exists: false, reason: 'WRONG_SIRIUS_NETWORK' };
+      }
+
+      // Reject bridge self-transfers / hot-float / issuer burns
+      const signerPub = String(tx.signer || '').trim().toUpperCase();
+      if (/^[0-9A-F]{64}$/.test(signerPub)) {
+        try {
+          const senderPlain = sdk.Address.createFromPublicKey(signerPub, expectedNetType).plain().toUpperCase();
+          if (forbiddenSenders.has(senderPlain)) {
+            return { exists: false, reason: `SELF_TRANSFER_DETECTED (${senderPlain})` };
+          }
+        } catch (_) {}
+      }
+
       let recipientPlain = '';
       try {
         const rawRecip = String(tx.recipient || '');
@@ -620,6 +650,53 @@ async function defaultVerifySiriusBurnExists(siriusTxHash, cfg) {
       if (cfg.siriusBridgeAddress && recipientPlain !== cfg.siriusBridgeAddress.toUpperCase()) {
         return { exists: false, reason: `RECIPIENT_MISMATCH (${recipientPlain} != ${cfg.siriusBridgeAddress})` };
       }
+
+      // Cross-check exact token mosaic, exact amountWei, and exact BSC recipient memo against the BSC Withdrawn event
+      if (expectedEvent) {
+        const mosaics = Array.isArray(tx.mosaics) ? tx.mosaics : [];
+        if (mosaics.length !== 1) {
+          return { exists: false, reason: `INVALID_MOSAIC_COUNT (${mosaics.length})` };
+        }
+        const rawId = mosaics[0].id;
+        const mosaicHex =
+          typeof rawId === 'string'
+            ? rawId.replace(/^0x/i, '').toUpperCase().padStart(16, '0')
+            : u64DtoToBigInt(rawId).toString(16).toUpperCase().padStart(16, '0');
+        const burnedAtomic = u64DtoToBigInt(mosaics[0].amount);
+        const burnedWei = burnedAtomic * bridgeQuorum.BSC_TO_SIRIUS_SCALE;
+
+        const tokEntries = Object.values(cfg.tokens || {});
+        if (tokEntries.length > 0 && expectedEvent.token) {
+          const expectedTok = tokEntries.find(
+            (t) => String(t.bscTokenAddress || '').toLowerCase() === String(expectedEvent.token).toLowerCase()
+          );
+          if (!expectedTok || String(expectedTok.siriusMosaicId || '').toUpperCase() !== mosaicHex) {
+            return { exists: false, reason: `TOKEN_MOSAIC_MISMATCH (sirius=${mosaicHex}, bscToken=${expectedEvent.token})` };
+          }
+        }
+        if (expectedEvent.amountWei !== undefined && burnedWei.toString() !== String(expectedEvent.amountWei)) {
+          return {
+            exists: false,
+            reason: `AMOUNT_MISMATCH (siriusBurnWei=${burnedWei.toString()} != bscWithdrawnWei=${expectedEvent.amountWei})`,
+          };
+        }
+        if (expectedEvent.recipient) {
+          const msg = tx.message || {};
+          const msgHex = Number(msg.type) === 0 ? String(msg.payload || '').replace(/^0x/i, '').trim() : '';
+          const msgText =
+            msgHex && msgHex.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(msgHex)
+              ? Buffer.from(msgHex, 'hex').toString('utf8')
+              : '';
+          const memoCheck = bridgeQuorum.parseBscWithdrawMemo(msgText);
+          if (!memoCheck.valid || memoCheck.address.toLowerCase() !== String(expectedEvent.recipient).toLowerCase()) {
+            return {
+              exists: false,
+              reason: `MEMO_RECIPIENT_MISMATCH (memo=${memoCheck.address || 'invalid'} != bscRecipient=${expectedEvent.recipient})`,
+            };
+          }
+        }
+      }
+
       return { exists: true, reason: 'CONFIRMED_ON_SIRIUS' };
     } catch (_) {}
   }
@@ -635,8 +712,8 @@ async function defaultVerifySiriusBurnExists(siriusTxHash, cfg) {
 
 /**
  * Audit every recent BSC Vault `Withdrawn(siriusTxHash, ...)` event against Sirius L1.
- * Fires an immediate CRITICAL Telegram alert on ANY BSC payout that has NO matching confirmed Sirius burn,
- * even if the amount is well below the 80% daily cap threshold.
+ * Fires an immediate CRITICAL Telegram alert on ANY BSC payout that has NO matching confirmed Sirius burn
+ * (or mismatched token/amount/recipient/self-transfer), even if well below the 80% daily cap threshold.
  */
 async function auditRecentBscWithdrawalsAgainstSirius({
   overrideConfig = null,
@@ -650,7 +727,7 @@ async function auditRecentBscWithdrawalsAgainstSirius({
     return { ok: true, skipped: true, checked: 0, unmatched: [] };
   }
   const sendAlert = alertFn || bridgeAlerts.sendBridgeAlert;
-  const checkSiriusBurn = overrideSiriusCheckFn || ((hash) => defaultVerifySiriusBurnExists(hash, cfg));
+  const checkSiriusBurn = overrideSiriusCheckFn || ((hash, ev) => defaultVerifySiriusBurnExists(hash, cfg, ev));
   const cursorKey = `wt_withdrawn:${cfg.networkEnv}:${cfg.vaultAddress.toLowerCase()}`;
 
   const runWithProvider = async (provider) => {
@@ -661,17 +738,22 @@ async function auditRecentBscWithdrawalsAgainstSirius({
     const savedRaw = clobDb.getBridgeCursor(cursorKey, customDb);
     const savedBlock = savedRaw !== null && /^\d+$/.test(String(savedRaw)) ? Number(savedRaw) : null;
     const fromBlock =
-      savedBlock !== null ? savedBlock + 1 : Math.max(0, latestBlock - GOV_POLL_LOOKBACK_BLOCKS);
+      savedBlock !== null ? savedBlock + 1 : Math.max(0, latestBlock - WITHDRAWN_AUDIT_LOOKBACK_BLOCKS);
     if (fromBlock > latestBlock) {
       return { ok: true, fromBlock, toBlock: latestBlock, checked: 0, unmatched: [] };
     }
-    const toBlock = Math.min(latestBlock, fromBlock + GOV_POLL_MAX_RANGE - 1);
-    const logs = await provider.getLogs({
-      address: cfg.vaultAddress,
-      fromBlock,
-      toBlock,
-      topics: [VAULT_WITHDRAWN_TOPIC],
-    });
+    const toBlock = Math.min(latestBlock, fromBlock + WITHDRAWN_AUDIT_LOOKBACK_BLOCKS);
+    const logs = [];
+    for (let start = fromBlock; start <= toBlock; start += WITHDRAWN_AUDIT_CHUNK_SIZE) {
+      const end = Math.min(toBlock, start + WITHDRAWN_AUDIT_CHUNK_SIZE - 1);
+      const chunkLogs = await provider.getLogs({
+        address: cfg.vaultAddress,
+        fromBlock: start,
+        toBlock: end,
+        topics: [VAULT_WITHDRAWN_TOPIC],
+      });
+      if (Array.isArray(chunkLogs)) logs.push(...chunkLogs);
+    }
 
     const unmatched = [];
     let checked = 0;
@@ -761,6 +843,7 @@ module.exports = {
   evaluateSolvency,
   runReservesAudit,
   pollGovernanceEvents,
+  defaultVerifySiriusBurnExists,
   auditRecentBscWithdrawalsAgainstSirius,
   getPublicReservesReport,
   startWatchtower,

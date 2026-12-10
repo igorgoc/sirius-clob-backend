@@ -80,7 +80,7 @@ services:
       SIRIUS_NETWORK: testnet2
       BSC_SIGNER_NODE_NAME: bsc-signer-1
       BSC_SIGNER_PORT: "7001"
-      SIRIUS_SIGNER_RPC_URL: https://api-2.testnet2.xpxsirius.io
+      SIRIUS_SIGNER_RPC_URLS: https://api-2.testnet2.xpxsirius.io,http://api-2.testnet2.xpxsirius.io:3000,https://api-1.testnet2.xpxsirius.io
       BSC_SIGNER_PK_FILE: /run/secrets/bsc_bridge_validator_1_pk
       BSC_SIGNER_AUTH_TOKEN_FILE: /run/secrets/bsc_signer_auth_token_1
       BSC_SIGNER_DB_PATH: /app/signer-data/signer.db
@@ -107,7 +107,7 @@ services:
       SIRIUS_NETWORK: testnet2
       BSC_SIGNER_NODE_NAME: bsc-signer-2
       BSC_SIGNER_PORT: "7002"
-      SIRIUS_SIGNER_RPC_URL: https://api-1.testnet2.xpxsirius.io
+      SIRIUS_SIGNER_RPC_URLS: https://api-1.testnet2.xpxsirius.io,https://api-2.testnet2.xpxsirius.io,http://api-2.testnet2.xpxsirius.io:3000
       BSC_SIGNER_PK_FILE: /run/secrets/bsc_bridge_validator_2_pk
       BSC_SIGNER_AUTH_TOKEN_FILE: /run/secrets/bsc_signer_auth_token_2
       BSC_SIGNER_DB_PATH: /app/signer-data/signer.db
@@ -134,7 +134,7 @@ services:
       SIRIUS_NETWORK: testnet2
       BSC_SIGNER_NODE_NAME: bsc-signer-3
       BSC_SIGNER_PORT: "7003"
-      SIRIUS_SIGNER_RPC_URL: https://api-2.testnet2.xpxsirius.io
+      SIRIUS_SIGNER_RPC_URLS: http://api-2.testnet2.xpxsirius.io:3000,https://api-2.testnet2.xpxsirius.io,https://api-1.testnet2.xpxsirius.io
       BSC_SIGNER_PK_FILE: /run/secrets/bsc_bridge_validator_3_pk
       BSC_SIGNER_AUTH_TOKEN_FILE: /run/secrets/bsc_signer_auth_token_3
       BSC_SIGNER_DB_PATH: /app/signer-data/signer.db

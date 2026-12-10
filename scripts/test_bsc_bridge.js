@@ -1380,12 +1380,14 @@ function createTempDb() {
       };
     };
 
+    const allLogs = [
+      makeLog(validBurnHash, '0x' + '11'.repeat(32), 4998),
+      makeLog(forgedBurnHash, '0x' + '22'.repeat(32), 4999),
+    ];
     const mockProvider = {
       getBlockNumber: async () => 5000,
-      getLogs: async () => [
-        makeLog(validBurnHash, '0x' + '11'.repeat(32), 4998),
-        makeLog(forgedBurnHash, '0x' + '22'.repeat(32), 4999),
-      ],
+      getLogs: async ({ fromBlock, toBlock }) =>
+        allLogs.filter((l) => l.blockNumber >= fromBlock && l.blockNumber <= toBlock),
     };
 
     const alerts = [];
@@ -1415,6 +1417,94 @@ function createTempDb() {
       assert.ok(alerts[0].title.includes('UNMATCHED BSC WITHDRAWAL'));
     } finally {
       customDb.close();
+    }
+  });
+
+  await test('27. Watchtower defaultVerifySiriusBurnExists catches inflated-amount, wrong-recipient & self-transfer withdrawals over real HTTP', async () => {
+    const http = require('http');
+    const sdk = require('tsjs-xpx-chain-sdk');
+    const bridgeAcc = sdk.Account.generateNewAccount(168, 1);
+    const honestAcc = sdk.Account.generateNewAccount(168, 1);
+    const bridgeAddr = bridgeAcc.address.plain();
+    const bnbMosaic = '3CC1D3CE7447B6F9';
+    const recipient = '0xC2be0F77ff7688437e276Ab52F91d830185E5B83';
+    const attacker = '0x000000000000000000000000000000000000dEaD';
+
+    const mkTx = (hash, signerPub, amountAtomic, memoAddr) => ({
+      meta: { height: [1000, 0], hash },
+      transaction: {
+        type: 16724,
+        version: ((168 << 24) | 3) >>> 0,
+        signer: signerPub,
+        recipient: Buffer.from(sdk.RawAddress.stringToAddress(bridgeAddr)).toString('hex').toUpperCase(),
+        mosaics: [{ id: [Number(BigInt('0x' + bnbMosaic) & 0xffffffffn), Number((BigInt('0x' + bnbMosaic) >> 32n) & 0xffffffffn)], amount: [amountAtomic, 0] }],
+        message: { type: 0, payload: Buffer.from(`BSC:${memoAddr}`, 'utf8').toString('hex') },
+      },
+    });
+
+    const honestHash = 'B1'.repeat(32);
+    const selfHash = 'B2'.repeat(32);
+    const srv = http.createServer((req, res) => {
+      if (req.url === `/transactions/confirmed/${honestHash}`) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(mkTx(honestHash, honestAcc.publicKey, 100_000, recipient))); // 0.10 BNB
+        return;
+      }
+      if (req.url === `/transactions/confirmed/${selfHash}`) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(mkTx(selfHash, bridgeAcc.publicKey, 100_000, attacker)));
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const prevNodes = process.env.SIRIUS_MAINNET_NODE_URL;
+    process.env.SIRIUS_MAINNET_NODE_URL = `http://127.0.0.1:${srv.address().port}`;
+    const testCfg = {
+      isMainnet: true, // forces use of SIRIUS_MAINNET_NODE_URL
+      siriusNetworkType: 168,
+      siriusBridgeAddress: bridgeAddr,
+      tokens: { BNB: { bscTokenAddress: ethers.ZeroAddress, siriusMosaicId: bnbMosaic } },
+    };
+    try {
+      // Exact match -> exists: true
+      const ok = await watchtower.defaultVerifySiriusBurnExists(honestHash, testCfg, {
+        token: ethers.ZeroAddress,
+        recipient,
+        amountWei: (100_000n * 1_000_000_000_000n).toString(),
+      });
+      assert.strictEqual(ok.exists, true);
+
+      // Inflated BSC payout (burned 0.10 BNB on Sirius, withdrew 10 BNB on BSC!) -> exists: false AMOUNT_MISMATCH
+      const inflated = await watchtower.defaultVerifySiriusBurnExists(honestHash, testCfg, {
+        token: ethers.ZeroAddress,
+        recipient,
+        amountWei: (10_000_000n * 1_000_000_000_000n).toString(),
+      });
+      assert.strictEqual(inflated.exists, false);
+      assert.ok(inflated.reason.includes('AMOUNT_MISMATCH'));
+
+      // Wrong recipient on BSC -> exists: false MEMO_RECIPIENT_MISMATCH
+      const wrongRecip = await watchtower.defaultVerifySiriusBurnExists(honestHash, testCfg, {
+        token: ethers.ZeroAddress,
+        recipient: attacker,
+        amountWei: (100_000n * 1_000_000_000_000n).toString(),
+      });
+      assert.strictEqual(wrongRecip.exists, false);
+      assert.ok(wrongRecip.reason.includes('MEMO_RECIPIENT_MISMATCH'));
+
+      // Bridge self-transfer -> exists: false SELF_TRANSFER_DETECTED
+      const selfRes = await watchtower.defaultVerifySiriusBurnExists(selfHash, testCfg, {
+        token: ethers.ZeroAddress,
+        recipient: attacker,
+        amountWei: (100_000n * 1_000_000_000_000n).toString(),
+      });
+      assert.strictEqual(selfRes.exists, false);
+      assert.ok(selfRes.reason.includes('SELF_TRANSFER_DETECTED'));
+    } finally {
+      if (prevNodes === undefined) delete process.env.SIRIUS_MAINNET_NODE_URL;
+      else process.env.SIRIUS_MAINNET_NODE_URL = prevNodes;
+      await new Promise((r) => srv.close(r));
     }
   });
 

@@ -32,6 +32,7 @@ const bridgeQuorum = require('./bsc_bridge_quorum');
 const MAX_BODY_BYTES = 16 * 1024;
 const MIN_DEADLINE_LEAD_SEC = 60;
 const MAX_DEADLINE_LEAD_SEC = 2 * 3600;
+const RESIGN_REFRESH_WINDOW_SEC = 300;
 
 function timingSafeEqualStr(a, b) {
   const bufA = Buffer.from(String(a || ''), 'utf8');
@@ -83,28 +84,48 @@ function initSignerDb(dbPath) {
   return db;
 }
 
-async function defaultFetchSiriusTxAndHeight(rpcUrl, cleanHash) {
-  const base = String(rpcUrl || '').replace(/\/$/, '');
-  if (!base) throw new Error('SIRIUS_SIGNER_RPC_URL is not configured');
+async function defaultFetchSiriusTxAndHeight(rpcUrlsInput, cleanHash) {
+  const urls = (Array.isArray(rpcUrlsInput) ? rpcUrlsInput : String(rpcUrlsInput || '').split(','))
+    .map((u) => String(u || '').trim().replace(/\/$/, ''))
+    .filter(Boolean);
+  if (urls.length === 0) throw new Error('SIRIUS_SIGNER_RPC_URL(S) is not configured');
 
-  const [txRes, heightRes] = await Promise.all([
-    fetch(`${base}/transactions/confirmed/${cleanHash}`, { signal: AbortSignal.timeout(8000) }),
-    fetch(`${base}/chain/height`, { signal: AbortSignal.timeout(8000) }),
-  ]);
+  let lastErr = null;
+  let saw404 = false;
+  for (const base of urls) {
+    try {
+      const [txRes, heightRes] = await Promise.all([
+        fetch(`${base}/transactions/confirmed/${cleanHash}`, { signal: AbortSignal.timeout(8000) }),
+        fetch(`${base}/chain/height`, { signal: AbortSignal.timeout(8000) }),
+      ]);
 
-  if (txRes.status === 404) {
+      if (txRes.status === 404) {
+        saw404 = true;
+        continue;
+      }
+      if (!txRes.ok) {
+        throw new Error(`Sirius RPC /transactions/confirmed HTTP ${txRes.status}`);
+      }
+      if (!heightRes.ok) {
+        throw new Error(`Sirius RPC /chain/height HTTP ${heightRes.status}`);
+      }
+      const txJson = await txRes.json();
+      const heightJson = await heightRes.json();
+      const chainHeight = Number(uint64PairToBigInt(heightJson?.height));
+      return { tx: txJson, chainHeight };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (saw404 && !lastErr) {
     return { tx: null, chainHeight: 0 };
   }
-  if (!txRes.ok) {
-    throw new Error(`Sirius RPC /transaction HTTP ${txRes.status}`);
+  if (saw404 && lastErr) {
+    // At least one node confirmed 404 while another errored; fail closed with RPC error if ambiguous,
+    // or return not-found when single URL returned 404.
+    throw lastErr;
   }
-  if (!heightRes.ok) {
-    throw new Error(`Sirius RPC /chain/height HTTP ${heightRes.status}`);
-  }
-  const txJson = await txRes.json();
-  const heightJson = await heightRes.json();
-  const chainHeight = Number(uint64PairToBigInt(heightJson?.height));
-  return { tx: txJson, chainHeight };
+  throw lastErr || new Error('All Sirius signer RPC URLs failed');
 }
 
 function createBscEvmSignerServer(options = {}) {
@@ -126,13 +147,31 @@ function createBscEvmSignerServer(options = {}) {
     throw new Error(`[${nodeName}] FAIL-CLOSED: BSC_SIGNER_AUTH_TOKEN_FILE / BSC_SIGNER_AUTH_TOKEN must be >= 16 chars`);
   }
 
-  const siriusRpcUrl =
+  const siriusRpcUrls =
+    options.siriusRpcUrls ||
     options.siriusRpcUrl ||
+    process.env.SIRIUS_SIGNER_RPC_URLS ||
     process.env.SIRIUS_SIGNER_RPC_URL ||
-    (cfg.isMainnet ? 'https://arcturus.xpxsirius.io' : 'https://api-2.testnet2.xpxsirius.io');
+    (cfg.isMainnet
+      ? 'https://arcturus.xpxsirius.io,https://aldebaran.xpxsirius.io'
+      : 'https://api-2.testnet2.xpxsirius.io,http://api-2.testnet2.xpxsirius.io:3000');
 
   const fetchSiriusTxAndHeight =
-    options.fetchSiriusTxAndHeight || ((cleanHash) => defaultFetchSiriusTxAndHeight(siriusRpcUrl, cleanHash));
+    options.fetchSiriusTxAndHeight || ((cleanHash) => defaultFetchSiriusTxAndHeight(siriusRpcUrls, cleanHash));
+
+  // Forbidden burn sender addresses (prevents compromised clob-api self-transfer / hot-float drain!)
+  const forbiddenBurnSenders = new Set(
+    [
+      cfg.siriusBridgeAddress,
+      cfg.siriusHotFloatAddress,
+      cfg.siriusColdIssuerAddress,
+      process.env.SIRIUS_BRIDGE_HOT_FLOAT_ADDRESS,
+      process.env.SIRIUS_BRIDGE_COLD_ISSUER_ADDRESS,
+      ...(Array.isArray(options.forbiddenBurnSenders) ? options.forbiddenBurnSenders : []),
+    ]
+      .map((a) => String(a || '').replace(/[- ]/g, '').trim().toUpperCase())
+      .filter((a) => /^[VX][A-Z2-7]{39}$/.test(a))
+  );
 
   const dbPath = options.dbPath || process.env.BSC_SIGNER_DB_PATH || '/app/signer-data/signer.db';
   const db = initSignerDb(dbPath);
@@ -223,6 +262,21 @@ function createBscEvmSignerServer(options = {}) {
       };
     }
 
+    // Reject embedded inner aggregate transactions & verify returned meta.hash matches requested cleanHash
+    if (txWrap.meta.aggregateHash) {
+      return {
+        statusCode: 422,
+        body: { ok: false, code: 'AGGREGATE_INNER_REJECTED', error: 'Embedded aggregate inner transactions are not eligible for withdrawal' },
+      };
+    }
+    const returnedHash = String(txWrap.meta.hash || '').replace(/^0x/i, '').trim().toUpperCase();
+    if (!returnedHash || returnedHash !== cleanHash) {
+      return {
+        statusCode: 422,
+        body: { ok: false, code: 'TX_HASH_MISMATCH', error: `RPC returned tx hash ${returnedHash || 'missing'} !== ${cleanHash}` },
+      };
+    }
+
     const txHeight = Number(uint64PairToBigInt(txWrap.meta.height));
     const confirmations = txHeight > 0 && chainHeight >= txHeight ? chainHeight - txHeight + 1 : 0;
     if (txHeight <= 0 || confirmations < cfg.minSiriusConfirmations) {
@@ -242,6 +296,44 @@ function createBscEvmSignerServer(options = {}) {
     // Catapult TransferTransaction type = 16724 (0x4154)
     if (Number(tx.type) !== 16724) {
       return { statusCode: 422, body: { ok: false, code: 'INVALID_TX_TYPE', error: 'Not a Sirius TransferTransaction' } };
+    }
+
+    // Verify Sirius network byte in tx.version matches configured siriusNetworkType (184=mainnet, 168=testnet2)
+    const expectedNetType = Number(cfg.siriusNetworkType || (cfg.isMainnet ? 184 : 168));
+    const txNetworkByte = (Number(tx.version) >>> 24) & 0xff;
+    if (!Number.isFinite(Number(tx.version)) || txNetworkByte !== expectedNetType) {
+      return {
+        statusCode: 422,
+        body: { ok: false, code: 'WRONG_NETWORK', error: `Sirius tx network byte ${txNetworkByte} !== expected ${expectedNetType}` },
+      };
+    }
+
+    // CRITICAL: Require valid tx.signer and unconditionally reject bridge self-transfers / hot-float / cold-issuer burns
+    const signerPub = String(tx.signer || '').trim().toUpperCase();
+    if (!/^[0-9A-F]{64}$/.test(signerPub)) {
+      return {
+        statusCode: 422,
+        body: { ok: false, code: 'INVALID_BURN_SIGNER', error: 'Missing or invalid Sirius transaction signer public key' },
+      };
+    }
+    let senderPlain = '';
+    try {
+      senderPlain = sdk.Address.createFromPublicKey(signerPub, expectedNetType).plain().toUpperCase();
+    } catch (_) {
+      return {
+        statusCode: 422,
+        body: { ok: false, code: 'INVALID_BURN_SIGNER', error: 'Unparseable Sirius transaction signer' },
+      };
+    }
+    if (forbiddenBurnSenders.has(senderPlain)) {
+      return {
+        statusCode: 422,
+        body: {
+          ok: false,
+          code: 'SELF_TRANSFER_REJECTED',
+          error: `Bridge/hot-float/issuer address ${senderPlain} cannot initiate cross-chain withdrawals`,
+        },
+      };
     }
 
     let recipientPlain = '';
@@ -366,6 +458,18 @@ function createBscEvmSignerServer(options = {}) {
               feeWei,
               deadline: String(finalDeadline),
             },
+          },
+        };
+      }
+      // Prevent arbitrary deadline-minting spam while the previously signed deadline still has >5 min left
+      if (Number(existing.deadline) > nowSec + RESIGN_REFRESH_WINDOW_SEC) {
+        return {
+          statusCode: 409,
+          body: {
+            ok: false,
+            code: 'DEADLINE_STILL_ACTIVE',
+            error: `Existing signature for ${cleanHash} is still active until ${existing.deadline}`,
+            existingDeadline: Number(existing.deadline),
           },
         };
       }

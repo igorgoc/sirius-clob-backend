@@ -28,7 +28,9 @@ const { createBscEvmSignerServer } = require('../dashboard/bsc_evm_signer_daemon
 
 const AUTH_TOKEN = 'test-signer-auth-token-' + crypto.randomBytes(16).toString('hex');
 const VAULT_ADDR = '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3';
-const BRIDGE_ADDR = 'VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV';
+const BRIDGE_ACCOUNT = sdk.Account.generateNewAccount(168, 1);
+const BRIDGE_ADDR = BRIDGE_ACCOUNT.address.plain();
+const HONEST_USER_ACCOUNT = sdk.Account.generateNewAccount(168, 1);
 const OTHER_SIRIUS_ADDR = 'VAOWUS66CI4S4FOUHCG3XPJZYWRQMW6KGJNLFXNG';
 const HONEST_RECIPIENT = '0xC2be0F77ff7688437e276Ab52F91d830185E5B83';
 const ATTACKER_RECIPIENT = '0x000000000000000000000000000000000000dEaD';
@@ -41,16 +43,25 @@ function hexToUInt64Pair(hex) {
 }
 
 function buildMockSiriusBurnTx({
+  hash = null,
   height = 1000,
   recipient = BRIDGE_ADDR,
+  signer = HONEST_USER_ACCOUNT.publicKey,
   mosaics = [{ id: hexToUInt64Pair(BNB_MOSAIC_HEX), amount: [100_000, 0] }], // 0.10 wbnb
   memo = `BSC:${HONEST_RECIPIENT}`,
   type = 16724,
+  version = ((168 << 24) | 3) >>> 0,
+  aggregateHash = undefined,
 } = {}) {
+  const meta = { height: [height, 0] };
+  if (hash) meta.hash = hash;
+  if (aggregateHash) meta.aggregateHash = aggregateHash;
   return {
-    meta: { height: [height, 0] },
+    meta,
     transaction: {
       type,
+      version,
+      signer,
       recipient: Buffer.from(sdk.RawAddress.stringToAddress(recipient)).toString('hex').toUpperCase(),
       mosaics,
       message: {
@@ -106,10 +117,13 @@ async function run() {
 
   const cfg = buildTestConfig();
   const mockChainState = { chainHeight: 1010, txs: new Map() };
-  const fetchMock = async (cleanHash) => ({
-    tx: mockChainState.txs.get(cleanHash) || null,
-    chainHeight: mockChainState.chainHeight,
-  });
+  const fetchMock = async (cleanHash) => {
+    const tx = mockChainState.txs.get(cleanHash) || null;
+    if (tx && tx.meta && !tx.meta.hash) {
+      tx.meta.hash = cleanHash;
+    }
+    return { tx, chainHeight: mockChainState.chainHeight };
+  };
 
   const valWallets = [ethers.Wallet.createRandom(), ethers.Wallet.createRandom(), ethers.Wallet.createRandom()];
   const signers = [];
@@ -254,12 +268,12 @@ async function run() {
       assert.ok(q.signerErrors.every((e) => e.includes('VALUE_MISMATCH')));
     });
 
-    await test('6. SQLite anti-equivocation journal refuses conflicting re-sign (409) & allows fresh deadline', async () => {
+    await test('6. SQLite anti-equivocation journal refuses conflicting re-sign (409), throttles active deadline & allows expiring refresh', async () => {
       const hash = '66'.repeat(32);
-      mockChainState.txs.set(hash, buildMockSiriusBurnTx({ height: 1005 }));
+      mockChainState.txs.set(hash, buildMockSiriusBurnTx({ hash, height: 1005 }));
       const nowSec = Math.floor(Date.now() / 1000);
 
-      // Initial sign
+      // Initial sign (long deadline)
       let r = await fetch(`${endpoints[0]}/sign-withdrawal`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
@@ -269,16 +283,33 @@ async function run() {
       const first = await r.json();
       assert.strictEqual(first.ok, true);
 
-      // Same params + fresh deadline -> allowed (safe retry of expired proof)
+      // Different deadline while prior deadline still has >5 min left -> 409 DEADLINE_STILL_ACTIVE
       r = await fetch(`${endpoints[0]}/sign-withdrawal`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
         body: JSON.stringify({ siriusTxHash: hash, deadline: nowSec + 3600 }),
       });
+      assert.strictEqual(r.status, 409);
+      assert.strictEqual((await r.json()).code, 'DEADLINE_STILL_ACTIVE');
+
+      // Burn with near-expiry deadline (120s left <= 300s window) -> fresh deadline refresh allowed
+      const hashRefresh = '67'.repeat(32);
+      mockChainState.txs.set(hashRefresh, buildMockSiriusBurnTx({ hash: hashRefresh, height: 1005 }));
+      r = await fetch(`${endpoints[0]}/sign-withdrawal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+        body: JSON.stringify({ siriusTxHash: hashRefresh, deadline: nowSec + 120 }),
+      });
+      assert.strictEqual(r.status, 200);
+      r = await fetch(`${endpoints[0]}/sign-withdrawal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+        body: JSON.stringify({ siriusTxHash: hashRefresh, deadline: nowSec + 3600 }),
+      });
       assert.strictEqual(r.status, 200);
 
       // Simulate equivocation / RPC tampering with different recipient for same hash -> MUST refuse 409!
-      mockChainState.txs.set(hash, buildMockSiriusBurnTx({ height: 1005, memo: `BSC:${ATTACKER_RECIPIENT}` }));
+      mockChainState.txs.set(hash, buildMockSiriusBurnTx({ hash, height: 1005, memo: `BSC:${ATTACKER_RECIPIENT}` }));
       r = await fetch(`${endpoints[0]}/sign-withdrawal`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
@@ -360,7 +391,7 @@ async function run() {
         seenPaths.push(req.url);
         if (req.url === `/transactions/confirmed/${hash}`) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(buildMockSiriusBurnTx({ height: 1005 })));
+          res.end(JSON.stringify(buildMockSiriusBurnTx({ hash, height: 1005 })));
           return;
         }
         if (req.url === '/chain/height') {
@@ -417,6 +448,107 @@ async function run() {
       } finally {
         await realHttpSigner.close();
         await new Promise((resolve) => mockCatapultServer.close(resolve));
+      }
+    });
+
+    await test('10. Red-team guards: rejects bridge self-transfer (422), wrong network (422), aggregate inner tx (422) & fails over RPC', async () => {
+      const deadline = Math.floor(Date.now() / 1000) + 1800;
+
+      // 10a. Compromised clob-api self-transfer attack (BRIDGE_ADDR -> BRIDGE_ADDR with attacker memo) MUST be refused!
+      const selfHash = 'A1'.repeat(32);
+      mockChainState.txs.set(
+        selfHash,
+        buildMockSiriusBurnTx({
+          hash: selfHash,
+          height: 1005,
+          signer: BRIDGE_ACCOUNT.publicKey,
+          recipient: BRIDGE_ADDR,
+          memo: `BSC:${ATTACKER_RECIPIENT}`,
+        })
+      );
+      let r = await fetch(`${endpoints[0]}/sign-withdrawal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+        body: JSON.stringify({ siriusTxHash: selfHash, deadline }),
+      });
+      assert.strictEqual(r.status, 422);
+      assert.strictEqual((await r.json()).code, 'SELF_TRANSFER_REJECTED');
+
+      // 10b. Wrong Sirius network byte (Mainnet 184 tx fed to Testnet 168 signer) -> 422 WRONG_NETWORK
+      const wrongNetHash = 'A2'.repeat(32);
+      mockChainState.txs.set(
+        wrongNetHash,
+        buildMockSiriusBurnTx({
+          hash: wrongNetHash,
+          height: 1005,
+          version: ((184 << 24) | 3) >>> 0,
+        })
+      );
+      r = await fetch(`${endpoints[0]}/sign-withdrawal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+        body: JSON.stringify({ siriusTxHash: wrongNetHash, deadline }),
+      });
+      assert.strictEqual(r.status, 422);
+      assert.strictEqual((await r.json()).code, 'WRONG_NETWORK');
+
+      // 10c. Embedded aggregate inner tx -> 422 AGGREGATE_INNER_REJECTED
+      const aggHash = 'A3'.repeat(32);
+      mockChainState.txs.set(
+        aggHash,
+        buildMockSiriusBurnTx({
+          hash: aggHash,
+          height: 1005,
+          aggregateHash: 'FF'.repeat(32),
+        })
+      );
+      r = await fetch(`${endpoints[0]}/sign-withdrawal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+        body: JSON.stringify({ siriusTxHash: aggHash, deadline }),
+      });
+      assert.strictEqual(r.status, 422);
+      assert.strictEqual((await r.json()).code, 'AGGREGATE_INNER_REJECTED');
+
+      // 10d. Multi-RPC failover: first URL returns 503, second URL returns valid burn -> 200 OK
+      const failHash = 'A4'.repeat(32);
+      const deadSrv = http.createServer((_, res) => { res.writeHead(503); res.end('down'); });
+      const liveSrv = http.createServer((req, res) => {
+        if (req.url === `/transactions/confirmed/${failHash}`) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(buildMockSiriusBurnTx({ hash: failHash, height: 1005 })));
+          return;
+        }
+        if (req.url === '/chain/height') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ height: [1050, 0] }));
+          return;
+        }
+        res.writeHead(404); res.end();
+      });
+      await new Promise((resolve) => deadSrv.listen(0, '127.0.0.1', resolve));
+      await new Promise((resolve) => liveSrv.listen(0, '127.0.0.1', resolve));
+      const failoverSigner = createBscEvmSignerServer({
+        nodeName: 'bsc-signer-failover-test',
+        privateKey: valWallets[0].privateKey,
+        authToken: AUTH_TOKEN,
+        overrideConfig: cfg,
+        siriusRpcUrls: `http://127.0.0.1:${deadSrv.address().port},http://127.0.0.1:${liveSrv.address().port}`,
+        dbPath: path.join(os.tmpdir(), `signer-failover-${Date.now()}.db`),
+      });
+      await new Promise((resolve) => failoverSigner.server.listen(0, '127.0.0.1', resolve));
+      try {
+        const fr = await fetch(`http://127.0.0.1:${failoverSigner.server.address().port}/sign-withdrawal`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+          body: JSON.stringify({ siriusTxHash: failHash, deadline }),
+        });
+        assert.strictEqual(fr.status, 200);
+        assert.strictEqual((await fr.json()).ok, true);
+      } finally {
+        await failoverSigner.close();
+        await new Promise((resolve) => deadSrv.close(resolve));
+        await new Promise((resolve) => liveSrv.close(resolve));
       }
     });
   } finally {

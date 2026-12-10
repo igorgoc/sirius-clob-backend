@@ -273,6 +273,18 @@ fi
 echo "[OK] Separate secret files loaded into RAM-only tmpfs ($RAM_DIR)."
 
 if [ "$START_COMPOSE" = true ]; then
+  # Ensure persistent data dirs exist with exact non-root container UIDs (prevents SQLITE_CANTOPEN on first boot)
+  COMPOSE_DIR="$(cd "$(dirname "$COMPOSE_FILE")" && pwd)"
+  if [[ "$COMPOSE_FILE" == *"soak"* ]]; then
+    DATA_ROOT="$COMPOSE_DIR/soak-data"
+  else
+    DATA_ROOT="$COMPOSE_DIR/data"
+  fi
+  mkdir -p "$DATA_ROOT/bsc-signer-1" "$DATA_ROOT/bsc-signer-2" "$DATA_ROOT/bsc-signer-3" "$DATA_ROOT/sqlite"
+  chown 1011:1011 "$DATA_ROOT/bsc-signer-1"
+  chown 1012:1012 "$DATA_ROOT/bsc-signer-2"
+  chown 1013:1013 "$DATA_ROOT/bsc-signer-3"
+  chown 1004:1004 "$DATA_ROOT/sqlite"
   echo "Starting bridge stack ($COMPOSE_FILE)..."
   SIRIUS_SECRETS_DIR="$RAM_DIR" docker compose -f "$COMPOSE_FILE" up -d
   echo "[OK] Containers started (restart: no; Docker metadata contains ZERO plaintext keys)."
