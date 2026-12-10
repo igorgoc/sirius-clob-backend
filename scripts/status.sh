@@ -41,23 +41,88 @@ else
   bad "API is DOWN or paused at ${API_URL}/api/clob/health"
 fi
 
+# JSON parsing helpers (prefer python3 so bare Docker hosts without host node work cleanly)
+parse_reserves_json() {
+  local json="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys, time
+try:
+    r = json.loads(sys.argv[1])
+    print("REACHABLE=" + ("true" if r.get("bscVaultReachable") else "false"))
+    print("SOLVENT=" + ("true" if r.get("confirmedSolvent") else "false"))
+    print("PAUSED=" + ("true" if r.get("pausedOnBsc") else "false"))
+    age_min = round((time.time() * 1000 - float(r.get("checkedAt") or 0)) / 60000)
+    print(f"CHECKED_AGE_MIN={age_min}")
+    assets = r.get("assets") or {}
+    for sym in ("BNB", "USDT"):
+        a = assets.get(sym)
+        if not a:
+            continue
+        bsc = a.get("bscReserveFloat", "?")
+        sir = a.get("siriusCirculatingFloat", "?")
+        pct = a.get("dailyCapUsedPct", 0)
+        sol = "true" if a.get("solvent") else "false"
+        print(f"ASSET_{sym}=bsc:{bsc}|sirius:{sir}|capPct:{pct}|solvent:{sol}")
+except Exception:
+    print("PARSE_ERR=1")
+' "$json"
+  elif command -v node >/dev/null 2>&1; then
+    node -e '
+      try {
+        const r = JSON.parse(process.argv[1]);
+        console.log("REACHABLE=" + Boolean(r.bscVaultReachable));
+        console.log("SOLVENT=" + Boolean(r.confirmedSolvent));
+        console.log("PAUSED=" + Boolean(r.pausedOnBsc));
+        console.log("CHECKED_AGE_MIN=" + Math.round((Date.now() - Number(r.checkedAt || 0)) / 60000));
+        for (const sym of ["BNB", "USDT"]) {
+          const a = r.assets && r.assets[sym];
+          if (!a) continue;
+          console.log(`ASSET_${sym}=bsc:${a.bscReserveFloat ?? "?"}|sirius:${a.siriusCirculatingFloat ?? "?"}|capPct:${a.dailyCapUsedPct ?? 0}|solvent:${a.solvent}`);
+        }
+      } catch (e) { console.log("PARSE_ERR=1"); }
+    ' "$json"
+  else
+    echo "PARSE_ERR=no_parser"
+  fi
+}
+
+parse_signer_health_json() {
+  local json="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    r = d.get("forbiddenBurnSenderRoles") or {}
+    lst = d.get("forbiddenBurnSenders") if isinstance(d.get("forbiddenBurnSenders"), list) else []
+    b, h, c = r.get("bridge"), r.get("hotFloat"), r.get("coldIssuer")
+    has_all = bool(b and h and c and (b in lst) and (h in lst) and (c in lst))
+    bs, hs, cs = b or "MISSING", h or "MISSING", c or "MISSING"
+    print(("OK|" if has_all else "BAD|") + ",".join(lst) + f"|bridge={bs},hotFloat={hs},coldIssuer={cs}")
+except Exception:
+    print("BAD|parse_error")
+' "$json" 2>/dev/null || echo "BAD|python_error"
+  elif command -v node >/dev/null 2>&1; then
+    node -e '
+      try {
+        const d = JSON.parse(process.argv[1]);
+        const r = d.forbiddenBurnSenderRoles || {};
+        const list = Array.isArray(d.forbiddenBurnSenders) ? d.forbiddenBurnSenders : [];
+        const hasAll = Boolean(r.bridge && r.hotFloat && r.coldIssuer &&
+          list.includes(r.bridge) && list.includes(r.hotFloat) && list.includes(r.coldIssuer));
+        console.log((hasAll ? "OK|" : "BAD|") + list.join(",") + "|bridge=" + (r.bridge || "MISSING") + ",hotFloat=" + (r.hotFloat || "MISSING") + ",coldIssuer=" + (r.coldIssuer || "MISSING"));
+      } catch (e) { console.log("BAD|parse_error"); }
+    ' "$json" 2>/dev/null || echo "BAD|node_error"
+  else
+    echo "BAD|no_parser"
+  fi
+}
+
 # 2. Relayer & Reserves vs Supply + Daily Caps
 RES_JSON="$(curl -fsS --max-time 8 "${API_URL}/api/bridge/reserves" 2>/dev/null || true)"
-if [ -n "$RES_JSON" ] && command -v node >/dev/null 2>&1; then
-  RES_LINES="$(node -e '
-    try {
-      const r = JSON.parse(process.argv[1]);
-      console.log("REACHABLE=" + Boolean(r.bscVaultReachable));
-      console.log("SOLVENT=" + Boolean(r.confirmedSolvent));
-      console.log("PAUSED=" + Boolean(r.pausedOnBsc));
-      console.log("CHECKED_AGE_MIN=" + Math.round((Date.now() - Number(r.checkedAt || 0)) / 60000));
-      for (const sym of ["BNB", "USDT"]) {
-        const a = r.assets && r.assets[sym];
-        if (!a) continue;
-        console.log(`ASSET_${sym}=bsc:${a.bscReserveFloat ?? "?"}|sirius:${a.siriusCirculatingFloat ?? "?"}|capPct:${a.dailyCapUsedPct ?? 0}|solvent:${a.solvent}`);
-      }
-    } catch (e) { console.log("PARSE_ERR=1"); }
-  ' "$RES_JSON")"
+if [ -n "$RES_JSON" ] && (command -v python3 >/dev/null 2>&1 || command -v node >/dev/null 2>&1); then
+  RES_LINES="$(parse_reserves_json "$RES_JSON")"
 
   REACHABLE="$(echo "$RES_LINES" | grep '^REACHABLE=' | cut -d= -f2)"
   SOLVENT="$(echo "$RES_LINES" | grep '^SOLVENT=' | cut -d= -f2)"
@@ -78,6 +143,8 @@ if [ -n "$RES_JSON" ] && command -v node >/dev/null 2>&1; then
 
   if [ "$SOLVENT" = "true" ]; then
     ok "Reserves match Sirius supply (100%+ backed)"
+  elif [ "${NET:-}" = "testnet2" ]; then
+    warn "Testnet reserves below Sirius supply (expected if legacy Testnet faucet tokens exist; strict RED on Mainnet)"
   else
     bad "RESERVE MISMATCH OR UNKNOWN — check BSC vault vs Sirius supply immediately!"
   fi
@@ -91,6 +158,8 @@ if [ -n "$RES_JSON" ] && command -v node >/dev/null 2>&1; then
     sol="$(echo "$line" | cut -d'|' -f4 | cut -d: -f2)"
     if [ "$sol" = "true" ]; then
       ok "${sym} reserves: ${bsc} on BSC vs ${sir} circulating on Sirius (daily cap used: ${pct}%)"
+    elif [ "${NET:-}" = "testnet2" ]; then
+      warn "${sym} reserves (testnet2): ${bsc} on BSC vs ${sir} circulating on Sirius (daily cap used: ${pct}%)"
     else
       bad "${sym} reserves: ${bsc} on BSC vs ${sir} circulating on Sirius (daily cap used: ${pct}%)"
     fi
@@ -110,16 +179,7 @@ if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/n
     SH_JSON="$(docker exec sirius-clob-clob-api-1 curl -fsS --max-time 4 "http://bsc-signer-${i}:${PORT}/health" 2>/dev/null || true)"
     if [ -n "$SH_JSON" ] && echo "$SH_JSON" | grep -q '"ok":true'; then
       SIGNER_UP=$((SIGNER_UP + 1))
-      GUARD_INFO="$(node -e '
-        try {
-          const d = JSON.parse(process.argv[1]);
-          const r = d.forbiddenBurnSenderRoles || {};
-          const list = Array.isArray(d.forbiddenBurnSenders) ? d.forbiddenBurnSenders : [];
-          const hasAll = Boolean(r.bridge && r.hotFloat && r.coldIssuer &&
-            list.includes(r.bridge) && list.includes(r.hotFloat) && list.includes(r.coldIssuer));
-          console.log((hasAll ? "OK|" : "BAD|") + list.join(",") + "|bridge=" + (r.bridge || "MISSING") + ",hotFloat=" + (r.hotFloat || "MISSING") + ",coldIssuer=" + (r.coldIssuer || "MISSING"));
-        } catch (e) { console.log("BAD|parse_error"); }
-      ' "$SH_JSON" 2>/dev/null || echo "BAD|node_error")"
+      GUARD_INFO="$(parse_signer_health_json "$SH_JSON")"
       GUARD_STATUS="$(echo "$GUARD_INFO" | cut -d'|' -f1)"
       GUARD_ROLES="$(echo "$GUARD_INFO" | cut -d'|' -f3)"
       if [ "$GUARD_STATUS" = "OK" ]; then
