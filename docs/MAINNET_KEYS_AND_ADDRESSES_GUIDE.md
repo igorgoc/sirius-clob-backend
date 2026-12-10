@@ -34,6 +34,11 @@ You enter these **once** when setting up Mainnet (`unlock_thinkpad_ram_keys.sh -
 | **`NODE1_KEYSTORE_PASS`** | `signer-1` | Password to unlock Sirius helper #1's encrypted key file on the ThinkPad. | Cannot move BSC bridge vault money. |
 | **`NODE2_KEYSTORE_PASS`** | `signer-2` | Password to unlock Sirius helper #2's encrypted key file on the ThinkPad. | Cannot move BSC bridge vault money. |
 | **`NODE3_KEYSTORE_PASS`** | `signer-3` | Password to unlock Sirius helper #3's encrypted key file on the ThinkPad. | Cannot move BSC bridge vault money. |
+| **`SIRIUS_L1_MM_PRIVATE_KEY_1` (`MM-1`)** | Market Maker (`±0.8%` tightest tier, 15% size) | **Order book helper #1.** Places the closest Buy & Sell prices on `XPX/USDT` and `XPX/BNB` (15% of your Day-1 liquidity) so everyday users can trade immediately. Stored inside RAM-only `SIRIUS_L1_MM_LADDER_KEYS_FILE`. | Only the small 15% slice sitting in `MM-1` is at risk (cannot touch bridge vault or other wallets). |
+| **`SIRIUS_L1_MM_PRIVATE_KEY_2` (`MM-2`)** | Market Maker (`±1.5%` tier, 20% size) | **Order book helper #2.** Places the 2nd Buy & Sell price level on both pairs (20% of Day-1 liquidity). | Only the small slice sitting in `MM-2`. |
+| **`SIRIUS_L1_MM_PRIVATE_KEY_3` (`MM-3`)** | Market Maker (`±2.4%` tier, 20% size) | **Order book helper #3.** Places the 3rd Buy & Sell price level on both pairs (20% of Day-1 liquidity). | Only the small slice sitting in `MM-3`. |
+| **`SIRIUS_L1_MM_PRIVATE_KEY_4` (`MM-4`)** | Market Maker (`±3.4%` tier, 22% size) | **Order book helper #4.** Places the 4th Buy & Sell price level (volatility cushion, 22% of Day-1 liquidity). | Only the small slice sitting in `MM-4`. |
+| **`SIRIUS_L1_MM_PRIVATE_KEY_5` (`MM-5`)** | Market Maker (`±4.5%` tier, 23% size) | **Order book helper #5.** Places the 5th deepest Buy & Sell backstop level (23% of Day-1 liquidity, safely inside the ±5% safety collar). | Only the small slice sitting in `MM-5`. |
 | **`bsc_signer_auth_token`** | Auto-created in RAM | Secret internal password so only your API can talk to `bsc-signer-1..3`. **Created automatically on every boot — you never have to type or save this.** | Automatically replaced on every reboot. |
 
 ---
