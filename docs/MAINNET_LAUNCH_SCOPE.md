@@ -46,15 +46,27 @@ To minimize hot-key exposure and operational surface area on Day 1, all of the f
 
 *(Plus internal container-to-container auth tokens `bsc_signer_auth_token_{api,1,2,3}` — not blockchain keys. **Zero** Market Maker keys, **zero** Gasless Sponsor keys, **zero** Sirius Mosaic Creator keys, and **zero** Admin/Guardian/Unpauser keys exist on the server.)*
 
-### B. Offline / Hardware-Only Keys (**NEVER** on the Server)
+### B. Offline / Hardware-Only Governance Roles (**NEVER** on the Server)
 
-| Role | Custody | Purpose |
-| --- | --- | --- |
-| **Vault Admin (`2-of-3` Gnosis Safe + 48h Timelock)** | Hardware wallets / offline | Slow governance (caps, fees, validator rotation after 48h public delay). |
-| **Guardian (`PAUSER_ROLE`)** | Dedicated phone/hardware wallet | Instant 1-tap emergency Vault pause (`/guardian-pause.html`). Cannot unpause or move funds. |
-| **Unpauser (`UNPAUSER_ROLE`)** | Separate offline hardware wallet | Resumes Vault after incident investigation (separate from Guardian). |
-| **Risk Reducer (`RISK_REDUCER_ROLE`)** | Hardware wallet | Reduce-only emergency cap lowering / token disable / validator removal. |
-| **Sirius Cold Mosaic Creator (`2-of-2` Multisig)** | 2 offline devices/paper backups | Holds unissued wBNB/wUSDT cold supply; tops up hot float manually. Blocked as a burn sender in `bsc-signer-1..3`. |
+Reconciled directly against `contracts/bsc-bridge/contracts/SiriusBridgeVault.sol` (constructor lines 162–165) and `contracts/bsc-bridge/scripts/deploy.js` (lines 198–260, 311–314):
+
+| On-Chain Role | Holder Address / Device | What It Can Do | Delay |
+| --- | --- | --- | --- |
+| **Vault `DEFAULT_ADMIN_ROLE`** | `BridgeTimelock` contract (self-administered; deployer renounces & holds 0 roles) | `setValidatorSet()`, `configureToken()`, `claimFees()`, `topUpBacking()`, role grants/revokes | **48h** (`172800s`) |
+| **Timelock `PROPOSER_ROLE`, `EXECUTOR_ROLE`, `CANCELLER_ROLE`** | **BSC Gnosis Safe (`admin`)** — `2-of-3` Safe contract (min `2-of-2` enforced by `deploy.js`) | Schedules, cancels, and executes delayed `DEFAULT_ADMIN_ROLE` actions on `BridgeTimelock` | **48h** to execute (`0s` to cancel) |
+| **Vault `UNPAUSER_ROLE`** | **Same BSC Gnosis Safe (`admin`)** — passed as `unpauser` in `deploy.js` (NOT a separate wallet) | Calls `unpause()` to resume the Vault after an incident is resolved | **Immediate** (2-of-3 Safe sigs) |
+| **Vault `RISK_REDUCER_ROLE`** | **Same BSC Gnosis Safe (`admin`)** — granted to `unpauser` in Vault constructor (NOT a separate wallet; explicitly forbidden on Guardian) | Strictly reduce-only emergency actions: `emergencyLowerCaps()`, `emergencyDisableToken()`, `emergencyRemoveValidator()` | **Immediate** (2-of-3 Safe sigs) |
+| **Vault `GUARDIAN_ROLE`** | **Dedicated Phone Wallet (`guardian` EOA)** — distinct from Safe, deployer, and all validators | Calls `pause()` ONLY via `/guardian-pause.html`. Cannot unpause, lower/raise caps, or move funds. | **Immediate** (1 tap, ~15s) |
+| **Sirius Cold Mosaic Creator (`2-of-2` Multisig)** | **2 offline Sirius cosigner keys** (paper/offline devices in separate safes) | Holds unissued wBNB/wUSDT cold supply; tops up hot float manually; renews `siriusdex` namespace. Blocked as burn sender in `bsc-signer-1..3`. | Manual offline signing |
+
+#### Minimum Physical Devices Needed (Offline Governance)
+- **BSC Governance (Recommended `2-of-3` Safe + Phone Guardian): 4 physical devices**
+  - **3 independent Safe signer keys/devices** (e.g., 2 hardware wallets + 1 cold backup hardware wallet/offline seed — so losing 1 device never bricks the Safe and 1 stolen device cannot act).
+  - **1 dedicated phone** holding only `GUARDIAN_ROLE` (pause-only).
+  - *(Absolute contract floor in `deploy.js` is `2-of-2` Safe + 1 Guardian = **3 devices**, but `2-of-2` has zero fault tolerance if one device fails, so **4 devices / `2-of-3` + Guardian** is the safe minimum.)*
+  - **`UNPAUSER_ROLE` and `RISK_REDUCER_ROLE` require ZERO extra hardware wallets** — both live on the same Gnosis Safe address as the Timelock proposer/executor.
+- **Sirius Cold Mosaic Creator:** **2 offline cosigner keys** (stored on paper / offline devices in two separate safes; separate from ThinkPad).
+- **Deployer EOA:** temporary key used once during `deploy.js`; verified on-chain to hold **0 roles** after deployment.
 
 ---
 
