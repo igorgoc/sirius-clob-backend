@@ -44,6 +44,7 @@ Re-run `sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --seal` w
 - [ ] `SIRIUS_BRIDGE_HOT_FLOAT_PK` → **NEW** Sirius Mainnet capped hot-float wallet (`X...`, **must NOT** be the cold mosaic creator/minter!)
 - [ ] `BSC_BRIDGE_VALIDATOR_1_PK`, `2_PK`, `3_PK` → **NEW** Mainnet EVM validator keys matching the deployed Mainnet Vault
 - [ ] `NODE1_KEYSTORE_PASS`, `NODE2_KEYSTORE_PASS`, `NODE3_KEYSTORE_PASS` → passphrases for **NEW** Mainnet encrypted keystores in `/opt/sirius-clob/secrets/node{1,2,3}/validator_key.enc` (generated with `networkType = 184`)
+- [ ] `SIRIUS_L1_MM_LADDER_KEYS_FILE` (`/run/secrets/sirius_l1_mm_ladder_keys`) → **5 NEW** Sirius Mainnet Market Maker sub-account private keys (`MM-1`..`MM-5`, one 64-hex key per line, stored in RAM-only `tmpfs`, never on disk) for the 5-tier Day-1 order book ladder.
 
 ### 3. ThinkPad Non-Secret Config (`/etc/sirius-clob/api.env`) & Compose File
 - [ ] Switch from `docker-compose.testnet-2of3-soak.yml` → **`docker-compose.prod.yml`** (`SIRIUS_NETWORK=mainnet`, `BRIDGE_MODE=single_host_capped`).
@@ -85,3 +86,18 @@ Re-run `sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --seal` w
 - [ ] Update **UptimeRobot** monitor URL from `https://sirius-server.tail4843ae.ts.net/api/clob/health` → **`https://api.siriusdex.com/api/clob/health`**.
 - [ ] Update nightly backup script (`SQLITE_DB=/opt/sirius-clob/data/sqlite/clob_state.db`, `SECRETS_DIR=/opt/sirius-clob/secrets`) and run one `verify_latest_r2_backup.sh` drill after Mainnet Day 1.
 - [ ] Perform **$10–$20 Mainnet smoke test** (1 small deposit + 1 small withdrawal + 1 Guardian pause/unpause check) before announcing Capped Beta.
+
+### 6. Day-1 Order Book Liquidity (5-Tier Market Maker Ladder)
+Because Sirius Native L1 (`catapult.plugins.exchange`) allows **1 Buy + 1 Sell per pair per account**, Day-1 liquidity is split across **5 dedicated Sirius Mainnet sub-accounts (`MM-1`..`MM-5`)** managed automatically by `scripts/native_l1_market_maker.js --ladder`:
+
+| Tier | Sub-Account | Half-Spread from Fair Price | Order Size Share | Deadband (0 gas inside) | BFT Collar Cap |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **1** | `MM-1` | `±0.8%` | 15% | `±1.5%` | `±3.0%` |
+| **2** | `MM-2` | `±1.5%` | 20% | `±1.5%` | `±3.0%` |
+| **3** | `MM-3` | `±2.4%` | 20% | `±1.8%` | `±3.0%` |
+| **4** | `MM-4` | `±3.4%` | 22% | `±2.0%` | `±3.9%` |
+| **5** | `MM-5` | `±4.5%` | 23% | `±2.2%` | `±5.0%` *(F-10 hard max)* |
+
+- [ ] Generate **5 fresh Sirius Mainnet (`X...`) wallets** (`MM-1`..`MM-5`) and seal their private keys into RAM-only `SIRIUS_L1_MM_LADDER_KEYS_FILE`.
+- [ ] Fund each of `MM-1`..`MM-5` with its Day-1 inventory share of **XPX**, **wUSDT**, and **wBNB** (plus ~20 XPX each for gas).
+- [ ] Run a dry-run check (`node scripts/native_l1_market_maker.js --ladder --dry-run`) to confirm all 20 quotes (5 tiers × 2 pairs × 2 sides) pass the 2-of-3 BFT Price Collar before enabling live quoting.
