@@ -748,6 +748,43 @@ function getEvmValidatorWallets(overrideWallets = null, overrideConfig = null) {
   return cachedEvmValidators;
 }
 
+let cachedRemoteSignerList = [];
+
+function getRemoteBscSignerEndpoints() {
+  return String(process.env.BSC_SIGNER_ENDPOINTS || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/$/, ''))
+    .filter((s) => s.startsWith('http://') || s.startsWith('https://'));
+}
+
+async function refreshRemoteSignerMetadata() {
+  const endpoints = getRemoteBscSignerEndpoints();
+  if (endpoints.length === 0) return [];
+  const results = await Promise.allSettled(
+    endpoints.map(async (ep) => {
+      const r = await fetch(`${ep}/health`, { signal: AbortSignal.timeout(4000) });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const d = await r.json();
+      if (!d?.ok || !ethers.isAddress(d.signerAddress)) throw new Error('Invalid /health response');
+      return { nodeName: d.nodeName || ep, address: ethers.getAddress(d.signerAddress), endpoint: ep };
+    })
+  );
+  const loaded = [];
+  const seen = new Set();
+  for (const res of results) {
+    if (res.status === 'fulfilled') {
+      const k = res.value.address.toLowerCase();
+      if (!seen.has(k)) {
+        seen.add(k);
+        loaded.push(res.value);
+      }
+    }
+  }
+  loaded.sort((a, b) => (a.address.toLowerCase() < b.address.toLowerCase() ? -1 : 1));
+  if (loaded.length > 0) cachedRemoteSignerList = loaded;
+  return loaded;
+}
+
 /**
  * Independent 2-of-3 EVM validator policy verification + EIP-712 signature generation
  * matching SiriusBridgeVault.sol `_verifyValidatorSignatures` bit-for-bit.
@@ -825,6 +862,111 @@ async function signWithdrawalQuorum(
     feeWei: feeWeiBi,
     deadline: BigInt(finalDeadline),
   };
+
+  const remoteEndpoints = !overrideWallets ? getRemoteBscSignerEndpoints() : [];
+  if (remoteEndpoints.length > 0) {
+    const authToken = readSecretEnv('BSC_SIGNER_AUTH_TOKEN');
+    if (!authToken) {
+      return {
+        ok: false,
+        code: 'SIGNER_AUTH_MISSING',
+        error: 'BSC_SIGNER_AUTH_TOKEN_FILE / BSC_SIGNER_AUTH_TOKEN is required when BSC_SIGNER_ENDPOINTS is set',
+      };
+    }
+    const settled = await Promise.allSettled(
+      remoteEndpoints.map(async (ep) => {
+        const res = await fetch(`${ep}/sign-withdrawal`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Signer-Auth': authToken,
+          },
+          body: JSON.stringify({ siriusTxHash: cleanHash, deadline: finalDeadline }),
+          signal: AbortSignal.timeout(8000),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          throw new Error(`${ep}: ${data.code || `HTTP_${res.status}`} ${data.error || ''}`.trim());
+        }
+        return { ep, data };
+      })
+    );
+
+    const validEntries = [];
+    const seenAddrs = new Set();
+    const signerErrors = [];
+    for (const item of settled) {
+      if (item.status !== 'fulfilled') {
+        signerErrors.push(item.reason?.message || String(item.reason));
+        continue;
+      }
+      const { ep, data } = item.value;
+      const sv = data.value || {};
+      const paramsMatch =
+        String(sv.siriusTxHash || '').toLowerCase() === siriusTxHashBytes32.toLowerCase() &&
+        String(sv.token || '').toLowerCase() === tok.bscTokenAddress.toLowerCase() &&
+        String(sv.recipient || '').toLowerCase() === evmCheck.address.toLowerCase() &&
+        String(sv.amountWei || '') === amtWeiBi.toString() &&
+        String(sv.feeWei || '') === feeWeiBi.toString() &&
+        String(sv.deadline || '') === String(finalDeadline);
+      if (!paramsMatch) {
+        signerErrors.push(`${ep}: VALUE_MISMATCH`);
+        continue;
+      }
+      let recovered;
+      try {
+        recovered = ethers.verifyTypedData(domain, WITHDRAW_EIP712_TYPES, value, data.signature);
+      } catch (err) {
+        signerErrors.push(`${ep}: BAD_SIGNATURE (${err.message})`);
+        continue;
+      }
+      if (!ethers.isAddress(data.signerAddress) || recovered.toLowerCase() !== data.signerAddress.toLowerCase()) {
+        signerErrors.push(`${ep}: SIGNER_RECOVERY_MISMATCH`);
+        continue;
+      }
+      const addrLower = recovered.toLowerCase();
+      if (seenAddrs.has(addrLower)) continue;
+      seenAddrs.add(addrLower);
+      validEntries.push({
+        nodeName: data.nodeName || ep,
+        address: ethers.getAddress(recovered),
+        signature: data.signature,
+      });
+    }
+
+    validEntries.sort((a, b) => (a.address.toLowerCase() < b.address.toLowerCase() ? -1 : 1));
+    if (validEntries.length < cfg.threshold) {
+      return {
+        ok: false,
+        code: 'INSUFFICIENT_REMOTE_QUORUM',
+        error: `Only ${validEntries.length}/${cfg.threshold} isolated BSC signers approved withdrawal`,
+        quorumCount: validEntries.length,
+        threshold: cfg.threshold,
+        signerErrors,
+      };
+    }
+
+    return {
+      ok: true,
+      quorumCount: validEntries.length,
+      threshold: cfg.threshold,
+      domain,
+      types: WITHDRAW_EIP712_TYPES,
+      value: {
+        siriusTxHash: siriusTxHashBytes32,
+        token: tok.bscTokenAddress,
+        recipient: evmCheck.address,
+        amountWei: amtWeiBi.toString(),
+        feeWei: feeWeiBi.toString(),
+        deadline: String(finalDeadline),
+      },
+      signatures: validEntries.map((e) => e.signature),
+      signers: validEntries.map((e) => ({ nodeName: e.nodeName, address: e.address })),
+      vaultAddress: cfg.vaultAddress,
+      bscChainId: cfg.bscChainId,
+      netPayoutWei: (amtWeiBi - feeWeiBi).toString(),
+    };
+  }
 
   const validators = getEvmValidatorWallets(overrideWallets, cfg);
   // Sort strictly ascending by address as required by SiriusBridgeVault._verifyValidatorSignatures
@@ -1295,13 +1437,26 @@ function getWithdrawalClaimProof(siriusTxHash, customDb = null) {
 
 function getPublicBridgeInfo(overrideConfig = null) {
   const cfg = overrideConfig || getActiveBridgeConfig();
+  const remoteEndpoints = getRemoteBscSignerEndpoints();
   let validatorAddresses = [];
-  try {
-    validatorAddresses = getEvmValidatorWallets(null, cfg).map((v) => ({
-      nodeName: v.nodeName,
-      address: v.address,
-    }));
-  } catch (_) {}
+  if (remoteEndpoints.length > 0) {
+    const envAddrs = String(process.env.BSC_SIGNER_ADDRESSES || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => ethers.isAddress(s));
+    if (envAddrs.length > 0) {
+      validatorAddresses = envAddrs.map((addr, i) => ({ nodeName: `bsc-signer-${i + 1}`, address: ethers.getAddress(addr) }));
+    } else if (cachedRemoteSignerList.length > 0) {
+      validatorAddresses = cachedRemoteSignerList.map((v) => ({ nodeName: v.nodeName, address: v.address }));
+    }
+  } else {
+    try {
+      validatorAddresses = getEvmValidatorWallets(null, cfg).map((v) => ({
+        nodeName: v.nodeName,
+        address: v.address,
+      }));
+    } catch (_) {}
+  }
 
   return {
     ok: true,
@@ -1327,7 +1482,7 @@ function getPublicBridgeInfo(overrideConfig = null) {
       minConfirmations: cfg.minSiriusConfirmations,
     },
     quorum: {
-      mode: cfg.bridgeMode || (cfg.threshold === 1 ? 'single_signer_capped' : 'quorum'),
+      mode: remoteEndpoints.length > 0 ? 'isolated_local_signers' : (cfg.bridgeMode || (cfg.threshold === 1 ? 'single_signer_capped' : 'quorum')),
       threshold: cfg.threshold,
       validators: validatorAddresses,
     },
@@ -1404,4 +1559,6 @@ module.exports = {
   loadBridgeCircuitBreakerState,
   getBridgeCircuitBreakerStatus,
   readSecretEnv,
+  getRemoteBscSignerEndpoints,
+  refreshRemoteSignerMetadata,
 };

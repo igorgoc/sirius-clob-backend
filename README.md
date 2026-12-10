@@ -9,17 +9,17 @@ Backend API, relayer, matching engine, and BSC bridge smart contracts for the Si
 ## Honest Trust Model (Single-Operator Capped Beta)
 Production runs on a **single dedicated Ubuntu 24.04 x86_64 server** (`BRIDGE_MODE=single_host_capped`, see [docker-compose.prod.yml](docker-compose.prod.yml) and [docs/SERVER_HARDENING.md](docs/SERVER_HARDENING.md)).
 
-- **This is an operator-run capped beta, NOT a decentralized protocol and NOT process-separated on the BSC bridge side.**
-- In `BRIDGE_MODE=single_host_capped`, `clob-api` holds the BSC EVM validator keys (signing EIP-712 withdrawals in-process via `signWithdrawalQuorum`), the relayer gas key, and the Sirius hot-float key (all loaded from RAM-only `tmpfs` Docker secrets). The `signer-1..3` containers are **Sirius L1 gRPC/WASM executors**, not BSC EVM signers. A compromise of the `clob-api` process gives the BSC-side quorum, relayer, and hot-float.
-- Safety is enforced through **strict on-chain caps** (`maxSingleWithdrawWei`, `maxDailyWithdrawWei`, `maxTotalDepositWei`), **offline governance & guardian key separation**, a **48-hour on-chain Timelock** (`BridgeTimelock`), and **external zero-key monitoring** — not validator decentralization or process separation.
-- See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the full blast-radius analysis and [docs/LOCAL_BSC_SIGNER_SEPARATION_DESIGN.md](docs/LOCAL_BSC_SIGNER_SEPARATION_DESIGN.md) for the planned local EVM signer separation design.
+- **This is an operator-run single-host capped beta, NOT a multi-host decentralized protocol.**
+- **Local BSC Signer Separation:** The 3 BSC EVM validator keys live in 3 isolated non-root containers (`bsc-signer-1..3`, UIDs `1011..1013`, 1 key each) that independently query Sirius L1 to verify burn finality, recipient memo, amount, and fee before signing. `clob-api` (UID `1004`) holds **zero** BSC EVM validator keys, so a compromise of `clob-api` cannot forge BSC withdrawals. (`signer-1..3` remain Sirius L1 gRPC/WASM executors.)
+- Because all containers still share one host kernel, safety against host compromise is enforced through **strict on-chain caps** (`maxSingleWithdrawWei`, `maxDailyWithdrawWei`, `maxTotalDepositWei`), **offline governance & guardian key separation**, a **48-hour on-chain Timelock** (`BridgeTimelock`), and **external zero-key monitoring**.
+- See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) and [docs/LOCAL_BSC_SIGNER_SEPARATION_DESIGN.md](docs/LOCAL_BSC_SIGNER_SEPARATION_DESIGN.md).
 
 ### Who Holds Which Key
 | Role / Key | Where It Lives | Capabilities |
 | :--- | :--- | :--- |
 | **Multisig Admin (`Safe`)** | Offline hardware signers (NEVER on VPS) | Proposes/executes Timelock calls (48h delay on Mainnet); holds `UNPAUSER_ROLE` (instant unpause) and `RISK_REDUCER_ROLE` (instant cap lowering, token disable, validator removal down to floor). |
 | **Guardian (`GUARDIAN_ROLE`)** | Offline hardware / mobile wallet (NEVER on VPS) | Can **only** call `SiriusBridgeVault.pause()`. |
-| **BSC Bridge Validator Keys (2-of-3 / 3-of-5)** | RAM-only `tmpfs` Docker secrets mounted into `clob-api` (in-process `signWithdrawalQuorum`) | Sign EIP-712 BSC withdrawal proofs. *(Not process-separated from `clob-api` in `single_host_capped` beta; protected by on-chain caps, Timelock, Guardian pause & monitoring.)* |
+| **BSC Bridge Validator Keys (`bsc-signer-1..3`)** | RAM-only `tmpfs` Docker secrets (`1011..1013`, `0400`) — 1 key per isolated container (`clob-api` holds 0 validator keys) | Independently verify Sirius L1 burn finality/memo/amount and sign EIP-712 BSC withdrawal proofs. |
 | **Sirius L1 Executor Keystores (`signer-1..3`)** | Encrypted AES-256-GCM + scrypt keystores (`validator_key.enc`) in `signer-1..3` containers | Sirius L1 gRPC/WASM executors (not BSC EVM bridge signers). |
 | **Relayer EOA (`BSC_BRIDGE_RELAYER_PK`)** | Hot gas-only wallet on VPS | Submits already-signed withdrawals and sweeps CREATE2 deposit forwarders. Cannot forge signatures. |
 | **Sirius Hot-Float Wallet (`SIRIUS_BRIDGE_HOT_FLOAT_PK`)** | Capped hot wallet on VPS (distinct from offline mosaic creator/mint key) | Sends pre-minted wBNB/wUSDT to depositors up to the hot-float cap. |

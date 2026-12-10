@@ -2,16 +2,15 @@
 #
 # Security architecture:
 # - Separate unprivileged containers (non-root UIDs, read-only rootfs, all Linux capabilities dropped).
-# - signer-1..3 are Sirius L1 gRPC/WASM executors mounting encrypted Sirius keystores (:ro).
-# - DISCLOSURE: In BRIDGE_MODE=single_host_capped, clob-api mounts the BSC EVM validator keys,
-#   relayer key, and Sirius hot-float key via RAM Docker secrets and signs BSC withdrawals in-process
-#   (NOT process-separated). Protection is on-chain caps, 48h Timelock, Guardian pause & Watchtower.
-# - Admin, unpauser, and guardian private keys NEVER exist on this host.
-# - ALL hot private keys and keystore passphrases are delivered as Docker secrets from RAM-only
-#   tmpfs (/run/sirius-secrets) via *_FILE env vars — NEVER via env_file, so Docker's on-disk
-#   /var/lib/docker/containers/*/config.v2.json contains ZERO plaintext private keys.
-# - restart: "no" ensures a host reboot NEVER starts bridge services without an operator RAM unlock
-#   (`sudo bash scripts/unlock_thinkpad_ram_keys.sh --up`).
+# - signer-1..3 (UIDs 1001..1003) are Sirius L1 gRPC/WASM executors mounting encrypted Sirius keystores (:ro).
+# - bsc-signer-1..3 (UIDs 1011..1013) are isolated BSC EVM bridge signers; each holds ONLY its 1 EVM
+#   validator key via RAM Docker secret and independently verifies Sirius L1 burn finality before signing.
+# - clob-api (UID 1004) holds ZERO BSC EVM validator keys — a compromise of clob-api CANNOT forge BSC
+#   withdrawals for non-existent or tampered Sirius burns. (Host root compromise still sees the same
+#   kernel; protection remains bounded by on-chain caps, 48h Timelock, Guardian pause & Watchtower.)
+# - ALL hot private keys, keystore passphrases, and inter-container signer auth tokens live strictly
+#   in RAM-only tmpfs (/run/sirius-secrets, mode 0400 per-UID) — ZERO plaintext keys in Docker metadata.
+# - restart: "no" ensures a host reboot NEVER starts bridge services without an operator RAM unlock.
 
 services:
   signer-1:
@@ -75,6 +74,87 @@ services:
     networks: [internal]
     restart: "no"
 
+  bsc-signer-1:
+    image: sirius-clob-backend:latest
+    user: "1011:1011"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node", "dashboard/bsc_evm_signer_daemon.js", "7001"]
+    env_file:
+      - /etc/sirius-clob/api.env
+    environment:
+      NODE_ENV: production
+      SIRIUS_NETWORK: mainnet
+      BSC_SIGNER_NODE_NAME: bsc-signer-1
+      BSC_SIGNER_PORT: "7001"
+      SIRIUS_SIGNER_RPC_URL: https://arcturus.xpxsirius.io
+      BSC_SIGNER_PK_FILE: /run/secrets/bsc_bridge_validator_1_pk
+      BSC_SIGNER_AUTH_TOKEN_FILE: /run/secrets/bsc_signer_auth_token_1
+      BSC_SIGNER_DB_PATH: /app/signer-data/signer.db
+    volumes:
+      - ./data/bsc-signer-1:/app/signer-data:rw
+    secrets:
+      - bsc_bridge_validator_1_pk
+      - bsc_signer_auth_token_1
+    tmpfs: ["/tmp"]
+    networks: [internal]
+    restart: "no"
+
+  bsc-signer-2:
+    image: sirius-clob-backend:latest
+    user: "1012:1012"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node", "dashboard/bsc_evm_signer_daemon.js", "7002"]
+    env_file:
+      - /etc/sirius-clob/api.env
+    environment:
+      NODE_ENV: production
+      SIRIUS_NETWORK: mainnet
+      BSC_SIGNER_NODE_NAME: bsc-signer-2
+      BSC_SIGNER_PORT: "7002"
+      SIRIUS_SIGNER_RPC_URL: https://betelgeuse.xpxsirius.io
+      BSC_SIGNER_PK_FILE: /run/secrets/bsc_bridge_validator_2_pk
+      BSC_SIGNER_AUTH_TOKEN_FILE: /run/secrets/bsc_signer_auth_token_2
+      BSC_SIGNER_DB_PATH: /app/signer-data/signer.db
+    volumes:
+      - ./data/bsc-signer-2:/app/signer-data:rw
+    secrets:
+      - bsc_bridge_validator_2_pk
+      - bsc_signer_auth_token_2
+    tmpfs: ["/tmp"]
+    networks: [internal]
+    restart: "no"
+
+  bsc-signer-3:
+    image: sirius-clob-backend:latest
+    user: "1013:1013"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["node", "dashboard/bsc_evm_signer_daemon.js", "7003"]
+    env_file:
+      - /etc/sirius-clob/api.env
+    environment:
+      NODE_ENV: production
+      SIRIUS_NETWORK: mainnet
+      BSC_SIGNER_NODE_NAME: bsc-signer-3
+      BSC_SIGNER_PORT: "7003"
+      SIRIUS_SIGNER_RPC_URL: https://aldebaran.xpxsirius.io
+      BSC_SIGNER_PK_FILE: /run/secrets/bsc_bridge_validator_3_pk
+      BSC_SIGNER_AUTH_TOKEN_FILE: /run/secrets/bsc_signer_auth_token_3
+      BSC_SIGNER_DB_PATH: /app/signer-data/signer.db
+    volumes:
+      - ./data/bsc-signer-3:/app/signer-data:rw
+    secrets:
+      - bsc_bridge_validator_3_pk
+      - bsc_signer_auth_token_3
+    tmpfs: ["/tmp"]
+    networks: [internal]
+    restart: "no"
+
   clob-api:
     image: sirius-clob-backend:latest
     user: "1004:1004"
@@ -92,15 +172,12 @@ services:
       BRIDGE_MODE: single_host_capped
       BSC_BRIDGE_RELAYER_PK_FILE: /run/secrets/bsc_bridge_relayer_pk
       SIRIUS_BRIDGE_HOT_FLOAT_PK_FILE: /run/secrets/sirius_bridge_hot_float_pk
-      BSC_BRIDGE_VALIDATOR_1_PK_FILE: /run/secrets/bsc_bridge_validator_1_pk
-      BSC_BRIDGE_VALIDATOR_2_PK_FILE: /run/secrets/bsc_bridge_validator_2_pk
-      BSC_BRIDGE_VALIDATOR_3_PK_FILE: /run/secrets/bsc_bridge_validator_3_pk
+      BSC_SIGNER_ENDPOINTS: http://bsc-signer-1:7001,http://bsc-signer-2:7002,http://bsc-signer-3:7003
+      BSC_SIGNER_AUTH_TOKEN_FILE: /run/secrets/bsc_signer_auth_token_api
     secrets:
       - bsc_bridge_relayer_pk
       - sirius_bridge_hot_float_pk
-      - bsc_bridge_validator_1_pk
-      - bsc_bridge_validator_2_pk
-      - bsc_bridge_validator_3_pk
+      - bsc_signer_auth_token_api
     ports:
       - "127.0.0.1:8088:8088"
     volumes:
@@ -110,6 +187,9 @@ services:
       - signer-1
       - signer-2
       - signer-3
+      - bsc-signer-1
+      - bsc-signer-2
+      - bsc-signer-3
     networks: [internal]
     restart: "no"
 
@@ -130,6 +210,14 @@ secrets:
     file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_bridge_validator_2_pk
   bsc_bridge_validator_3_pk:
     file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_bridge_validator_3_pk
+  bsc_signer_auth_token_api:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_signer_auth_token_api
+  bsc_signer_auth_token_1:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_signer_auth_token_1
+  bsc_signer_auth_token_2:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_signer_auth_token_2
+  bsc_signer_auth_token_3:
+    file: ${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}/bsc_signer_auth_token_3
 
 networks:
   internal:

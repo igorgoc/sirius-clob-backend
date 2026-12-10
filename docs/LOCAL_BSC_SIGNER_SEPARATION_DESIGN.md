@@ -1,6 +1,6 @@
-# Design Note: Minimal Local BSC EVM Signer Separation (Design Only — Not Yet Implemented)
+# Design Note: Minimal Local BSC EVM Signer Separation (Implemented)
 
-> **Status:** Design Only (for review before implementation).
+> **Status:** Implemented (`dashboard/bsc_evm_signer_daemon.js`, `dashboard/bsc_bridge_quorum.js`, `docker-compose.prod.yml`, `docker-compose.testnet-2of3-soak.yml`, `scripts/test_local_bsc_signer_separation.js`).
 > **Goal:** Remove all BSC EVM validator private keys (`BSC_BRIDGE_VALIDATOR_{1,2,3}_PK`) from `clob-api` so that a compromise of the public-facing API/relayer process can **never** forge BSC withdrawal signatures for non-existent or tampered Sirius burns.
 
 ---
