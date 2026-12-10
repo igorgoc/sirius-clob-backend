@@ -12,7 +12,7 @@ Even if someone steals your ThinkPad from your house, they **cannot** reach any 
 
 | Name | Where You Keep It | What It Does (Plain English) | How to Back It Up |
 |---|---|---|---|
-| **BSC Mainnet Gnosis Safe** *(2-of-3 hardware wallets)* | Your 2–3 hardware wallets (Ledger/Trezor), offline | The **master owner** of the bridge. Lets you change limits, replace a bad validator, collect fees, or unpause the bridge. Any big change waits **48 hours** so you have time to stop an attacker. | Write down each hardware wallet's 24-word seed phrase on paper and store in separate safe places. |
+| **BSC Mainnet Gnosis Safe** *(2-of-3 hardware wallets)* | Your 3 Safe signer devices/keys (e.g., 2–3 hardware wallets), offline | The **master owner** of the bridge (`admin`, `UNPAUSER_ROLE`, and `RISK_REDUCER_ROLE` all on this one Safe). Lets you change limits, replace a bad validator, or collect fees (after **48h Timelock delay**), and immediately unpause or lower caps in an emergency. | Write down each hardware wallet's 24-word seed phrase on paper and store in separate safe places. |
 | **Phone Guardian Wallet** | MetaMask on your phone (keep ~$10 of BNB for gas) | Your **emergency red brake button**. Opens `/guardian-pause.html` to freeze the bridge in 15 seconds if anything looks suspicious. Cannot move user money or unpause. | Write down its seed phrase on paper in a safe. |
 | **Sirius Cold Mosaic Creator Wallet *(convert to 2-of-2 Sirius Multisig)*** | Offline Sirius multisig account (`X...`) controlled by 2 separate offline cosigner keys, never on ThinkPad | Creates your official Mainnet `wbnb` and `wusdt` tokens, refills the ThinkPad's hot wallet when it runs low, and **renews the `siriusdex` name once a year**. Converting it to a **2-of-2 Sirius native multisig** means neither a server hack nor a single stolen paper backup can ever print fake tokens. | Store Cosigner Key #1 and Cosigner Key #2 on paper in **two separate safe places**. |
 | **Backup Decryption Key (`AGE-SECRET-KEY-1...`)** | Printed on paper in your safe (deleted from laptop) | Unlocks your nightly encrypted Cloudflare R2 backups if your ThinkPad breaks or gets stolen. | Keep 2 printed paper copies in separate safe places. |
@@ -56,7 +56,8 @@ These go into `/etc/sirius-clob/api.env` on the ThinkPad and GitHub Variables. A
 | **`SIRIUS_BNB_MOSAIC_ID`** | Sirius Mainnet | The ID number of your Mainnet wrapped BNB token (`siriusdex.bnb` / `wbnb`). |
 | **`SIRIUS_USDT_MOSAIC_ID`** | Sirius Mainnet | The ID number of your Mainnet wrapped USDT token (`siriusdex.usdt` / `wusdt`). |
 | **`SIRIUS_MAINNET_BRIDGE_ADDRESS`** | Sirius Mainnet | The public Sirius address (`X...`) where users send `wbnb`/`wusdt` when withdrawing back to BSC. |
-| **`SIRIUS_MAINNET_HOT_FLOAT_ADDRESS`** | Sirius Mainnet | The public Sirius address (`X...`) of your small spending wallet (so the Watchtower can count your tokens). |
+| **`SIRIUS_MAINNET_HOT_FLOAT_ADDRESS`** | Sirius Mainnet | The public Sirius address (`X...`) of your small spending wallet (used by Watchtower and required by `bsc-signer-1..3` `forbiddenBurnSenders`). |
+| **`SIRIUS_MAINNET_COLD_ISSUER_ADDRESS`** | Sirius Mainnet | The public Sirius address (`X...`) of your offline Cold Mosaic Creator (required by `bsc-signer-1..3` `forbiddenBurnSenders` so signers refuse to boot without it). |
 | **`age1...` Public Backup Key** | ThinkPad only | The **lock-only** half of your paper backup key. Lets the ThinkPad lock nightly backups, but cannot unlock them. |
 
 ---

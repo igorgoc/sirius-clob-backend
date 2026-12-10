@@ -24,7 +24,15 @@ SIRIUS_BNB_MOSAIC_ID = "3CC1D3CE7447B6F9"
 SIRIUS_USDT_MOSAIC_ID = "4430AEFEF7E15D0C"
 
 # Keep "false" on Testnet (faucet tokens aren't backed by BSC Vault); MUST be "true" on Mainnet!
+# On Mainnet, the Watchtower refuses to run and alerts loudly on every tick if ALERT_ON_RESERVE_DEFICIT != "true".
 ALERT_ON_RESERVE_DEFICIT = "false"
+
+# Testnet shadow solvency check: exercises the real 1:1 deficit logic every 10 min during the soak
+# while subtracting documented legacy Testnet faucet-minted baselines (strictly ignored on Mainnet!).
+SHADOW_SOLVENCY_ENABLED = "true"
+SHADOW_SOLVENCY_EXCLUDE_BNB_ATOMIC = "0"
+SHADOW_SOLVENCY_EXCLUDE_USDT_ATOMIC = "0"
+ALERT_ON_SHADOW_DEFICIT = "false"
 
 # Secrets to add in Cloudflare Dashboard -> Worker -> Settings -> Variables and Secrets:
 #   BRIDGE_TELEGRAM_BOT_TOKEN

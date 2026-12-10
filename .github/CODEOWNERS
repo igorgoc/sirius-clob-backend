@@ -1,0 +1,17 @@
+# Money-path & bridge infrastructure ownership
+# All changes to bridge contracts, signers, quorum, compose stacks, watchtower,
+# and secret-unlock scripts MUST go through a Pull Request with green CI before merge.
+
+/dashboard/bsc_bridge_quorum.js          @igorgoc
+/dashboard/bsc_evm_signer_daemon.js      @igorgoc
+/dashboard/bridge_relayer.js             @igorgoc
+/dashboard/bridge_watchtower.js          @igorgoc
+/dashboard/bridge_abi.json               @igorgoc
+/contracts/                              @igorgoc
+/cloudflare-watchtower/                  @igorgoc
+/docker-compose.prod.yml                 @igorgoc
+/docker-compose.testnet-2of3-soak.yml    @igorgoc
+/scripts/unlock_thinkpad_ram_keys.sh     @igorgoc
+/scripts/check_no_keys_on_disk.sh        @igorgoc
+/scripts/update_sirius.sh                @igorgoc
+/scripts/status.sh                       @igorgoc

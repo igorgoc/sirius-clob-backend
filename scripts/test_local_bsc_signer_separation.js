@@ -30,6 +30,10 @@ const AUTH_TOKEN = 'test-signer-auth-token-' + crypto.randomBytes(16).toString('
 const VAULT_ADDR = '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3';
 const BRIDGE_ACCOUNT = sdk.Account.generateNewAccount(168, 1);
 const BRIDGE_ADDR = BRIDGE_ACCOUNT.address.plain();
+const HOT_FLOAT_ACCOUNT = sdk.Account.generateNewAccount(168, 1);
+const HOT_FLOAT_ADDR = HOT_FLOAT_ACCOUNT.address.plain();
+const COLD_ISSUER_ACCOUNT = sdk.Account.generateNewAccount(168, 1);
+const COLD_ISSUER_ADDR = COLD_ISSUER_ACCOUNT.address.plain();
 const HONEST_USER_ACCOUNT = sdk.Account.generateNewAccount(168, 1);
 const OTHER_SIRIUS_ADDR = 'VAOWUS66CI4S4FOUHCG3XPJZYWRQMW6KGJNLFXNG';
 const HONEST_RECIPIENT = '0xC2be0F77ff7688437e276Ab52F91d830185E5B83';
@@ -82,6 +86,8 @@ function buildTestConfig() {
     bscChainId: 97,
     vaultAddress: VAULT_ADDR,
     siriusBridgeAddress: BRIDGE_ADDR,
+    siriusHotFloatAddress: HOT_FLOAT_ADDR,
+    siriusColdIssuerAddress: COLD_ISSUER_ADDR,
     minSiriusConfirmations: 2,
     threshold: 2,
     tokens: {
@@ -737,6 +743,237 @@ async function run() {
         assert.strictEqual(okTestnet.mode, 'testnet');
       } finally {
         fs.rmSync(cleanSecretsDir, { recursive: true, force: true });
+      }
+    });
+
+    // 13. Signer sender guard: refuses to start unless bridge, hot-float AND cold issuer are all valid
+    await test('13. Signer refuses startup if hot-float, cold-issuer, or bridge address is missing/wrong-network & exposes list in /health', async () => {
+      const savedEnvKeys = [
+        'SIRIUS_TESTNET_HOT_FLOAT_ADDRESS',
+        'SIRIUS_MAINNET_HOT_FLOAT_ADDRESS',
+        'SIRIUS_BRIDGE_HOT_FLOAT_ADDRESS',
+        'SIRIUS_HOT_FLOAT_ADDRESS',
+        'SIRIUS_TESTNET_COLD_ISSUER_ADDRESS',
+        'SIRIUS_MAINNET_COLD_ISSUER_ADDRESS',
+        'SIRIUS_BRIDGE_COLD_ISSUER_ADDRESS',
+        'SIRIUS_COLD_ISSUER_ADDRESS',
+      ];
+      const savedEnv = Object.fromEntries(savedEnvKeys.map((k) => [k, process.env[k]]));
+      for (const k of savedEnvKeys) delete process.env[k];
+
+      try {
+        const makeSigner = (cfgOverride) =>
+          createBscEvmSignerServer({
+            nodeName: 'guard-test-signer',
+            privateKey: valWallets[0].privateKey,
+            authToken: AUTH_TOKEN,
+            overrideConfig: cfgOverride,
+            dbPath: ':memory:',
+            fetchSiriusTxAndHeight: fetchMock,
+            quietStartup: true,
+          });
+
+        // 13a. Missing hot-float address on Testnet => REFUSED
+        assert.throws(
+          () => makeSigner({ ...cfg, siriusHotFloatAddress: '' }),
+          /FAIL-CLOSED: forbiddenBurnSenders is missing required testnet2 \(V\.\.\.\) address\(es\):.*siriusHotFloatAddress/,
+          'Missing hot-float address on Testnet must refuse startup'
+        );
+
+        // 13b. Missing cold-issuer address on Testnet => REFUSED
+        assert.throws(
+          () => makeSigner({ ...cfg, siriusColdIssuerAddress: '' }),
+          /FAIL-CLOSED: forbiddenBurnSenders is missing required testnet2 \(V\.\.\.\) address\(es\):.*siriusColdIssuerAddress/,
+          'Missing cold-issuer address on Testnet must refuse startup'
+        );
+
+        // 13c. Missing bridge address on Testnet => REFUSED
+        assert.throws(
+          () => makeSigner({ ...cfg, siriusBridgeAddress: '' }),
+          /FAIL-CLOSED: forbiddenBurnSenders is missing required testnet2 \(V\.\.\.\) address\(es\):.*siriusBridgeAddress/,
+          'Missing bridge address on Testnet must refuse startup'
+        );
+
+        // 13d. Mainnet missing hot-float or using V... (Testnet prefix) => REFUSED
+        const mainnetBridge = sdk.Account.generateNewAccount(184, 1).address.plain();
+        const mainnetHot = sdk.Account.generateNewAccount(184, 1).address.plain();
+        const mainnetCold = sdk.Account.generateNewAccount(184, 1).address.plain();
+        const mainnetCfgBase = {
+          ...cfg,
+          isMainnet: true,
+          networkEnv: 'mainnet',
+          bscChainId: 56,
+          siriusBridgeAddress: mainnetBridge,
+          siriusHotFloatAddress: mainnetHot,
+          siriusColdIssuerAddress: mainnetCold,
+        };
+        assert.throws(
+          () => makeSigner({ ...mainnetCfgBase, siriusHotFloatAddress: '' }),
+          /FAIL-CLOSED: forbiddenBurnSenders is missing required mainnet \(X\.\.\.\) address\(es\):.*siriusHotFloatAddress/,
+          'Missing hot-float address on Mainnet must refuse startup'
+        );
+        assert.throws(
+          () => makeSigner({ ...mainnetCfgBase, siriusHotFloatAddress: HOT_FLOAT_ADDR }),
+          /FAIL-CLOSED: forbiddenBurnSenders is missing required mainnet \(X\.\.\.\) address\(es\):.*siriusHotFloatAddress/,
+          'Testnet V... hot-float address on Mainnet must refuse startup'
+        );
+
+        // 13e. Valid all 3 => boots cleanly & /health exposes forbiddenBurnSenders + roles
+        const healthyInst = makeSigner(cfg);
+        const healthyUrl = await listenEphemeral(healthyInst);
+        try {
+          const hRes = await fetch(`${healthyUrl}/health`);
+          assert.strictEqual(hRes.status, 200);
+          const hJson = await hRes.json();
+          assert.strictEqual(hJson.ok, true);
+          assert.ok(Array.isArray(hJson.forbiddenBurnSenders));
+          assert.ok(hJson.forbiddenBurnSenders.includes(BRIDGE_ADDR));
+          assert.ok(hJson.forbiddenBurnSenders.includes(HOT_FLOAT_ADDR));
+          assert.ok(hJson.forbiddenBurnSenders.includes(COLD_ISSUER_ADDR));
+          assert.deepStrictEqual(hJson.forbiddenBurnSenderRoles, {
+            bridge: BRIDGE_ADDR,
+            hotFloat: HOT_FLOAT_ADDR,
+            coldIssuer: COLD_ISSUER_ADDR,
+          });
+        } finally {
+          await healthyInst.close();
+        }
+      } finally {
+        for (const [k, v] of Object.entries(savedEnv)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+      }
+    });
+
+    // 14. Real config path (ENV ONLY, zero test options): burn FROM hot-float & cold issuer refused!
+    await test('14. Real config path (env only, no overrideConfig/forbiddenBurnSenders options) blocks burns FROM hot-float & cold issuer', async () => {
+      const envBridgeAcct = sdk.Account.generateNewAccount(168, 1);
+      const envHotFloatAcct = sdk.Account.generateNewAccount(168, 1);
+      const envColdIssuerAcct = sdk.Account.generateNewAccount(168, 1);
+      const envHonestUserAcct = sdk.Account.generateNewAccount(168, 1);
+
+      const envBridgeAddr = envBridgeAcct.address.plain();
+      const envHotFloatAddr = envHotFloatAcct.address.plain();
+      const envColdIssuerAddr = envColdIssuerAcct.address.plain();
+
+      const envPatch = {
+        SIRIUS_NETWORK: 'testnet2',
+        SIRIUS_TESTNET_BRIDGE_ADDRESS: envBridgeAddr,
+        SIRIUS_TESTNET_HOT_FLOAT_ADDRESS: envHotFloatAddr,
+        SIRIUS_TESTNET_COLD_ISSUER_ADDRESS: envColdIssuerAddr,
+        BSC_SIGNER_NODE_NAME: 'env-only-signer-1',
+        BSC_SIGNER_PK: valWallets[0].privateKey,
+        BSC_SIGNER_AUTH_TOKEN: AUTH_TOKEN,
+        BSC_SIGNER_DB_PATH: ':memory:',
+        BSC_TESTNET_VAULT_ADDRESS: VAULT_ADDR,
+        BSC_BRIDGE_MIN_SIRIUS_CONFIRMATIONS: '2',
+      };
+      const prevEnv = {};
+      for (const [k, v] of Object.entries(envPatch)) {
+        prevEnv[k] = process.env[k];
+        process.env[k] = v;
+      }
+
+      const envTxs = new Map();
+      const envFetchMock = async (cleanHash) => {
+        const tx = envTxs.get(cleanHash) || null;
+        if (tx && tx.meta && !tx.meta.hash) tx.meta.hash = cleanHash;
+        return { tx, chainHeight: 2050 };
+      };
+
+      let envSigner = null;
+      try {
+        // Boot using ONLY real process.env config path (NO overrideConfig, NO forbiddenBurnSenders, NO privateKey/authToken options!)
+        envSigner = createBscEvmSignerServer({ fetchSiriusTxAndHeight: envFetchMock });
+        const envUrl = await listenEphemeral(envSigner);
+
+        assert.strictEqual(envSigner.forbiddenBurnSenderRoles.bridge, envBridgeAddr);
+        assert.strictEqual(envSigner.forbiddenBurnSenderRoles.hotFloat, envHotFloatAddr);
+        assert.strictEqual(envSigner.forbiddenBurnSenderRoles.coldIssuer, envColdIssuerAddr);
+
+        const hotFloatBurnHash = 'A1'.repeat(32);
+        const coldIssuerBurnHash = 'A2'.repeat(32);
+        const bridgeSelfBurnHash = 'A3'.repeat(32);
+        const honestUserBurnHash = 'A4'.repeat(32);
+
+        // Put confirmed burn txs into mock chain for each sender -> bridge address
+        envTxs.set(
+          hotFloatBurnHash,
+          buildMockSiriusBurnTx({
+            hash: hotFloatBurnHash,
+            height: 2000,
+            recipient: envBridgeAddr,
+            signer: envHotFloatAcct.publicKey,
+            memo: `BSC:${ATTACKER_RECIPIENT}`,
+          })
+        );
+        envTxs.set(
+          coldIssuerBurnHash,
+          buildMockSiriusBurnTx({
+            hash: coldIssuerBurnHash,
+            height: 2000,
+            recipient: envBridgeAddr,
+            signer: envColdIssuerAcct.publicKey,
+            memo: `BSC:${ATTACKER_RECIPIENT}`,
+          })
+        );
+        envTxs.set(
+          bridgeSelfBurnHash,
+          buildMockSiriusBurnTx({
+            hash: bridgeSelfBurnHash,
+            height: 2000,
+            recipient: envBridgeAddr,
+            signer: envBridgeAcct.publicKey,
+            memo: `BSC:${ATTACKER_RECIPIENT}`,
+          })
+        );
+        envTxs.set(
+          honestUserBurnHash,
+          buildMockSiriusBurnTx({
+            hash: honestUserBurnHash,
+            height: 2000,
+            recipient: envBridgeAddr,
+            signer: envHonestUserAcct.publicKey,
+            memo: `BSC:${HONEST_RECIPIENT}`,
+          })
+        );
+
+        const postSign = async (hash) => {
+          const r = await fetch(`${envUrl}/sign-withdrawal`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+            body: JSON.stringify({ siriusTxHash: hash }),
+          });
+          return { status: r.status, body: await r.json() };
+        };
+
+        // 14a. Burn FROM hot-float address => REFUSED (422 SELF_TRANSFER_REJECTED)
+        const rHot = await postSign(hotFloatBurnHash);
+        assert.strictEqual(rHot.status, 422, `Expected 422 for hot-float burn, got ${rHot.status}`);
+        assert.strictEqual(rHot.body.code, 'SELF_TRANSFER_REJECTED');
+
+        // 14b. Burn FROM cold issuer address => REFUSED (422 SELF_TRANSFER_REJECTED)
+        const rCold = await postSign(coldIssuerBurnHash);
+        assert.strictEqual(rCold.status, 422, `Expected 422 for cold-issuer burn, got ${rCold.status}`);
+        assert.strictEqual(rCold.body.code, 'SELF_TRANSFER_REJECTED');
+
+        // 14c. Burn FROM bridge address => REFUSED (422 SELF_TRANSFER_REJECTED)
+        const rBridge = await postSign(bridgeSelfBurnHash);
+        assert.strictEqual(rBridge.status, 422, `Expected 422 for bridge self-burn, got ${rBridge.status}`);
+        assert.strictEqual(rBridge.body.code, 'SELF_TRANSFER_REJECTED');
+
+        // 14d. Burn FROM honest user => ACCEPTED (200 ok: true)
+        const rHonest = await postSign(honestUserBurnHash);
+        assert.strictEqual(rHonest.status, 200, `Expected 200 for honest burn, got ${rHonest.status}: ${JSON.stringify(rHonest.body)}`);
+        assert.strictEqual(rHonest.body.ok, true);
+        assert.ok(rHonest.body.signature && rHonest.body.signature.startsWith('0x'));
+      } finally {
+        if (envSigner) await envSigner.close();
+        for (const [k, v] of Object.entries(prevEnv)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
       }
     });
   } finally {

@@ -102,7 +102,43 @@ else
   bad "Could not read /api/bridge/reserves from ${API_URL}"
 fi
 
-# 3. Last Encrypted Backup Age
+# 3. Isolated BSC Signers (bsc-signer-1..3) & forbiddenBurnSenders Guard
+if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^sirius-clob-clob-api-1$'; then
+  SIGNER_UP=0
+  for i in 1 2 3; do
+    PORT=$((7000 + i))
+    SH_JSON="$(docker exec sirius-clob-clob-api-1 curl -fsS --max-time 4 "http://bsc-signer-${i}:${PORT}/health" 2>/dev/null || true)"
+    if [ -n "$SH_JSON" ] && echo "$SH_JSON" | grep -q '"ok":true'; then
+      SIGNER_UP=$((SIGNER_UP + 1))
+      GUARD_INFO="$(node -e '
+        try {
+          const d = JSON.parse(process.argv[1]);
+          const r = d.forbiddenBurnSenderRoles || {};
+          const list = Array.isArray(d.forbiddenBurnSenders) ? d.forbiddenBurnSenders : [];
+          const hasAll = Boolean(r.bridge && r.hotFloat && r.coldIssuer &&
+            list.includes(r.bridge) && list.includes(r.hotFloat) && list.includes(r.coldIssuer));
+          console.log((hasAll ? "OK|" : "BAD|") + list.join(",") + "|bridge=" + (r.bridge || "MISSING") + ",hotFloat=" + (r.hotFloat || "MISSING") + ",coldIssuer=" + (r.coldIssuer || "MISSING"));
+        } catch (e) { console.log("BAD|parse_error"); }
+      ' "$SH_JSON" 2>/dev/null || echo "BAD|node_error")"
+      GUARD_STATUS="$(echo "$GUARD_INFO" | cut -d'|' -f1)"
+      GUARD_ROLES="$(echo "$GUARD_INFO" | cut -d'|' -f3)"
+      if [ "$GUARD_STATUS" = "OK" ]; then
+        ok "bsc-signer-${i} UP; forbiddenBurnSenders enforced (${GUARD_ROLES})"
+      else
+        bad "bsc-signer-${i} MISSING required forbiddenBurnSenders (${GUARD_INFO})"
+      fi
+    else
+      warn "bsc-signer-${i} is unreachable on bsc-signer-net:${PORT}"
+    fi
+  done
+  if [ "$SIGNER_UP" -lt 2 ]; then
+    bad "Only ${SIGNER_UP}/3 isolated bsc-signers are UP (2-of-3 quorum unavailable!)"
+  fi
+else
+  warn "Isolated bsc-signer-1..3 Docker check skipped (clob-api container not detected locally)"
+fi
+
+# 4. Last Encrypted Backup Age
 LATEST_BACKUP="$(ls -t "$BACKUP_DIR"/*.tar.gz.age 2>/dev/null | head -n 1 || true)"
 if [ -n "$LATEST_BACKUP" ]; then
   NOW_SEC="$(date +%s)"
