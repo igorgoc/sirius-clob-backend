@@ -346,6 +346,29 @@ async function findExistingSiriusDepositDelivery(
 }
 
 /**
+ * Compute the highest BSC block safe to settle:
+ *   min(latestBlock - minConfirmations + 1, finalizedBlockNumber)
+ * Falls back cleanly to `latestBlock - minConfirmations + 1` if the RPC provider does not support
+ * the `'finalized'` block tag (e.g., some public test endpoints or mock providers).
+ */
+async function resolveSafeFinalizedBscBlock(provider, latestBlock, minConfirmations) {
+  const confSafe = latestBlock - minConfirmations + 1;
+  if (confSafe < 0) return confSafe;
+  if (provider && typeof provider.getBlock === 'function') {
+    try {
+      const finBlk = await provider.getBlock('finalized');
+      const finNum = Number(finBlk?.number);
+      if (Number.isInteger(finNum) && finNum >= 0 && finNum <= latestBlock) {
+        return Math.min(confSafe, finNum);
+      }
+    } catch (_) {
+      // Graceful fallback when an RPC node does not implement the 'finalized' tag
+    }
+  }
+  return confSafe;
+}
+
+/**
  * Worker 2: Scan finalized BSC SiriusBridgeVault Deposited(...) events and settle onto Sirius L1.
  * Crash-safe two-phase settlement: transitions to QUORUM_SIGNED before Sirius broadcast and
  * reconciles against on-chain Sirius incoming transfers on crash-recovery to eliminate double-mint.
@@ -380,7 +403,7 @@ async function scanAndSettleBscDeposits({
   for (const cand of candidateProviders) {
     try {
       const lb = Number(await cand.getBlockNumber());
-      const safeLatest = lb - cfg.minBscConfirmations + 1;
+      const safeLatest = await resolveSafeFinalizedBscBlock(cand, lb, cfg.minBscConfirmations);
       if (safeLatest < 0) return { scannedBlocks: 0, settled: 0, skipped: false };
 
       let fb;
@@ -885,6 +908,7 @@ module.exports = {
   defaultDeliverSiriusDeposit,
   findExistingSiriusDepositDelivery,
   sweepWatchedForwarders,
+  resolveSafeFinalizedBscBlock,
   scanAndSettleBscDeposits,
   scanSiriusBurnWithdrawals,
   relaySignedBscWithdrawals,

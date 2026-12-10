@@ -573,13 +573,175 @@ async function pollGovernanceEvents({
   return { ok: false, error: 'All BSC RPC URLs unavailable for governance event polling', alerts: [] };
 }
 
+const VAULT_WITHDRAWN_IFACE = new ethers.Interface([
+  'event Withdrawn(bytes32 indexed siriusTxHash, address indexed token, address indexed recipient, uint256 amountWei, uint256 feeWei, uint256 netPayoutWei, address relayer)',
+]);
+const VAULT_WITHDRAWN_TOPIC = VAULT_WITHDRAWN_IFACE.getEvent('Withdrawn').topicHash;
+
+async function defaultVerifySiriusBurnExists(siriusTxHash, cfg) {
+  const cleanHash = String(siriusTxHash || '').replace(/^0x/i, '').trim().toUpperCase();
+  if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
+    return { exists: false, reason: 'INVALID_HASH' };
+  }
+  const nodes = cfg.isMainnet
+    ? [process.env.SIRIUS_MAINNET_NODE_URL || 'https://arcturus.xpxsirius.io', 'https://aldebaran.xpxsirius.io']
+    : (config.FAILOVER_NODES || ['https://api-2.testnet2.xpxsirius.io', 'https://api-1.testnet2.xpxsirius.io']);
+
+  let anyNodeReachable = false;
+  let allReturned404 = true;
+  const sdk = require('tsjs-xpx-chain-sdk');
+
+  for (const rawBase of nodes) {
+    const base = String(rawBase || '').replace(/\/$/, '');
+    if (!base) continue;
+    try {
+      const res = await fetch(`${base}/transactions/confirmed/${cleanHash}`, { signal: AbortSignal.timeout(7000) });
+      if (res.status === 404) {
+        anyNodeReachable = true;
+        continue;
+      }
+      if (!res.ok) continue;
+      anyNodeReachable = true;
+      allReturned404 = false;
+      const txWrap = await res.json();
+      const tx = txWrap?.transaction;
+      if (!tx || Number(tx.type) !== 16724) {
+        return { exists: false, reason: 'NOT_TRANSFER_TX' };
+      }
+      let recipientPlain = '';
+      try {
+        const rawRecip = String(tx.recipient || '');
+        recipientPlain = /^[VX][A-Z2-7]{39}$/i.test(rawRecip)
+          ? rawRecip.toUpperCase()
+          : sdk.Address.createFromEncoded(rawRecip).plain().toUpperCase();
+      } catch (_) {
+        return { exists: false, reason: 'UNPARSEABLE_RECIPIENT' };
+      }
+      if (cfg.siriusBridgeAddress && recipientPlain !== cfg.siriusBridgeAddress.toUpperCase()) {
+        return { exists: false, reason: `RECIPIENT_MISMATCH (${recipientPlain} != ${cfg.siriusBridgeAddress})` };
+      }
+      return { exists: true, reason: 'CONFIRMED_ON_SIRIUS' };
+    } catch (_) {}
+  }
+
+  if (!anyNodeReachable) {
+    return { exists: null, reason: 'ALL_SIRIUS_NODES_UNREACHABLE' };
+  }
+  if (allReturned404) {
+    return { exists: false, reason: 'NOT_FOUND_ON_SIRIUS' };
+  }
+  return { exists: null, reason: 'SIRIUS_RPC_INCONCLUSIVE' };
+}
+
+/**
+ * Audit every recent BSC Vault `Withdrawn(siriusTxHash, ...)` event against Sirius L1.
+ * Fires an immediate CRITICAL Telegram alert on ANY BSC payout that has NO matching confirmed Sirius burn,
+ * even if the amount is well below the 80% daily cap threshold.
+ */
+async function auditRecentBscWithdrawalsAgainstSirius({
+  overrideConfig = null,
+  overrideBscProvider = null,
+  overrideSiriusCheckFn = null,
+  alertFn = null,
+  customDb = null,
+} = {}) {
+  const cfg = overrideConfig || bridgeQuorum.getActiveBridgeConfig();
+  if (!cfg.vaultAddress || !ethers.isAddress(cfg.vaultAddress)) {
+    return { ok: true, skipped: true, checked: 0, unmatched: [] };
+  }
+  const sendAlert = alertFn || bridgeAlerts.sendBridgeAlert;
+  const checkSiriusBurn = overrideSiriusCheckFn || ((hash) => defaultVerifySiriusBurnExists(hash, cfg));
+  const cursorKey = `wt_withdrawn:${cfg.networkEnv}:${cfg.vaultAddress.toLowerCase()}`;
+
+  const runWithProvider = async (provider) => {
+    const latestBlock = Number(await provider.getBlockNumber());
+    if (!Number.isFinite(latestBlock) || latestBlock < 0) {
+      throw new Error('Invalid latestBlock from BSC RPC');
+    }
+    const savedRaw = clobDb.getBridgeCursor(cursorKey, customDb);
+    const savedBlock = savedRaw !== null && /^\d+$/.test(String(savedRaw)) ? Number(savedRaw) : null;
+    const fromBlock =
+      savedBlock !== null ? savedBlock + 1 : Math.max(0, latestBlock - GOV_POLL_LOOKBACK_BLOCKS);
+    if (fromBlock > latestBlock) {
+      return { ok: true, fromBlock, toBlock: latestBlock, checked: 0, unmatched: [] };
+    }
+    const toBlock = Math.min(latestBlock, fromBlock + GOV_POLL_MAX_RANGE - 1);
+    const logs = await provider.getLogs({
+      address: cfg.vaultAddress,
+      fromBlock,
+      toBlock,
+      topics: [VAULT_WITHDRAWN_TOPIC],
+    });
+
+    const unmatched = [];
+    let checked = 0;
+    for (const log of logs) {
+      let parsed = null;
+      try {
+        parsed = VAULT_WITHDRAWN_IFACE.parseLog(log);
+      } catch (_) {
+        continue;
+      }
+      if (!parsed) continue;
+      checked += 1;
+      const siriusHash = String(parsed.args.siriusTxHash || '').replace(/^0x/i, '').toUpperCase();
+      const verdict = await checkSiriusBurn(siriusHash, {
+        token: parsed.args.token,
+        recipient: parsed.args.recipient,
+        amountWei: parsed.args.amountWei.toString(),
+        netPayoutWei: parsed.args.netPayoutWei.toString(),
+        bscTxHash: log.transactionHash,
+        blockNumber: log.blockNumber,
+      });
+
+      if (verdict && verdict.exists === false) {
+        const title = `CRITICAL: UNMATCHED BSC WITHDRAWAL WITHOUT SIRIUS BURN (${cfg.networkEnv})`;
+        const body =
+          `BSC Vault released funds with NO matching confirmed Sirius burn!\n` +
+          `BSC Tx: ${log.transactionHash} (block #${log.blockNumber})\n` +
+          `Claimed Sirius Tx: ${siriusHash}\n` +
+          `Recipient: ${parsed.args.recipient}\n` +
+          `AmountWei: ${parsed.args.amountWei.toString()} (Net: ${parsed.args.netPayoutWei.toString()})\n` +
+          `Reason: ${verdict.reason || 'NOT_FOUND_ON_SIRIUS'}\n` +
+          `ACTION: Guardian should IMMEDIATELY pause the Vault!`;
+        const key = `wt:unmatched:${log.transactionHash}:${siriusHash}`;
+        unmatched.push({
+          bscTxHash: log.transactionHash,
+          blockNumber: log.blockNumber,
+          siriusTxHash: siriusHash,
+          recipient: parsed.args.recipient,
+          amountWei: parsed.args.amountWei.toString(),
+          reason: verdict.reason || 'NOT_FOUND_ON_SIRIUS',
+        });
+        await Promise.resolve(sendAlert(title, body, { key, cooldownMs: 0 })).catch(() => {});
+      }
+    }
+
+    clobDb.setBridgeCursor(cursorKey, String(toBlock), customDb);
+    return { ok: true, fromBlock, toBlock, checked, unmatched };
+  };
+
+  if (overrideBscProvider) {
+    return await runWithProvider(overrideBscProvider);
+  }
+  for (const url of cfg.bscRpcUrls || []) {
+    try {
+      const provider = new ethers.JsonRpcProvider(url, cfg.bscChainId, { staticNetwork: true });
+      return await runWithProvider(provider);
+    } catch (_) {}
+  }
+  return { ok: false, error: 'All BSC RPC URLs unavailable for withdrawal audit', checked: 0, unmatched: [] };
+}
+
 function startWatchtower() {
   if (watchtowerTimer) return;
   runReservesAudit({ autoPauseOnDeficit: true }).catch(() => {});
   pollGovernanceEvents().catch(() => {});
+  auditRecentBscWithdrawalsAgainstSirius().catch(() => {});
   watchtowerTimer = setInterval(() => {
     runReservesAudit({ autoPauseOnDeficit: true }).catch(() => {});
     pollGovernanceEvents().catch(() => {});
+    auditRecentBscWithdrawalsAgainstSirius().catch(() => {});
   }, WATCHTOWER_INTERVAL_MS);
   if (typeof watchtowerTimer.unref === 'function') watchtowerTimer.unref();
 }
@@ -599,6 +761,7 @@ module.exports = {
   evaluateSolvency,
   runReservesAudit,
   pollGovernanceEvents,
+  auditRecentBscWithdrawalsAgainstSirius,
   getPublicReservesReport,
   startWatchtower,
   stopWatchtower,

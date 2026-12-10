@@ -1332,5 +1332,91 @@ function createTempDb() {
     }
   });
 
+  await test('26. Watchtower alerts on ANY unmatched BSC Withdrawn release & Relayer enforces BSC finalized block tag', async () => {
+    const relayer = require('../dashboard/bridge_relayer');
+    // 26a. BSC finalized block tag clamping in bridge_relayer
+    assert.strictEqual(
+      await relayer.resolveSafeFinalizedBscBlock({ getBlock: async () => ({ number: 950 }) }, 1000, 20),
+      950,
+      'Must clamp to finalized block when finalized < tip - minConf'
+    );
+    assert.strictEqual(
+      await relayer.resolveSafeFinalizedBscBlock({ getBlock: async () => ({ number: 995 }) }, 1000, 20),
+      981,
+      'Must clamp to tip - minConf + 1 when finalized > tip - minConf'
+    );
+    assert.strictEqual(
+      await relayer.resolveSafeFinalizedBscBlock({ getBlock: async () => { throw new Error('unsupported tag'); } }, 1000, 20),
+      981,
+      'Must fall back gracefully when RPC does not support finalized tag'
+    );
+
+    // 26b. Watchtower unmatched BSC withdrawal alert
+    const iface = new ethers.Interface([
+      'event Withdrawn(bytes32 indexed siriusTxHash, address indexed token, address indexed recipient, uint256 amountWei, uint256 feeWei, uint256 netPayoutWei, address relayer)',
+    ]);
+    const validBurnHash = '0x' + 'AA'.repeat(32);
+    const forgedBurnHash = '0x' + 'FF'.repeat(32);
+    const recipient = '0x1111111111111111111111111111111111111111';
+    const relayerAddr = '0x2222222222222222222222222222222222222222';
+    const vaultAddr = '0x3333333333333333333333333333333333333333';
+
+    const makeLog = (siriusHash, bscTx, blk) => {
+      const enc = iface.encodeEventLog('Withdrawn', [
+        siriusHash,
+        ethers.ZeroAddress,
+        recipient,
+        ethers.parseEther('0.01'),
+        ethers.parseEther('0.001'),
+        ethers.parseEther('0.009'),
+        relayerAddr,
+      ]);
+      return {
+        address: vaultAddr,
+        blockNumber: blk,
+        transactionHash: bscTx,
+        topics: enc.topics,
+        data: enc.data,
+      };
+    };
+
+    const mockProvider = {
+      getBlockNumber: async () => 5000,
+      getLogs: async () => [
+        makeLog(validBurnHash, '0x' + '11'.repeat(32), 4998),
+        makeLog(forgedBurnHash, '0x' + '22'.repeat(32), 4999),
+      ],
+    };
+
+    const alerts = [];
+    const customDb = clobDb.getDb(path.join(os.tmpdir(), `wt_unmatched_${Date.now()}.sqlite`));
+    try {
+      const res = await watchtower.auditRecentBscWithdrawalsAgainstSirius({
+        overrideConfig: {
+          networkEnv: 'testnet2',
+          vaultAddress: vaultAddr,
+          bscChainId: 97,
+          siriusBridgeAddress: 'VAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+        },
+        overrideBscProvider: mockProvider,
+        overrideSiriusCheckFn: async (hash) => {
+          if (hash === 'AA'.repeat(32)) return { exists: true, reason: 'CONFIRMED_ON_SIRIUS' };
+          return { exists: false, reason: 'NOT_FOUND_ON_SIRIUS' };
+        },
+        alertFn: async (title, body) => { alerts.push({ title, body }); },
+        customDb,
+      });
+
+      assert.strictEqual(res.ok, true);
+      assert.strictEqual(res.checked, 2);
+      assert.strictEqual(res.unmatched.length, 1);
+      assert.strictEqual(res.unmatched[0].siriusTxHash, 'FF'.repeat(32));
+      assert.strictEqual(alerts.length, 1);
+      assert.ok(alerts[0].title.includes('UNMATCHED BSC WITHDRAWAL'));
+    } finally {
+      customDb.close();
+    }
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();

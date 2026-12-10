@@ -140,6 +140,14 @@ async function runExternalWatchtowerCycle({
     overrideBscProvider,
     alertFn,
   });
+
+  // 3b. Cross-check EVERY recent BSC Withdrawn(...) release against Sirius L1 burns
+  const withdrawalAudit = await bridgeWatchtower.auditRecentBscWithdrawalsAgainstSirius({
+    overrideConfig: cfg,
+    overrideBscProvider,
+    alertFn,
+  });
+
   if (gov.ok && Number.isInteger(gov.toBlock)) {
     try {
       fs.writeFileSync(stateFile, JSON.stringify({ lastBlock: gov.toBlock, updatedAt: new Date().toISOString() }));
@@ -149,7 +157,7 @@ async function runExternalWatchtowerCycle({
   // 4. Ping dead-man's-switch heartbeat ONLY after cycle completes cleanly
   const heartbeat = await pingDeadMansSwitch(heartbeatUrl, fetchFn);
 
-  return { ok: true, health, reserves, gov, heartbeat, previousBlock: savedBlock };
+  return { ok: true, health, reserves, gov, withdrawalAudit, heartbeat, previousBlock: savedBlock };
 }
 
 if (require.main === module) {
