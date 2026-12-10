@@ -88,7 +88,7 @@ async function defaultFetchSiriusTxAndHeight(rpcUrl, cleanHash) {
   if (!base) throw new Error('SIRIUS_SIGNER_RPC_URL is not configured');
 
   const [txRes, heightRes] = await Promise.all([
-    fetch(`${base}/transaction/${cleanHash}`, { signal: AbortSignal.timeout(8000) }),
+    fetch(`${base}/transactions/confirmed/${cleanHash}`, { signal: AbortSignal.timeout(8000) }),
     fetch(`${base}/chain/height`, { signal: AbortSignal.timeout(8000) }),
   ]);
 
