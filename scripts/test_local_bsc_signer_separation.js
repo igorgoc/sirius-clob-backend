@@ -16,6 +16,8 @@
  */
 
 const assert = require('assert');
+const http = require('http');
+const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -348,6 +350,73 @@ async function run() {
           `${file} clob-api section must NOT mount any bsc_bridge_validator_* key!`
         );
         assert.ok(apiSection.includes('BSC_SIGNER_ENDPOINTS:'), `${file} clob-api must configure BSC_SIGNER_ENDPOINTS`);
+      }
+    });
+
+    await test('9. Real HTTP Catapult REST test: defaultFetchSiriusTxAndHeight uses /transactions/confirmed/<hash> (never /transaction/)', async () => {
+      const hash = '99'.repeat(32);
+      const seenPaths = [];
+      const mockCatapultServer = http.createServer((req, res) => {
+        seenPaths.push(req.url);
+        if (req.url === `/transactions/confirmed/${hash}`) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(buildMockSiriusBurnTx({ height: 1005 })));
+          return;
+        }
+        if (req.url === '/chain/height') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ height: [1050, 0] }));
+          return;
+        }
+        // Explicitly return 404 for wrong /transaction/<hash> or unknown hashes
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'ResourceNotFound' }));
+      });
+
+      await new Promise((resolve) => mockCatapultServer.listen(0, '127.0.0.1', resolve));
+      const rpcPort = mockCatapultServer.address().port;
+
+      // Start a real signer with NO mocked fetchSiriusTxAndHeight — exercises real defaultFetchSiriusTxAndHeight over HTTP
+      const realHttpSigner = createBscEvmSignerServer({
+        nodeName: 'bsc-signer-http-test',
+        privateKey: valWallets[0].privateKey,
+        authToken: AUTH_TOKEN,
+        overrideConfig: cfg,
+        siriusRpcUrl: `http://127.0.0.1:${rpcPort}`,
+        dbPath: path.join(os.tmpdir(), `signer-http-test-${Date.now()}.db`),
+      });
+      await new Promise((resolve) => realHttpSigner.server.listen(0, '127.0.0.1', resolve));
+      const signerUrl = `http://127.0.0.1:${realHttpSigner.server.address().port}`;
+
+      try {
+        const deadline = Math.floor(Date.now() / 1000) + 1800;
+        const okRes = await fetch(`${signerUrl}/sign-withdrawal`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+          body: JSON.stringify({ siriusTxHash: hash, deadline }),
+        });
+        const okBody = await okRes.json();
+        assert.strictEqual(okRes.status, 200, `Expected 200 over real HTTP, got ${okRes.status}: ${JSON.stringify(okBody)}`);
+        assert.strictEqual(okBody.ok, true);
+        assert.ok(seenPaths.includes(`/transactions/confirmed/${hash}`), `Expected /transactions/confirmed/${hash}, saw ${JSON.stringify(seenPaths)}`);
+        assert.ok(seenPaths.includes('/chain/height'), `Expected /chain/height, saw ${JSON.stringify(seenPaths)}`);
+        assert.ok(!seenPaths.some((p) => p.startsWith('/transaction/')), `Must NEVER call /transaction/ singular path!`);
+
+        const recovered = ethers.verifyTypedData(okBody.domain, okBody.types, okBody.value, okBody.signature);
+        assert.strictEqual(recovered.toLowerCase(), valWallets[0].address.toLowerCase());
+
+        // Missing burn over real HTTP must still return 404 BURN_NOT_FOUND
+        const missingRes = await fetch(`${signerUrl}/sign-withdrawal`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+          body: JSON.stringify({ siriusTxHash: 'AB'.repeat(32), deadline }),
+        });
+        const missingBody = await missingRes.json();
+        assert.strictEqual(missingRes.status, 404);
+        assert.strictEqual(missingBody.code, 'BURN_NOT_FOUND');
+      } finally {
+        await realHttpSigner.close();
+        await new Promise((resolve) => mockCatapultServer.close(resolve));
       }
     });
   } finally {
