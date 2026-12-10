@@ -159,19 +159,66 @@ function createBscEvmSignerServer(options = {}) {
   const fetchSiriusTxAndHeight =
     options.fetchSiriusTxAndHeight || ((cleanHash) => defaultFetchSiriusTxAndHeight(siriusRpcUrls, cleanHash));
 
-  // Forbidden burn sender addresses (prevents compromised clob-api self-transfer / hot-float drain!)
+  // Forbidden burn sender addresses (prevents compromised clob-api self-transfer / hot-float / cold-issuer drain!)
+  // Fail closed at startup on BOTH Mainnet AND Testnet soak unless ALL THREE public addresses
+  // (Sirius bridge, hot-float, and cold issuer) are explicitly configured and valid for this network.
+  const siriusPrefix = cfg.isMainnet ? 'X' : 'V';
+  const normalizeSiriusAddr = (raw) => {
+    const clean = String(raw || '').replace(/[- ]/g, '').trim().toUpperCase();
+    return clean.startsWith(siriusPrefix) && /^[VX][A-Z2-7]{39}$/.test(clean) ? clean : '';
+  };
+
+  const requiredBridgeAddr = normalizeSiriusAddr(cfg.siriusBridgeAddress);
+  const requiredHotFloatAddr = normalizeSiriusAddr(
+    cfg.siriusHotFloatAddress ||
+      (cfg.isMainnet ? process.env.SIRIUS_MAINNET_HOT_FLOAT_ADDRESS : process.env.SIRIUS_TESTNET_HOT_FLOAT_ADDRESS) ||
+      process.env.SIRIUS_BRIDGE_HOT_FLOAT_ADDRESS ||
+      process.env.SIRIUS_HOT_FLOAT_ADDRESS
+  );
+  const requiredColdIssuerAddr = normalizeSiriusAddr(
+    cfg.siriusColdIssuerAddress ||
+      (cfg.isMainnet ? process.env.SIRIUS_MAINNET_COLD_ISSUER_ADDRESS : process.env.SIRIUS_TESTNET_COLD_ISSUER_ADDRESS) ||
+      process.env.SIRIUS_BRIDGE_COLD_ISSUER_ADDRESS ||
+      process.env.SIRIUS_COLD_ISSUER_ADDRESS
+  );
+
+  const missingForbiddenSenders = [];
+  if (!requiredBridgeAddr) missingForbiddenSenders.push('siriusBridgeAddress (SIRIUS_*_BRIDGE_ADDRESS)');
+  if (!requiredHotFloatAddr) {
+    missingForbiddenSenders.push(
+      'siriusHotFloatAddress (SIRIUS_MAINNET_HOT_FLOAT_ADDRESS / SIRIUS_TESTNET_HOT_FLOAT_ADDRESS / SIRIUS_BRIDGE_HOT_FLOAT_ADDRESS)'
+    );
+  }
+  if (!requiredColdIssuerAddr) {
+    missingForbiddenSenders.push(
+      'siriusColdIssuerAddress (SIRIUS_MAINNET_COLD_ISSUER_ADDRESS / SIRIUS_TESTNET_COLD_ISSUER_ADDRESS / SIRIUS_BRIDGE_COLD_ISSUER_ADDRESS)'
+    );
+  }
+  if (missingForbiddenSenders.length > 0) {
+    throw new Error(
+      `[${nodeName}] FAIL-CLOSED: forbiddenBurnSenders is missing required ${cfg.networkEnv} (${siriusPrefix}...) address(es): ` +
+        `${missingForbiddenSenders.join(', ')}. Refusing to start signer.`
+    );
+  }
+
   const forbiddenBurnSenders = new Set(
     [
-      cfg.siriusBridgeAddress,
-      cfg.siriusHotFloatAddress,
-      cfg.siriusColdIssuerAddress,
-      process.env.SIRIUS_BRIDGE_HOT_FLOAT_ADDRESS,
-      process.env.SIRIUS_BRIDGE_COLD_ISSUER_ADDRESS,
+      requiredBridgeAddr,
+      requiredHotFloatAddr,
+      requiredColdIssuerAddr,
       ...(Array.isArray(options.forbiddenBurnSenders) ? options.forbiddenBurnSenders : []),
     ]
-      .map((a) => String(a || '').replace(/[- ]/g, '').trim().toUpperCase())
-      .filter((a) => /^[VX][A-Z2-7]{39}$/.test(a))
+      .map((a) => normalizeSiriusAddr(a))
+      .filter(Boolean)
   );
+  const forbiddenBurnSendersList = Array.from(forbiddenBurnSenders).sort();
+  if (!options.quietStartup) {
+    console.log(
+      `🛡️  [${nodeName}] forbiddenBurnSenders (${cfg.networkEnv}, ${forbiddenBurnSendersList.length}): ` +
+        `${forbiddenBurnSendersList.join(', ')} ` +
+        `(bridge=${requiredBridgeAddr}, hotFloat=${requiredHotFloatAddr}, coldIssuer=${requiredColdIssuerAddr})`
+    );
+  }
 
   const dbPath = options.dbPath || process.env.BSC_SIGNER_DB_PATH || '/app/signer-data/signer.db';
   const db = initSignerDb(dbPath);
@@ -532,6 +579,12 @@ function createBscEvmSignerServer(options = {}) {
           bscChainId: cfg.bscChainId,
           vaultAddress: cfg.vaultAddress,
           minSiriusConfirmations: cfg.minSiriusConfirmations,
+          forbiddenBurnSenders: forbiddenBurnSendersList,
+          forbiddenBurnSenderRoles: {
+            bridge: requiredBridgeAddr,
+            hotFloat: requiredHotFloatAddr,
+            coldIssuer: requiredColdIssuerAddr,
+          },
         });
       }
 
@@ -563,6 +616,12 @@ function createBscEvmSignerServer(options = {}) {
     db,
     walletAddress: wallet.address,
     nodeName,
+    forbiddenBurnSenders: forbiddenBurnSendersList,
+    forbiddenBurnSenderRoles: {
+      bridge: requiredBridgeAddr,
+      hotFloat: requiredHotFloatAddr,
+      coldIssuer: requiredColdIssuerAddr,
+    },
     verifyAndSignWithdrawal,
     close: () =>
       new Promise((resolve) => {
@@ -580,7 +639,8 @@ if (require.main === module) {
   const instance = createBscEvmSignerServer();
   instance.server.listen(port, host, () => {
     console.log(
-      `🔐 [${instance.nodeName}] Isolated BSC EVM Signer listening on ${host}:${port} (signer=${instance.walletAddress})`
+      `🔐 [${instance.nodeName}] Isolated BSC EVM Signer listening on ${host}:${port} ` +
+        `(signer=${instance.walletAddress}, forbiddenBurnSenders=[${instance.forbiddenBurnSenders.join(', ')}])`
     );
   });
 }

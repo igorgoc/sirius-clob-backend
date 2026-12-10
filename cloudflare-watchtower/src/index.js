@@ -16,7 +16,12 @@
  *   5. Pings healthchecks.io dead-man's-switch ONLY after the cycle finishes cleanly
  */
 
-// Exact keccak256 event topic0 hashes derived from dashboard/bridge_abi.json (verified in test.mjs)
+// Exact keccak256 event topic0 hashes & function selectors derived from dashboard/bridge_abi.json (verified in test.mjs)
+export const SELECTORS = {
+  ACCRUED_FEES: '0x07311283',      // accruedFees(address)
+  ERC20_BALANCE_OF: '0x70a08231',  // balanceOf(address)
+};
+
 export const TOPICS = {
   WITHDRAWN: '0xb56baf01d976ca7b0dc3f6d8d8500af1c47821e447fd42ae5c7ac721d46f2a37',
   PAUSED: '0x62e78cea01bee320cd4e420270b5ea74000d11b0c9f74754ebdbfc544b05a258',
@@ -240,8 +245,192 @@ export async function verifySiriusBurnMatchesWithdrawn(env, { siriusTxHash, toke
   return { valid: null, reason: 'SIRIUS_INCONCLUSIVE' };
 }
 
+function encodeAddressCall(selector, address) {
+  const clean = String(address || '').replace(/^0x/i, '').toLowerCase().padStart(64, '0');
+  return `${selector}${clean}`;
+}
+
+function parseNonNegBigInt(raw) {
+  const s = String(raw ?? '0').trim();
+  if (!/^\d+$/.test(s)) return 0n;
+  return BigInt(s);
+}
+
+async function fetchSiriusJson(siriusUrls, path, fetchFn = fetch) {
+  let lastErr = null;
+  for (const rawBase of siriusUrls) {
+    const base = rawBase.replace(/\/$/, '');
+    try {
+      const res = await fetchFn(`${base}${path}`, { method: 'GET' });
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error(`All Sirius RPC URLs failed for ${path}`);
+}
+
+/**
+ * 1:1 Proof-of-Reserves solvency check (BSC Vault net backing vs Sirius circulating supply).
+ * - On Mainnet: faucet exclusions are strictly IGNORED (always 0) and any deficit alerts Telegram.
+ * - On Testnet: shadow solvency mode exercises the exact same deficit logic while subtracting
+ *   documented faucet-minted Testnet baseline amounts (SHADOW_SOLVENCY_EXCLUDE_*_ATOMIC).
+ */
+export async function checkReserveSolvency(env, fetchFn = fetch) {
+  const network = env.SIRIUS_NETWORK || 'testnet2';
+  const isMainnet = String(network).toLowerCase() === 'mainnet';
+  const rpcUrls = parseList(env.BSC_RPC_URLS);
+  const siriusUrls = parseList(env.SIRIUS_RPC_URLS);
+  const vaultAddr = String(env.BSC_VAULT_ADDRESS || '').trim();
+  const usdtBsc = String(env.BSC_USDT_ADDRESS || '').trim();
+  const bnbMosaic = String(env.SIRIUS_BNB_MOSAIC_ID || '').trim().toUpperCase();
+  const usdtMosaic = String(env.SIRIUS_USDT_MOSAIC_ID || '').trim().toUpperCase();
+
+  if (rpcUrls.length === 0 || siriusUrls.length === 0 || !vaultAddr) {
+    return { ok: false, skipped: true, reason: 'MISSING_RPC_OR_VAULT' };
+  }
+
+  const inventoryAddrs = Array.from(
+    new Set(
+      [
+        env.SIRIUS_BRIDGE_ADDRESS,
+        env.SIRIUS_HOT_FLOAT_ADDRESS,
+        env.SIRIUS_COLD_ISSUER_ADDRESS,
+        ...parseList(env.SIRIUS_INVENTORY_ADDRESSES),
+      ]
+        .map((a) => String(a || '').replace(/[- ]/g, '').trim().toUpperCase())
+        .filter((a) => /^[VX][A-Z2-7]{39}$/.test(a))
+    )
+  );
+
+  // Fetch Sirius bridge-held inventory balances once across all configured bridge addresses
+  const heldByMosaic = new Map();
+  for (const addr of inventoryAddrs) {
+    const acctWrap = await fetchSiriusJson(siriusUrls, `/account/${addr}`, fetchFn);
+    const mosaics = acctWrap?.account?.mosaics || [];
+    for (const m of mosaics) {
+      const rawId = m.id;
+      const mHex =
+        typeof rawId === 'string'
+          ? rawId.replace(/^0x/i, '').toUpperCase().padStart(16, '0')
+          : u64PairToBigInt(rawId).toString(16).toUpperCase().padStart(16, '0');
+      heldByMosaic.set(mHex, (heldByMosaic.get(mHex) || 0n) + u64PairToBigInt(m.amount));
+    }
+  }
+
+  const assetsToCheck = [];
+  if (bnbMosaic) {
+    assetsToCheck.push({
+      symbol: 'BNB',
+      isNative: true,
+      bscToken: ZERO_ADDR,
+      siriusMosaicId: bnbMosaic,
+      // On Mainnet, NEVER allow faucet exclusions to mask a reserve deficit
+      excludedFaucetAtomic: isMainnet ? 0n : parseNonNegBigInt(env.SHADOW_SOLVENCY_EXCLUDE_BNB_ATOMIC),
+    });
+  }
+  if (usdtMosaic && usdtBsc) {
+    assetsToCheck.push({
+      symbol: 'USDT',
+      isNative: false,
+      bscToken: usdtBsc,
+      siriusMosaicId: usdtMosaic,
+      excludedFaucetAtomic: isMainnet ? 0n : parseNonNegBigInt(env.SHADOW_SOLVENCY_EXCLUDE_USDT_ATOMIC),
+    });
+  }
+
+  const assets = {};
+  const deficits = [];
+
+  for (const asset of assetsToCheck) {
+    // 1. Net BSC Vault backing (gross balance minus accrued protocol fees)
+    let grossWei = 0n;
+    if (asset.isNative) {
+      const balHex = await bscRpcCall(rpcUrls, 'eth_getBalance', [vaultAddr, 'latest'], fetchFn);
+      grossWei = BigInt(balHex || '0x0');
+    } else {
+      const balHex = await bscRpcCall(
+        rpcUrls,
+        'eth_call',
+        [{ to: asset.bscToken, data: encodeAddressCall(SELECTORS.ERC20_BALANCE_OF, vaultAddr) }, 'latest'],
+        fetchFn
+      );
+      grossWei = BigInt(balHex && balHex !== '0x' ? balHex : '0x0');
+    }
+    const feeHex = await bscRpcCall(
+      rpcUrls,
+      'eth_call',
+      [{ to: vaultAddr, data: encodeAddressCall(SELECTORS.ACCRUED_FEES, asset.bscToken) }, 'latest'],
+      fetchFn
+    );
+    const accruedFeesWei = BigInt(feeHex && feeHex !== '0x' ? feeHex : '0x0');
+    const netBackingWei = grossWei > accruedFeesWei ? grossWei - accruedFeesWei : 0n;
+    const bscReserveAtomic = netBackingWei / BSC_TO_SIRIUS_SCALE;
+
+    // 2. Sirius circulating wrapped supply (totalSupply - bridge inventory)
+    const mosaicWrap = await fetchSiriusJson(siriusUrls, `/mosaic/${asset.siriusMosaicId}`, fetchFn);
+    const totalSupplyAtomic = u64PairToBigInt(mosaicWrap?.mosaic?.supply);
+    const heldAtomic = heldByMosaic.get(asset.siriusMosaicId) || 0n;
+    const circulatingAtomic = totalSupplyAtomic > heldAtomic ? totalSupplyAtomic - heldAtomic : 0n;
+
+    // 3. Compare effective liability (circulating - testnet faucet exclusion) against BSC backing
+    const effectiveLiabilityAtomic =
+      circulatingAtomic > asset.excludedFaucetAtomic ? circulatingAtomic - asset.excludedFaucetAtomic : 0n;
+    const deficitAtomic =
+      effectiveLiabilityAtomic > bscReserveAtomic ? effectiveLiabilityAtomic - bscReserveAtomic : 0n;
+    const solvent = deficitAtomic === 0n;
+
+    assets[asset.symbol] = {
+      bscReserveAtomic: bscReserveAtomic.toString(),
+      totalSupplyAtomic: totalSupplyAtomic.toString(),
+      heldInventoryAtomic: heldAtomic.toString(),
+      circulatingAtomic: circulatingAtomic.toString(),
+      excludedFaucetAtomic: asset.excludedFaucetAtomic.toString(),
+      effectiveLiabilityAtomic: effectiveLiabilityAtomic.toString(),
+      deficitAtomic: deficitAtomic.toString(),
+      solvent,
+    };
+
+    if (!solvent) {
+      deficits.push({ symbol: asset.symbol, ...assets[asset.symbol] });
+    }
+  }
+
+  return {
+    ok: true,
+    mode: isMainnet ? 'mainnet_enforced' : 'testnet_shadow',
+    solvent: deficits.length === 0,
+    deficits,
+    assets,
+  };
+}
+
 export async function runWatchtowerCycle(env, fetchFn = fetch) {
   const network = env.SIRIUS_NETWORK || 'testnet2';
+  const isMainnet = String(network).toLowerCase() === 'mainnet';
+  const alertOnReserveDeficit = String(env.ALERT_ON_RESERVE_DEFICIT || '').trim().toLowerCase() === 'true';
+  const shadowSolvencyEnabled = String(env.SHADOW_SOLVENCY_ENABLED || '').trim().toLowerCase() === 'true';
+  const alertOnShadowDeficit = String(env.ALERT_ON_SHADOW_DEFICIT || '').trim().toLowerCase() === 'true';
+
+  // Mainnet Guard: refuse to run silently if reserve-deficit alerting is disabled on Mainnet!
+  if (isMainnet && !alertOnReserveDeficit) {
+    const title = 'CRITICAL: WATCHTOWER MISCONFIGURED — ALERT_ON_RESERVE_DEFICIT IS OFF ON MAINNET';
+    const body =
+      `SIRIUS_NETWORK=mainnet requires ALERT_ON_RESERVE_DEFICIT="true" (got "${env.ALERT_ON_RESERVE_DEFICIT ?? ''}").\n` +
+      `Refusing to suppress reserve-deficit checks and skipping dead-man's-switch heartbeat until fixed!`;
+    await sendTelegramAlert(env, title, body, fetchFn);
+    return {
+      ok: false,
+      error: 'MAINNET_ALERT_ON_RESERVE_DEFICIT_REQUIRED',
+      network,
+      alertsCount: 1,
+      alerts: [{ type: 'misconfig_reserve_alert_disabled', title, body }],
+      heartbeatOk: false,
+    };
+  }
+
   const rpcUrls = parseList(env.BSC_RPC_URLS);
   const vaultAddr = String(env.BSC_VAULT_ADDRESS || '').trim();
   const timelockAddr = String(env.BSC_TIMELOCK_ADDRESS || '').trim();
@@ -344,7 +533,43 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     }
   }
 
-  // 3. Ping healthchecks.io dead-man's-switch ONLY after cycle completes cleanly
+  // 3. Proof-of-Reserves Solvency Check (enforced on Mainnet; shadow-tested on Testnet soak)
+  let solvency = null;
+  if (isMainnet || alertOnReserveDeficit || shadowSolvencyEnabled) {
+    try {
+      solvency = await checkReserveSolvency(env, fetchFn);
+      if (solvency.ok && !solvency.solvent) {
+        const shouldAlert = isMainnet || alertOnReserveDeficit || alertOnShadowDeficit;
+        const summary = solvency.deficits
+          .map(
+            (d) =>
+              `${d.symbol}: bscReserve=${d.bscReserveAtomic}, effectiveLiability=${d.effectiveLiabilityAtomic}, ` +
+              `deficit=${d.deficitAtomic} (circulating=${d.circulatingAtomic}, excludedFaucet=${d.excludedFaucetAtomic})`
+          )
+          .join('\n');
+        const title = isMainnet
+          ? `CRITICAL: RESERVE DEFICIT DETECTED (${network})`
+          : `SHADOW SOLVENCY DEFICIT (${network})`;
+        const body =
+          `BSC Vault backing is below Sirius wrapped circulating liability!\n${summary}\n` +
+          (isMainnet ? 'ACTION: Pause the Vault immediately via /guardian-pause.html!' : '(Testnet shadow check)');
+        if (shouldAlert) {
+          alerts.push({ type: isMainnet ? 'reserve_deficit' : 'shadow_reserve_deficit', title, body });
+          await sendTelegramAlert(env, title, body, fetchFn);
+        }
+      }
+    } catch (err) {
+      solvency = { ok: false, error: err.message };
+      if (isMainnet) {
+        const title = `CRITICAL: RESERVE SOLVENCY CHECK FAILED (${network})`;
+        const body = `Could not complete 1:1 reserve check on Mainnet: ${err.message}`;
+        alerts.push({ type: 'reserve_check_error', title, body });
+        await sendTelegramAlert(env, title, body, fetchFn);
+      }
+    }
+  }
+
+  // 4. Ping healthchecks.io dead-man's-switch ONLY after cycle completes cleanly
   let heartbeatOk = false;
   const hbUrl = String(env.WATCHTOWER_HEARTBEAT_URL || '').trim();
   if (hbUrl) {
@@ -354,7 +579,17 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     } catch (_) {}
   }
 
-  return { ok: true, network, health, latestBlock, checkedWithdrawals, alertsCount: alerts.length, alerts, heartbeatOk };
+  return {
+    ok: true,
+    network,
+    health,
+    latestBlock,
+    checkedWithdrawals,
+    solvency,
+    alertsCount: alerts.length,
+    alerts,
+    heartbeatOk,
+  };
 }
 
 export default {

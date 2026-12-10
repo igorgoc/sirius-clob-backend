@@ -8,6 +8,15 @@
 
 ## 1. Migration Steps (ThinkPad `sirius-server`)
 
+### Step 1.0 — Verify required public sender-guard addresses in env file
+Before starting `bsc-signer-1..3`, ensure `/etc/sirius-clob/testnet2-soak.env` (or `/etc/sirius-clob/api.env` on Mainnet) defines all three **public** Sirius addresses so `bsc-signer-1..3` enforce `forbiddenBurnSenders` at boot (signers **refuse to start** if any of the 3 is missing):
+```bash
+# Public Sirius addresses (zero private keys!) required in /etc/sirius-clob/testnet2-soak.env (or api.env on Mainnet):
+SIRIUS_TESTNET_BRIDGE_ADDRESS=<V...>       # (Mainnet: SIRIUS_MAINNET_BRIDGE_ADDRESS=X...)
+SIRIUS_TESTNET_HOT_FLOAT_ADDRESS=<V...>    # (Mainnet: SIRIUS_MAINNET_HOT_FLOAT_ADDRESS=X...)
+SIRIUS_TESTNET_COLD_ISSUER_ADDRESS=<V...>  # (Mainnet: SIRIUS_MAINNET_COLD_ISSUER_ADDRESS=X...)
+```
+
 ### Step 1A — Pull, review diff, save rollback image, and rebuild
 ```bash
 ssh -t sirius-server "sudo SIRIUS_COMPOSE_FILE=/opt/sirius-clob/docker-compose.testnet-2of3-soak.yml bash /opt/sirius-clob/scripts/update_sirius.sh"
@@ -42,13 +51,18 @@ curl -s https://sirius-server.tail4843ae.ts.net/api/bridge/info | python3 -c "im
 # 3. Verify clob-api has ZERO validator secret files mounted in /run/secrets
 ssh sirius-server "docker exec sirius-clob-clob-api-1 ls -la /run/secrets"
 
-# 4. Verify RAM secret permissions (1011/1012/1013 400) and zero plaintext keys on disk
-ssh -t sirius-server "sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --status && sudo bash /opt/sirius-clob/scripts/check_no_keys_on_disk.sh"
+# 4. Verify bsc-signer-1..3 startup logs & /health enforce forbiddenBurnSenders (bridge + hot-float + cold issuer)
+ssh sirius-server 'for i in 1 2 3; do echo "=== bsc-signer-$i ==="; docker logs sirius-clob-bsc-signer-$i-1 2>&1 | grep -E "forbiddenBurnSenders|Isolated BSC EVM Signer" | tail -n 2; docker exec sirius-clob-clob-api-1 curl -fsS "http://bsc-signer-$i:$((7000+i))/health"; echo ""; done'
+
+# 5. Run full health report (includes isolated signer forbiddenBurnSenders check) + RAM secret permissions + zero-keys scan
+ssh -t sirius-server "sudo bash /opt/sirius-clob/scripts/status.sh && sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --status && sudo bash /opt/sirius-clob/scripts/check_no_keys_on_disk.sh"
 ```
 **Expected output:**
 - `/api/clob/health`: `{"ok":true,"status":"ok","network":"testnet2"}`
 - `/api/bridge/info`: `'mode': 'isolated_local_signers', 'threshold': 2` with `bsc-signer-1`, `bsc-signer-2`, `bsc-signer-3`.
 - `/run/secrets` inside `clob-api`: contains **only** `bsc_bridge_relayer_pk`, `sirius_bridge_hot_float_pk`, `bsc_signer_auth_token_api` (**zero** `bsc_bridge_validator_*`).
+- `bsc-signer-1..3` startup logs & `/health`: print `forbiddenBurnSenders` and `forbiddenBurnSenderRoles` containing valid `bridge`, `hotFloat`, and `coldIssuer` public addresses.
+- `status.sh`: `[GREEN] bsc-signer-1..3 UP; forbiddenBurnSenders enforced (...)` and `OVERALL STATUS: ALL GREEN`.
 - `check_no_keys_on_disk.sh`: `[PASS] Zero plaintext bridge private keys found on disk or in Docker metadata.`
 
 ---

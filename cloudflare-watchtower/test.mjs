@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
-import worker, { TOPICS, encodedHexToSiriusPlain, runWatchtowerCycle } from './src/index.js';
+import worker, { SELECTORS, TOPICS, encodedHexToSiriusPlain, runWatchtowerCycle } from './src/index.js';
 
 const require = createRequire(import.meta.url);
 const { ethers } = require('../node_modules/ethers');
@@ -30,7 +30,10 @@ const tlIface = new ethers.Interface([
 ]);
 assert.strictEqual(TOPICS.CALL_SCHEDULED, tlIface.getEvent('CallScheduled').topicHash);
 assert.strictEqual(TOPICS.CALL_EXECUTED, tlIface.getEvent('CallExecuted').topicHash);
-console.log('  [PASS] 1. All 9 event topic0 hashes match bridge_abi.json & TimelockController bit-for-bit');
+assert.strictEqual(SELECTORS.ACCRUED_FEES, vIface.getFunction('accruedFees').selector);
+const erc20Iface = new ethers.Interface(['function balanceOf(address) view returns (uint256)']);
+assert.strictEqual(SELECTORS.ERC20_BALANCE_OF, erc20Iface.getFunction('balanceOf').selector);
+console.log('  [PASS] 1. All 9 event topic0 hashes & 2 ABI selectors match bridge_abi.json & TimelockController bit-for-bit');
 
 // 2. Verify Catapult Base32 encodedHexToSiriusPlain matches tsjs-xpx-chain-sdk
 const bridgeAddr = 'VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV';
@@ -157,4 +160,224 @@ assert.strictEqual(healthResp.status, 200);
 const healthJson = await healthResp.json();
 assert.strictEqual(healthJson.ok, true);
 assert.strictEqual(healthJson.zeroKeys, true);
-console.log('  [PASS] 4. GET /health returns zero-key status cleanly\n');
+console.log('  [PASS] 4. GET /health returns zero-key status cleanly');
+
+// Helper for solvency mock fetch
+function makeSolvencyMockFetch({
+  bscBnbGrossWei,
+  bscBnbFeesWei = 0n,
+  bscUsdtGrossWei = 0n,
+  bscUsdtFeesWei = 0n,
+  siriusBnbSupplyAtomic,
+  siriusBnbHeldAtomic = 0n,
+  siriusUsdtSupplyAtomic = 0n,
+  siriusUsdtHeldAtomic = 0n,
+  telegramSink,
+  heartbeatFlag,
+}) {
+  const toHexWord = (bi) => '0x' + bi.toString(16).padStart(64, '0');
+  const bnbBi = BigInt('0x' + bnbMosaic);
+  const usdtMosaic = '4430AEFEF7E15D0C';
+  const usdtBi = BigInt('0x' + usdtMosaic);
+  const toPair = (bi) => [Number(bi & 0xffffffffn), Number((bi >> 32n) & 0xffffffffn)];
+
+  return async (url, opts = {}) => {
+    const s = String(url);
+    if (s.includes('/api/clob/health')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, network: 'mainnet' }) };
+    }
+    if (s.includes('api.telegram.org')) {
+      telegramSink.push(JSON.parse(opts.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (s.includes('hc-ping.com')) {
+      heartbeatFlag.pinged = true;
+      return { ok: true, status: 200 };
+    }
+    if (s.includes(`/mosaic/${bnbMosaic}`)) {
+      return { ok: true, status: 200, json: async () => ({ mosaic: { supply: toPair(siriusBnbSupplyAtomic) } }) };
+    }
+    if (s.includes(`/mosaic/${usdtMosaic}`)) {
+      return { ok: true, status: 200, json: async () => ({ mosaic: { supply: toPair(siriusUsdtSupplyAtomic) } }) };
+    }
+    if (s.includes('/account/')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          account: {
+            mosaics: [
+              { id: toPair(bnbBi), amount: toPair(siriusBnbHeldAtomic) },
+              { id: toPair(usdtBi), amount: toPair(siriusUsdtHeldAtomic) },
+            ],
+          },
+        }),
+      };
+    }
+    if (s.includes('bsc-rpc.test')) {
+      const body = JSON.parse(opts.body);
+      if (body.method === 'eth_blockNumber') {
+        return { ok: true, status: 200, json: async () => ({ result: '0x100' }) };
+      }
+      if (body.method === 'eth_getLogs') {
+        return { ok: true, status: 200, json: async () => ({ result: [] }) };
+      }
+      if (body.method === 'eth_getBalance') {
+        return { ok: true, status: 200, json: async () => ({ result: '0x' + bscBnbGrossWei.toString(16) }) };
+      }
+      if (body.method === 'eth_call') {
+        const callData = String(body.params[0]?.data || '').toLowerCase();
+        if (callData.startsWith(SELECTORS.ERC20_BALANCE_OF)) {
+          return { ok: true, status: 200, json: async () => ({ result: toHexWord(bscUsdtGrossWei) }) };
+        }
+        if (callData.startsWith(SELECTORS.ACCRUED_FEES)) {
+          const isZero = callData.endsWith('0'.repeat(40));
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ result: toHexWord(isZero ? bscBnbFeesWei : bscUsdtFeesWei) }),
+          };
+        }
+      }
+    }
+    throw new Error(`Unexpected mockFetch URL in solvency test: ${s}`);
+  };
+}
+
+// 5. Mainnet Guard: SIRIUS_NETWORK=mainnet with ALERT_ON_RESERVE_DEFICIT != "true" alerts loudly & refuses to run!
+{
+  const tg = [];
+  const hb = { pinged: false };
+  const badMainnetEnv = {
+    ...env,
+    SIRIUS_NETWORK: 'mainnet',
+    ALERT_ON_RESERVE_DEFICIT: 'false',
+  };
+  const rBad = await runWatchtowerCycle(
+    badMainnetEnv,
+    makeSolvencyMockFetch({
+      bscBnbGrossWei: ethers.parseEther('1'),
+      siriusBnbSupplyAtomic: 1_000_000n,
+      telegramSink: tg,
+      heartbeatFlag: hb,
+    })
+  );
+  assert.strictEqual(rBad.ok, false);
+  assert.strictEqual(rBad.error, 'MAINNET_ALERT_ON_RESERVE_DEFICIT_REQUIRED');
+  assert.strictEqual(rBad.alertsCount, 1);
+  assert.strictEqual(tg.length, 1);
+  assert.ok(tg[0].text.includes('ALERT_ON_RESERVE_DEFICIT IS OFF ON MAINNET'));
+  assert.strictEqual(hb.pinged, false, 'Must NOT ping healthchecks.io when Mainnet reserve alert is disabled');
+  console.log('  [PASS] 5. Mainnet refuses silent run & alerts loudly on every tick when ALERT_ON_RESERVE_DEFICIT != "true"');
+}
+
+// 6. Mainnet Solvency: passes when 1:1 backed; alerts on deficit & IGNORES faucet exclusions on Mainnet!
+{
+  const tgOk = [];
+  const hbOk = { pinged: false };
+  const mainnetEnv = {
+    ...env,
+    SIRIUS_NETWORK: 'mainnet',
+    ALERT_ON_RESERVE_DEFICIT: 'true',
+    // Even if someone left a faucet exclusion env var set, Mainnet MUST ignore it!
+    SHADOW_SOLVENCY_EXCLUDE_BNB_ATOMIC: '999999999',
+  };
+  // 6a. Solvent: 2.00 BNB in Vault (0.05 fee -> 1.95 net = 1_950_000 atomic) vs 1.90 circulating (2.00 supply - 0.10 held)
+  const rSolvent = await runWatchtowerCycle(
+    mainnetEnv,
+    makeSolvencyMockFetch({
+      bscBnbGrossWei: ethers.parseEther('2.00'),
+      bscBnbFeesWei: ethers.parseEther('0.05'),
+      siriusBnbSupplyAtomic: 2_000_000n,
+      siriusBnbHeldAtomic: 100_000n,
+      bscUsdtGrossWei: ethers.parseEther('500'),
+      siriusUsdtSupplyAtomic: 500_000_000n,
+      telegramSink: tgOk,
+      heartbeatFlag: hbOk,
+    })
+  );
+  assert.strictEqual(rSolvent.ok, true);
+  assert.strictEqual(rSolvent.solvency.mode, 'mainnet_enforced');
+  assert.strictEqual(rSolvent.solvency.solvent, true);
+  assert.strictEqual(rSolvent.solvency.assets.BNB.excludedFaucetAtomic, '0');
+  assert.strictEqual(tgOk.length, 0);
+  assert.strictEqual(hbOk.pinged, true);
+
+  // 6b. Deficit: 1.00 BNB in Vault vs 1.50 circulating -> MUST alert loudly despite SHADOW_SOLVENCY_EXCLUDE_BNB_ATOMIC!
+  const tgDef = [];
+  const hbDef = { pinged: false };
+  const rDef = await runWatchtowerCycle(
+    mainnetEnv,
+    makeSolvencyMockFetch({
+      bscBnbGrossWei: ethers.parseEther('1.00'),
+      siriusBnbSupplyAtomic: 1_500_000n,
+      siriusBnbHeldAtomic: 0n,
+      bscUsdtGrossWei: ethers.parseEther('500'),
+      siriusUsdtSupplyAtomic: 500_000_000n,
+      telegramSink: tgDef,
+      heartbeatFlag: hbDef,
+    })
+  );
+  assert.strictEqual(rDef.ok, true);
+  assert.strictEqual(rDef.solvency.solvent, false);
+  assert.strictEqual(rDef.solvency.assets.BNB.excludedFaucetAtomic, '0', 'Mainnet MUST ignore faucet exclusions');
+  assert.strictEqual(rDef.solvency.assets.BNB.deficitAtomic, '500000');
+  assert.strictEqual(tgDef.length, 1);
+  assert.ok(tgDef[0].text.includes('RESERVE DEFICIT DETECTED (mainnet)'));
+  console.log('  [PASS] 6. Mainnet 1:1 solvency passes when backed, alerts on deficit, and strictly ignores faucet exclusions');
+}
+
+// 7. Testnet Shadow Solvency: exercises real deficit logic while subtracting faucet-minted Testnet baseline!
+{
+  const tgShadowOk = [];
+  const hbShadowOk = { pinged: false };
+  const testnetShadowEnv = {
+    ...env,
+    SIRIUS_NETWORK: 'testnet2',
+    ALERT_ON_RESERVE_DEFICIT: 'false',
+    SHADOW_SOLVENCY_ENABLED: 'true',
+    SHADOW_SOLVENCY_EXCLUDE_BNB_ATOMIC: '10000000', // 10.00 wBNB legacy faucet minted on Testnet
+    SHADOW_SOLVENCY_EXCLUDE_USDT_ATOMIC: '500000000', // 500 wUSDT legacy faucet minted on Testnet
+    ALERT_ON_SHADOW_DEFICIT: 'true',
+  };
+
+  // 7a. Testnet has 10.50 wBNB circulating (10.00 faucet + 0.50 bridged) and 0.50 BNB in Vault -> shadow solvent!
+  const rShadowOk = await runWatchtowerCycle(
+    testnetShadowEnv,
+    makeSolvencyMockFetch({
+      bscBnbGrossWei: ethers.parseEther('0.50'),
+      siriusBnbSupplyAtomic: 10_500_000n,
+      bscUsdtGrossWei: ethers.parseEther('100'),
+      siriusUsdtSupplyAtomic: 600_000_000n,
+      telegramSink: tgShadowOk,
+      heartbeatFlag: hbShadowOk,
+    })
+  );
+  assert.strictEqual(rShadowOk.ok, true);
+  assert.strictEqual(rShadowOk.solvency.mode, 'testnet_shadow');
+  assert.strictEqual(rShadowOk.solvency.solvent, true);
+  assert.strictEqual(rShadowOk.solvency.assets.BNB.effectiveLiabilityAtomic, '500000');
+  assert.strictEqual(rShadowOk.solvency.assets.BNB.deficitAtomic, '0');
+  assert.strictEqual(tgShadowOk.length, 0);
+
+  // 7b. Testnet circulates 0.25 wBNB MORE than faucet + vault -> shadow solvency catches the exact 250_000 deficit!
+  const tgShadowDef = [];
+  const hbShadowDef = { pinged: false };
+  const rShadowDef = await runWatchtowerCycle(
+    testnetShadowEnv,
+    makeSolvencyMockFetch({
+      bscBnbGrossWei: ethers.parseEther('0.50'),
+      siriusBnbSupplyAtomic: 10_750_000n,
+      bscUsdtGrossWei: ethers.parseEther('100'),
+      siriusUsdtSupplyAtomic: 600_000_000n,
+      telegramSink: tgShadowDef,
+      heartbeatFlag: hbShadowDef,
+    })
+  );
+  assert.strictEqual(rShadowDef.ok, true);
+  assert.strictEqual(rShadowDef.solvency.solvent, false);
+  assert.strictEqual(rShadowDef.solvency.assets.BNB.deficitAtomic, '250000');
+  assert.strictEqual(tgShadowDef.length, 1);
+  assert.ok(tgShadowDef[0].text.includes('SHADOW SOLVENCY DEFICIT (testnet2)'));
+  console.log('  [PASS] 7. Testnet shadow solvency exercises deficit logic excluding faucet-minted baselines\n');
+}
