@@ -1074,6 +1074,7 @@ function createTempDb() {
       BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT: '2500',
       SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT: '2',
       SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT: '1000',
+      BSC_SIGNER_ENDPOINTS: 'http://bsc-signer-1:7001,http://bsc-signer-2:7002,http://bsc-signer-3:7003',
     };
     for (const badKey of ['BSC_BRIDGE_ADMIN_PK', 'BSC_BRIDGE_UNPAUSER_PK', 'BSC_BRIDGE_GUARDIAN_PK']) {
       assert.throws(

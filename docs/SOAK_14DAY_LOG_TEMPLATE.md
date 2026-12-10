@@ -1,6 +1,8 @@
 # 14-Day Mainnet-Shaped Testnet Soak Log Template
 
-> **Goal:** Run the Mainnet-shaped 2-of-3 Testnet stack (`docs/TESTNET_2OF3_SOAK_GUIDE.md`) on `sirius-server` for **14 consecutive days** with zero Sev-1/Sev-2 failures before touching Mainnet.
+> **Goal:** Run the Mainnet-shaped 2-of-3 Testnet stack (`docs/TESTNET_2OF3_SOAK_GUIDE.md` + isolated `bsc-signer-1..3` from `docs/ISOLATED_BSC_SIGNER_MIGRATION_RUNBOOK.md`) on `sirius-server` with zero Sev-1/Sev-2 failures before touching Mainnet.
+>
+> **Soak Reset Rule:** **Day 1 restarts on the isolated-signer migration day (2026-12-10)** — any earlier pre-migration days do not count toward the soak window.
 >
 > **Target Contracts:**
 > - Vault v4: `0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3`
@@ -14,7 +16,9 @@
 - [ ] Vault unpaused and verified `paused() == false`
 - [ ] Vault rotated to **2-of-3** via `BridgeTimelock` (300s) (`testnet_rotate_to_2of3_timelock.js`)
 - [ ] RAM-only `tmpfs` unlock tested across a real ThinkPad reboot (`unlock_thinkpad_ram_keys.sh --status` showed `UNMOUNTED` after reboot, `tmpfs` after unlock)
-- [ ] At least 1 deposit + 1 withdrawal verified through the 2-of-3 path (`verify_testnet_2of3_soak.js`)
+- [ ] Isolated `bsc-signer-1..3` containers running on dedicated `bsc-signer-net`, `clob-api` mounts **zero** validator keys, and `/api/bridge/info` shows `"mode": "isolated_local_signers"`
+- [ ] At least 1 deposit + 1 withdrawal verified through the isolated 2-of-3 signers (`docs/ISOLATED_BSC_SIGNER_MIGRATION_RUNBOOK.md`)
+- [ ] Cloudflare External Watchtower (`sirius-external-watchtower`) pinging `healthchecks.io` every 10 minutes (solid GREEN)
 
 ---
 
@@ -24,8 +28,8 @@
 # 1. API health & uptime
 curl -sf https://sirius-server.tail4843ae.ts.net/api/clob/health
 
-# 2. Container uptime & zero unexpected restarts
-ssh sirius-server "docker ps --format 'table {{.Names}}\t{{.Status}}' && free -h && df -h /"
+# 2. Container uptime & zero unexpected restarts (clob-api + bsc-signer-1..3)
+ssh sirius-server "docker compose -f /opt/sirius-clob/docker-compose.testnet-2of3-soak.yml ps && free -h && df -h /"
 
 # 3. RAM-only secrets intact & zero plaintext keys on disk / Docker metadata
 ssh -t sirius-server "sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --status && sudo bash /opt/sirius-clob/scripts/check_no_keys_on_disk.sh"
@@ -34,7 +38,10 @@ ssh -t sirius-server "sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_key
 ssh sirius-server "rclone ls r2:sirius-clob-backups | tail -n 3"
 
 # 5. Check for any stuck/failed bridge transfers in SQLite
-ssh sirius-server "docker exec sirius-testnet2-api node -e 'const D=require(\"better-sqlite3\");const db=new D(\"/app/cluster/clob_state.db\",{readonly:true});console.log(db.prepare(\"SELECT status, COUNT(*) as n FROM bridge_transfers GROUP BY status\").all());'"
+ssh sirius-server "docker exec sirius-clob-clob-api-1 node -e 'const D=require(\"better-sqlite3\");const db=new D(\"/app/cluster/clob_state.db\",{readonly:true});console.log(db.prepare(\"SELECT status, COUNT(*) as n FROM bridge_transfers GROUP BY status\").all());'"
+
+# 6. Verify external Cloudflare Watchtower & healthchecks.io are green
+curl -sf https://sirius-external-watchtower.igorgoc.workers.dev/health && echo ""
 ```
 
 *(Also perform at least **1 small live deposit + 1 small live withdrawal** on Days 1, 4, 7, 10, and 14, and **1 paper `age` backup restore drill** on Day 7.)*
@@ -47,7 +54,7 @@ Any of the following is an **automatic soak FAIL** — stop, fix root cause, add
 
 1. **Solvency / Accounting Mismatch:** Vault `backingReserveWei` drops below circulating Testnet bridged supply for BNB or USDT, or any double-mint / double-payout occurs.
 2. **Stuck Transfer (> 10 minutes):** Any valid deposit or withdrawal remains stuck in `CONFIRMING` or `QUORUM_SIGNED` for more than 10 minutes without self-recovering.
-3. **Unexplained Container Crash / OOM / Restart:** Any of `signer-1`, `signer-2`, `signer-3`, or `clob-api` restarts unexpectedly, leaks memory (>80% RAM), or fills disk (>85%).
+3. **Unexplained Container Crash / OOM / Restart:** Any of `bsc-signer-1`, `bsc-signer-2`, `bsc-signer-3`, or `clob-api` restarts unexpectedly, leaks memory (>80% RAM), or fills disk (>85%).
 4. **Silent Alert Failure:** A simulated or real outage fails to trigger Telegram / UptimeRobot / healthchecks.io within 10 minutes.
 5. **Backup Failure:** Nightly `age`-encrypted R2 backup misses a day OR fails the Day-7 restore verification (`scripts/verify_latest_r2_backup.sh`).
 6. **Secret Hygiene Failure:** Any `*_PK` or keystore passphrase found plaintext on SSD outside RAM `tmpfs` (`/run/sirius-secrets`).

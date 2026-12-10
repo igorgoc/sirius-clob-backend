@@ -323,14 +323,75 @@ function getActiveBridgeConfig() {
 }
 
 /**
- * Mainnet single-host capped beta boot guard (Item 4a & 4c).
+ * Mainnet isolated-signer boot guard for `clob-api`:
+ * On Mainnet, refuses to boot `clob-api` unless:
+ *  1. `BSC_SIGNER_ENDPOINTS` lists at least `threshold` (min 2) DISTINCT valid http(s) endpoints.
+ *  2. NO validator signing key env var (`BSC_BRIDGE_VALIDATOR_*_PK(_FILE)`, `BSC_BRIDGE_SIGNER_PK(_FILE)`,
+ *     or `BSC_SIGNER_PK(_FILE)`) is present in `clob-api`'s environment.
+ *  3. NO validator signing key file (`bsc_bridge_validator_*_pk`, `bsc_bridge_signer_pk`, `bsc_signer_pk`)
+ *     is mounted inside `clob-api`'s secrets directory (`/run/secrets`).
+ * In-process validator signing remains available ONLY on Testnet.
+ */
+function assertMainnetIsolatedSignersBoot(overrideCfg = null, env = process.env, options = {}) {
+  const cfg = overrideCfg || getActiveBridgeConfig();
+  if (!cfg.isMainnet) {
+    return { ok: true, mode: 'testnet', distinctEndpoints: 0 };
+  }
+
+  const requiredThreshold = Math.max(2, Number(cfg.threshold) || 2);
+  const rawEndpoints = String(env.BSC_SIGNER_ENDPOINTS || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter((s) => /^https?:\/\/[^/\s]+/i.test(s));
+  const distinctEndpoints = Array.from(new Set(rawEndpoints.map((u) => u.toLowerCase())));
+
+  if (distinctEndpoints.length < requiredThreshold) {
+    throw new Error(
+      `FAIL-CLOSED ON MAINNET: clob-api requires at least ${requiredThreshold} distinct BSC_SIGNER_ENDPOINTS ` +
+        `(got ${distinctEndpoints.length}). In-process validator signing is disabled on Mainnet.`
+    );
+  }
+
+  const forbiddenValidatorEnvPattern =
+    /^(BSC_BRIDGE_VALIDATOR_[0-9]+_PK(_FILE)?|BSC_BRIDGE_SIGNER_PK(_FILE)?|BSC_SIGNER_PK(_FILE)?)$/;
+  const presentValidatorEnv = Object.keys(env).filter(
+    (k) => forbiddenValidatorEnvPattern.test(k) && Boolean(String(env[k] || '').trim())
+  );
+  if (presentValidatorEnv.length > 0) {
+    throw new Error(
+      `FAIL-CLOSED ON MAINNET: clob-api MUST NOT hold validator signing key env var(s): ${presentValidatorEnv.join(', ')}. ` +
+        `Validator keys belong exclusively in isolated bsc-signer-* containers.`
+    );
+  }
+
+  const secretsDir = options.secretsDir !== undefined ? options.secretsDir : '/run/secrets';
+  if (secretsDir && fs.existsSync(secretsDir)) {
+    const forbiddenSecretFilePattern = /^(bsc_bridge_validator_[0-9]+_pk|bsc_bridge_signer_pk|bsc_signer_pk)$/i;
+    let mountedEntries = [];
+    try {
+      mountedEntries = fs.readdirSync(secretsDir);
+    } catch (_) {}
+    const presentSecretFiles = mountedEntries.filter((name) => forbiddenSecretFilePattern.test(name));
+    if (presentSecretFiles.length > 0) {
+      throw new Error(
+        `FAIL-CLOSED ON MAINNET: clob-api MUST NOT have validator secret file(s) mounted in ${secretsDir}: ${presentSecretFiles.join(', ')}.`
+      );
+    }
+  }
+
+  return { ok: true, mode: 'isolated_local_signers', distinctEndpoints: distinctEndpoints.length };
+}
+
+/**
+ * Mainnet single-host capped beta boot guard (Item 4a & 4c + Isolated Signer enforcement).
  * Refuses to boot on Mainnet unless:
  *  1. BRIDGE_MODE=single_host_capped is explicitly set.
  *  2. Daily outflow cap, total deposit cap per token, and Sirius hot-float limit are all explicitly configured.
  *  3. Admin, unpauser, and guardian private keys are NEVER present in env on the server.
+ *  4. Isolated BSC signers are enforced (BSC_SIGNER_ENDPOINTS >= threshold distinct endpoints, ZERO validator keys in clob-api).
  * Logs a loud warning on every Mainnet start stating that all validator keys reside on one host.
  */
-function assertMainnetSingleHostCappedBoot(overrideCfg = null, env = process.env) {
+function assertMainnetSingleHostCappedBoot(overrideCfg = null, env = process.env, options = {}) {
   const cfg = overrideCfg || getActiveBridgeConfig();
   if (!cfg.isMainnet) {
     return { ok: true, mode: 'testnet', warning: null };
@@ -376,6 +437,9 @@ function assertMainnetSingleHostCappedBoot(overrideCfg = null, env = process.env
       `FAIL-CLOSED ON MAINNET: BRIDGE_MODE=single_host_capped requires explicit positive caps for: ${missingOrInvalid.join(', ')}`
     );
   }
+
+  // Enforce isolated BSC signers on Mainnet (no in-process validator signing inside clob-api)
+  assertMainnetIsolatedSignersBoot(cfg, env, options);
 
   const warning =
     '⚠️  [BRIDGE_MODE=single_host_capped] ALL VALIDATOR SIGNING KEYS RESIDE ON ONE HOST. ' +
@@ -750,11 +814,21 @@ function getEvmValidatorWallets(overrideWallets = null, overrideConfig = null) {
 
 let cachedRemoteSignerList = [];
 
-function getRemoteBscSignerEndpoints() {
-  return String(process.env.BSC_SIGNER_ENDPOINTS || '')
+function getRemoteBscSignerEndpoints(env = process.env) {
+  const raw = String(env.BSC_SIGNER_ENDPOINTS || '')
     .split(',')
-    .map((s) => s.trim().replace(/\/$/, ''))
-    .filter((s) => s.startsWith('http://') || s.startsWith('https://'));
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter((s) => /^https?:\/\/[^/\s]+/i.test(s));
+  const seen = new Set();
+  const distinct = [];
+  for (const u of raw) {
+    const k = u.toLowerCase();
+    if (!seen.has(k)) {
+      seen.add(k);
+      distinct.push(u);
+    }
+  }
+  return distinct;
 }
 
 async function refreshRemoteSignerMetadata() {
@@ -965,6 +1039,14 @@ async function signWithdrawalQuorum(
       vaultAddress: cfg.vaultAddress,
       bscChainId: cfg.bscChainId,
       netPayoutWei: (amtWeiBi - feeWeiBi).toString(),
+    };
+  }
+
+  if (cfg.isMainnet && !overrideWallets) {
+    return {
+      ok: false,
+      code: 'MAINNET_ISOLATED_SIGNERS_REQUIRED',
+      error: 'In-process validator signing is forbidden on Mainnet; configure BSC_SIGNER_ENDPOINTS for isolated bsc-signer containers.',
     };
   }
 
@@ -1539,6 +1621,7 @@ module.exports = {
   WITHDRAW_EIP712_TYPES,
   BRIDGE_ABI,
   getActiveBridgeConfig,
+  assertMainnetIsolatedSignersBoot,
   assertMainnetSingleHostCappedBoot,
   assertAdminNotTestMultisigOnMainnet,
   validateSiriusAddress,

@@ -373,6 +373,7 @@ async function run() {
       assert.strictEqual(q.quorumCount, 1);
 
       // Static assertion: clob-api section in both Compose files must NOT reference bsc_bridge_validator_*
+      // AND bsc-signer-1..3 must sit on dedicated bsc-signer-net (unreachable from signer-1..3)
       for (const file of ['docker-compose.prod.yml', 'docker-compose.testnet-2of3-soak.yml']) {
         const yaml = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
         const apiSection = yaml.split('  clob-api:')[1].split('\nsecrets:')[0];
@@ -381,6 +382,10 @@ async function run() {
           `${file} clob-api section must NOT mount any bsc_bridge_validator_* key!`
         );
         assert.ok(apiSection.includes('BSC_SIGNER_ENDPOINTS:'), `${file} clob-api must configure BSC_SIGNER_ENDPOINTS`);
+        assert.ok(apiSection.includes('bsc-signer-net'), `${file} clob-api must attach to dedicated bsc-signer-net`);
+        assert.ok(yaml.includes('\n  bsc-signer-net:'), `${file} must declare dedicated bsc-signer-net network`);
+        const s1Section = yaml.split('  signer-1:')[1].split('  bsc-signer-1:')[0];
+        assert.ok(!s1Section.includes('bsc-signer-net'), `${file} signer-1..3 must NOT attach to bsc-signer-net`);
       }
     });
 
@@ -549,6 +554,189 @@ async function run() {
         await failoverSigner.close();
         await new Promise((resolve) => deadSrv.close(resolve));
         await new Promise((resolve) => liveSrv.close(resolve));
+      }
+    });
+
+    await test('11. Byzantine Sirius RPC test: 1 lying RPC fabricating a burn is blocked by 2-of-3 quorum; real burn still succeeds', async () => {
+      const fakeHash = 'CC'.repeat(32);
+      const realHash = 'DD'.repeat(32);
+      const byzWallets = [ethers.Wallet.createRandom(), ethers.Wallet.createRandom(), ethers.Wallet.createRandom()];
+      const byzSigners = [];
+      const byzEndpoints = [];
+
+      // Signer 1's RPC LIES: claims fakeHash exists, and lies (404) about realHash!
+      const lyingFetch = async (cleanHash) => {
+        if (cleanHash === fakeHash) {
+          return { tx: buildMockSiriusBurnTx({ hash: fakeHash, height: 1005 }), chainHeight: 1050 };
+        }
+        return { tx: null, chainHeight: 1050 };
+      };
+      // Signers 2 & 3 have HONEST RPCs: fakeHash is 404, realHash exists & is finalized!
+      const honestFetch = async (cleanHash) => {
+        if (cleanHash === realHash) {
+          return { tx: buildMockSiriusBurnTx({ hash: realHash, height: 1005 }), chainHeight: 1050 };
+        }
+        return { tx: null, chainHeight: 1050 };
+      };
+
+      const prevEp = process.env.BSC_SIGNER_ENDPOINTS;
+      try {
+        for (let i = 0; i < 3; i++) {
+          const s = createBscEvmSignerServer({
+            nodeName: `byz-signer-${i + 1}`,
+            privateKey: byzWallets[i].privateKey,
+            authToken: AUTH_TOKEN,
+            overrideConfig: cfg,
+            fetchSiriusTxAndHeight: i === 0 ? lyingFetch : honestFetch,
+            dbPath: path.join(os.tmpdir(), `byz-signer-${i + 1}-${Date.now()}.db`),
+          });
+          const ep = await listenEphemeral(s);
+          byzSigners.push(s);
+          byzEndpoints.push(ep);
+        }
+        process.env.BSC_SIGNER_ENDPOINTS = byzEndpoints.join(',');
+
+        // 11a. Lying RPC tries to forge fakeHash -> only signer 1 signs (1/2 < threshold 2) -> REFUSED!
+        const forgedQuorum = await bridgeQuorum.signWithdrawalQuorum(
+          {
+            siriusTxHash: fakeHash,
+            token: 'BNB',
+            recipient: HONEST_RECIPIENT,
+            amountWei: (100_000n * 1_000_000_000_000n).toString(),
+            feeWei: (2_000n * 1_000_000_000_000n).toString(),
+          },
+          { overrideConfig: cfg }
+        );
+        assert.strictEqual(forgedQuorum.ok, false, '1 lying Sirius RPC MUST NOT produce a valid 2-of-3 quorum');
+        assert.strictEqual(forgedQuorum.code, 'INSUFFICIENT_REMOTE_QUORUM');
+        assert.strictEqual(forgedQuorum.quorumCount, 1);
+        assert.strictEqual(forgedQuorum.threshold, 2);
+
+        // 11b. Real burn exists on the 2 honest RPCs -> succeeds 2-of-3 despite lying signer 1 returning 404!
+        const honestQuorum = await bridgeQuorum.signWithdrawalQuorum(
+          {
+            siriusTxHash: realHash,
+            token: 'BNB',
+            recipient: HONEST_RECIPIENT,
+            amountWei: (100_000n * 1_000_000_000_000n).toString(),
+            feeWei: (2_000n * 1_000_000_000_000n).toString(),
+          },
+          { overrideConfig: cfg }
+        );
+        assert.strictEqual(honestQuorum.ok, true, `Expected honest 2-of-3 quorum to succeed: ${JSON.stringify(honestQuorum)}`);
+        assert.strictEqual(honestQuorum.quorumCount, 2);
+        const signedAddrs = honestQuorum.signers.map((s) => s.address.toLowerCase()).sort();
+        const expectedHonestAddrs = [byzWallets[1].address.toLowerCase(), byzWallets[2].address.toLowerCase()].sort();
+        assert.deepStrictEqual(signedAddrs, expectedHonestAddrs);
+      } finally {
+        process.env.BSC_SIGNER_ENDPOINTS = prevEp;
+        for (const s of byzSigners) {
+          try { await s.close(); } catch (_) {}
+        }
+      }
+    });
+
+    await test('12. Mainnet boot guard enforces >= threshold distinct BSC_SIGNER_ENDPOINTS & ZERO validator keys in clob-api env or /run/secrets', async () => {
+      const mainnetCfg = { ...cfg, isMainnet: true, networkEnv: 'mainnet', siriusNetworkType: 184, threshold: 2 };
+      const cleanSecretsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-clean-secrets-'));
+      fs.writeFileSync(path.join(cleanSecretsDir, 'bsc_bridge_relayer_pk'), '0x' + '11'.repeat(32));
+      fs.writeFileSync(path.join(cleanSecretsDir, 'sirius_bridge_hot_float_pk'), '22'.repeat(32));
+      fs.writeFileSync(path.join(cleanSecretsDir, 'bsc_signer_auth_token_api'), '33'.repeat(32));
+
+      const baseMainnetEnv = {
+        BRIDGE_MODE: 'single_host_capped',
+        BSC_MAINNET_BNB_MAX_DAILY: '1',
+        BSC_MAINNET_USDT_MAX_DAILY: '500',
+        BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT: '5',
+        BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT: '2500',
+        SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT: '2',
+        SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT: '1000',
+        BSC_SIGNER_ENDPOINTS: 'http://bsc-signer-1:7001,http://bsc-signer-2:7002,http://bsc-signer-3:7003',
+      };
+
+      try {
+        // 12a. Missing BSC_SIGNER_ENDPOINTS -> refuse
+        assert.throws(
+          () => bridgeQuorum.assertMainnetIsolatedSignersBoot(mainnetCfg, {}, { secretsDir: cleanSecretsDir }),
+          /requires at least 2 distinct BSC_SIGNER_ENDPOINTS/
+        );
+        // 12b. Fewer than threshold distinct endpoints (only 1, or duplicates) -> refuse
+        assert.throws(
+          () => bridgeQuorum.assertMainnetIsolatedSignersBoot(mainnetCfg, { BSC_SIGNER_ENDPOINTS: 'http://bsc-signer-1:7001' }, { secretsDir: cleanSecretsDir }),
+          /requires at least 2 distinct BSC_SIGNER_ENDPOINTS/
+        );
+        assert.throws(
+          () => bridgeQuorum.assertMainnetIsolatedSignersBoot(
+            mainnetCfg,
+            { BSC_SIGNER_ENDPOINTS: 'http://bsc-signer-1:7001,http://bsc-signer-1:7001/' },
+            { secretsDir: cleanSecretsDir }
+          ),
+          /requires at least 2 distinct BSC_SIGNER_ENDPOINTS/
+        );
+        // 12c. Any forbidden validator key env var present in clob-api -> refuse
+        const forbiddenEnvVars = [
+          'BSC_BRIDGE_VALIDATOR_1_PK',
+          'BSC_BRIDGE_VALIDATOR_2_PK_FILE',
+          'BSC_BRIDGE_SIGNER_PK',
+          'BSC_BRIDGE_SIGNER_PK_FILE',
+          'BSC_SIGNER_PK',
+          'BSC_SIGNER_PK_FILE',
+        ];
+        for (const k of forbiddenEnvVars) {
+          assert.throws(
+            () => bridgeQuorum.assertMainnetIsolatedSignersBoot(
+              mainnetCfg,
+              { ...baseMainnetEnv, [k]: '/run/secrets/leaked' },
+              { secretsDir: cleanSecretsDir }
+            ),
+            /MUST NOT hold validator signing key env/,
+            `Expected Mainnet boot guard to reject ${k}`
+          );
+        }
+        // 12d. Any forbidden validator secret file mounted in /run/secrets -> refuse
+        for (const fname of ['bsc_bridge_validator_1_pk', 'bsc_bridge_signer_pk', 'bsc_signer_pk']) {
+          const badDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-bad-secrets-'));
+          try {
+            fs.writeFileSync(path.join(badDir, fname), '0x' + '44'.repeat(32));
+            assert.throws(
+              () => bridgeQuorum.assertMainnetIsolatedSignersBoot(mainnetCfg, baseMainnetEnv, { secretsDir: badDir }),
+              /MUST NOT have validator secret file/,
+              `Expected Mainnet boot guard to reject mounted ${fname}`
+            );
+          } finally {
+            fs.rmSync(badDir, { recursive: true, force: true });
+          }
+        }
+        // 12e. Clean Mainnet config with 3 distinct endpoints & zero validator keys -> PASSES
+        const okMainnet = bridgeQuorum.assertMainnetSingleHostCappedBoot(mainnetCfg, baseMainnetEnv, { secretsDir: cleanSecretsDir });
+        assert.strictEqual(okMainnet.ok, true);
+
+        // 12f. Runtime Mainnet signWithdrawalQuorum without remote endpoints -> refuses in-process fallback
+        const prevEp2 = process.env.BSC_SIGNER_ENDPOINTS;
+        delete process.env.BSC_SIGNER_ENDPOINTS;
+        try {
+          const resInProc = await bridgeQuorum.signWithdrawalQuorum(
+            {
+              siriusTxHash: 'EE'.repeat(32),
+              token: 'BNB',
+              recipient: HONEST_RECIPIENT,
+              amountWei: (100_000n * 1_000_000_000_000n).toString(),
+              feeWei: (2_000n * 1_000_000_000_000n).toString(),
+            },
+            { overrideConfig: mainnetCfg }
+          );
+          assert.strictEqual(resInProc.ok, false);
+          assert.strictEqual(resInProc.code, 'MAINNET_ISOLATED_SIGNERS_REQUIRED');
+        } finally {
+          if (prevEp2 !== undefined) process.env.BSC_SIGNER_ENDPOINTS = prevEp2;
+        }
+
+        // 12g. Testnet still allows in-process mode (guard is Mainnet-only)
+        const okTestnet = bridgeQuorum.assertMainnetIsolatedSignersBoot(cfg, {}, { secretsDir: cleanSecretsDir });
+        assert.strictEqual(okTestnet.ok, true);
+        assert.strictEqual(okTestnet.mode, 'testnet');
+      } finally {
+        fs.rmSync(cleanSecretsDir, { recursive: true, force: true });
       }
     });
   } finally {

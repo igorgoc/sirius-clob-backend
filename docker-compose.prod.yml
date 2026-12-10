@@ -98,7 +98,7 @@ services:
       - bsc_bridge_validator_1_pk
       - bsc_signer_auth_token_1
     tmpfs: ["/tmp"]
-    networks: [internal]
+    networks: [bsc-signer-net]
     restart: "no"
 
   bsc-signer-2:
@@ -125,7 +125,7 @@ services:
       - bsc_bridge_validator_2_pk
       - bsc_signer_auth_token_2
     tmpfs: ["/tmp"]
-    networks: [internal]
+    networks: [bsc-signer-net]
     restart: "no"
 
   bsc-signer-3:
@@ -152,7 +152,7 @@ services:
       - bsc_bridge_validator_3_pk
       - bsc_signer_auth_token_3
     tmpfs: ["/tmp"]
-    networks: [internal]
+    networks: [bsc-signer-net]
     restart: "no"
 
   clob-api:
@@ -190,7 +190,7 @@ services:
       - bsc-signer-1
       - bsc-signer-2
       - bsc-signer-3
-    networks: [internal]
+    networks: [internal, bsc-signer-net]
     restart: "no"
 
 secrets:
@@ -222,3 +222,8 @@ secrets:
 networks:
   internal:
     driver: bridge
+  bsc-signer-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.10.0/24
