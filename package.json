@@ -5,7 +5,7 @@
   "main": "dashboard/server.js",
   "scripts": {
     "start": "bash start.sh",
-    "test": "node scripts/test_redteam_5pass_hardening.js && node scripts/test_security_behavioural.js && node scripts/test_proxy_ip_spoof.js && node scripts/test_edge_cases_comprehensive.js && node scripts/test_chaos_and_stress.js && node scripts/test_native_l1_exchange.js && node scripts/test_bsc_bridge.js && node scripts/test_mainnet_switch_isolation.js"
+    "test": "node scripts/test_redteam_5pass_hardening.js && node scripts/test_security_behavioural.js && node scripts/test_proxy_ip_spoof.js && node scripts/test_edge_cases_comprehensive.js && node scripts/test_chaos_and_stress.js && node scripts/test_native_l1_exchange.js && node scripts/test_mm_5_tier_ladder.js && node scripts/test_bsc_bridge.js && node scripts/test_mainnet_switch_isolation.js"
   },
   "dependencies": {
     "@grpc/grpc-js": "^1.10.9",

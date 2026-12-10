@@ -52,7 +52,22 @@ const ESTIMATED_XPX_PER_REQUOTE = 0.28;
 const MM_ADD_MAX_FEE_ATOMIC = 250000;
 const MM_REPLACE_MAX_FEE_ATOMIC = 380000;
 const MM_IN_FLIGHT_COOLDOWN_MS = Number(process.env.SIRIUS_L1_MM_COOLDOWN_MS || 90000);
-const mmInFlightByKey = new Map(); // "pair:side" -> { txHash, sentAtMs }
+const mmInFlightByKey = new Map(); // "<pubKey>:pair:side" -> { txHash, sentAtMs }
+
+/**
+ * Default 5-Tier Ladder Configuration (all tiers stay strictly inside the ±5.0% F-10 BFT hard collar).
+ * Each tier runs on its own Sirius sub-account because Catapult Exchange V1 allows 1 Buy + 1 Sell per pair per account.
+ *   - 5 accounts × (1 Buy + 1 Sell) = 5 Bid levels + 5 Ask levels on XPX/USDT and XPX/BNB,
+ *     plus deep multi-level synthetic liquidity on 2-hop BNB/USDT.
+ */
+const DEFAULT_LADDER_TIERS = Object.freeze([
+  Object.freeze({ tier: 1, name: 'MM-1', halfSpreadPct: 0.8, sizeWeight: 0.15, deadbandPct: 1.5 }),
+  Object.freeze({ tier: 2, name: 'MM-2', halfSpreadPct: 1.5, sizeWeight: 0.20, deadbandPct: 1.5 }),
+  Object.freeze({ tier: 3, name: 'MM-3', halfSpreadPct: 2.4, sizeWeight: 0.20, deadbandPct: 1.8 }),
+  Object.freeze({ tier: 4, name: 'MM-4', halfSpreadPct: 3.4, sizeWeight: 0.22, deadbandPct: 2.0 }),
+  Object.freeze({ tier: 5, name: 'MM-5', halfSpreadPct: 4.5, sizeWeight: 0.23, deadbandPct: 2.2 }),
+]);
+const MIN_XPX_BY_PAIR = Object.freeze({ xpx_usdt: 250, xpx_bnb: 1000 });
 
 const mmTelemetry = {
   startedAt: Date.now(),
@@ -148,11 +163,36 @@ function evaluateDeadbandDecision({
   };
 }
 
+function readSecretFileSafe(filePath) {
+  const p = String(filePath || '').trim();
+  if (!p) return '';
+  if (!fs.existsSync(p)) {
+    throw new Error(`MM secret file not found: ${p}`);
+  }
+  return fs.readFileSync(p, 'utf8').trim();
+}
+
+function parseHexKeysList(rawText) {
+  if (!rawText) return [];
+  return String(rawText)
+    .split(/[\r\n,;]+/)
+    .map((line) => line.replace(/#.*$/, '').trim())
+    .filter((k) => /^[0-9a-fA-F]{64}$/.test(k));
+}
+
 /**
- * Load dedicated L1 Market Maker account (env var on Mainnet, or dedicated funded account on Testnet 2).
+ * Load dedicated L1 Market Maker account (RAM secret file / env var on Mainnet, or dedicated funded account on Testnet 2).
  */
 function loadMarketMakerAccount(overrideAccount = null) {
   if (overrideAccount) return overrideAccount;
+
+  const envPrivFile = String(process.env.SIRIUS_L1_MM_PRIVATE_KEY_FILE || '').trim();
+  if (envPrivFile) {
+    const fileKey = readSecretFileSafe(envPrivFile);
+    if (/^[0-9a-fA-F]{64}$/.test(fileKey)) {
+      return Account.createFromPrivateKey(fileKey, config.NETWORK_TYPE, 1);
+    }
+  }
 
   const envPriv = String(process.env.SIRIUS_L1_MM_PRIVATE_KEY || '').trim();
   if (/^[0-9a-fA-F]{64}$/.test(envPriv)) {
@@ -173,6 +213,83 @@ function loadMarketMakerAccount(overrideAccount = null) {
     }
   }
   return null;
+}
+
+/**
+ * Load 1..5 distinct Market Maker sub-accounts for the 5-Tier Ladder.
+ * Priority:
+ *   1. `overrideAccounts` array (for tests)
+ *   2. `SIRIUS_L1_MM_LADDER_KEYS_FILE` (RAM-only tmpfs secret file with 1..5 64-hex keys, one per line)
+ *   3. `SIRIUS_L1_MM_LADDER_KEYS` (comma/newline-separated 64-hex keys)
+ *   4. Individual `SIRIUS_L1_MM_PRIVATE_KEY_1_FILE..5_FILE` / `SIRIUS_L1_MM_PRIVATE_KEY_1..5`
+ *   5. Testnet 2 ONLY (`NETWORK_TYPE === 168`) when `useTestnetLadder` or `SIRIUS_L1_MM_LADDER_ENABLED=true`
+ *      -> loads 5 distinct accounts from `load_test_accounts.json` (`arr[11..15]`)
+ *   6. Fallback to single-account `loadMarketMakerAccount()` (1-tier backward compatibility)
+ */
+function loadMarketMakerLadderAccounts(options = {}) {
+  const seenPubs = new Set();
+  const accounts = [];
+  const pushAccount = (acc) => {
+    if (!acc || !acc.publicKey) return;
+    const pub = acc.publicKey.toUpperCase();
+    if (seenPubs.has(pub)) return; // Enforce distinct accounts per tier (Catapult allows 1 Buy + 1 Sell/pair/account)
+    seenPubs.add(pub);
+    accounts.push(acc);
+  };
+
+  if (Array.isArray(options.overrideAccounts) && options.overrideAccounts.length > 0) {
+    for (const acc of options.overrideAccounts) pushAccount(acc);
+    return accounts.slice(0, DEFAULT_LADDER_TIERS.length);
+  }
+
+  const ladderFile = String(process.env.SIRIUS_L1_MM_LADDER_KEYS_FILE || '').trim();
+  if (ladderFile) {
+    for (const hex of parseHexKeysList(readSecretFileSafe(ladderFile))) {
+      pushAccount(Account.createFromPrivateKey(hex, config.NETWORK_TYPE, 1));
+    }
+  }
+
+  if (accounts.length === 0 && process.env.SIRIUS_L1_MM_LADDER_KEYS) {
+    for (const hex of parseHexKeysList(process.env.SIRIUS_L1_MM_LADDER_KEYS)) {
+      pushAccount(Account.createFromPrivateKey(hex, config.NETWORK_TYPE, 1));
+    }
+  }
+
+  if (accounts.length === 0) {
+    for (let i = 1; i <= DEFAULT_LADDER_TIERS.length; i += 1) {
+      const f = String(process.env[`SIRIUS_L1_MM_PRIVATE_KEY_${i}_FILE`] || '').trim();
+      const raw = f ? readSecretFileSafe(f) : String(process.env[`SIRIUS_L1_MM_PRIVATE_KEY_${i}`] || '').trim();
+      if (/^[0-9a-fA-F]{64}$/.test(raw)) {
+        pushAccount(Account.createFromPrivateKey(raw, config.NETWORK_TYPE, 1));
+      }
+    }
+  }
+
+  // F-05: Testnet 2 ONLY ladder fallback — NEVER load load_test_accounts.json on Sirius Mainnet!
+  const allowTestnetLadder =
+    Boolean(options.useTestnetLadder) || String(process.env.SIRIUS_L1_MM_LADDER_ENABLED || '').toLowerCase() === 'true';
+  if (accounts.length === 0 && config.NETWORK_TYPE === 168 && allowTestnetLadder) {
+    const loadAccsPath = path.join(config.STATE_DIR, 'load_test_accounts.json');
+    if (fs.existsSync(loadAccsPath)) {
+      try {
+        const arr = JSON.parse(fs.readFileSync(loadAccsPath, 'utf8'));
+        const indices = [11, 12, 13, 14, 15];
+        for (const idx of indices) {
+          const accObj = Array.isArray(arr) ? arr[idx] : null;
+          if (accObj && /^[0-9a-fA-F]{64}$/.test(String(accObj.privateKey || ''))) {
+            pushAccount(Account.createFromPrivateKey(accObj.privateKey, config.NETWORK_TYPE, 1));
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
+  if (accounts.length === 0) {
+    const single = loadMarketMakerAccount(options.overrideAccount);
+    if (single) pushAccount(single);
+  }
+
+  return accounts.slice(0, DEFAULT_LADDER_TIERS.length);
 }
 
 /**
@@ -297,7 +414,7 @@ async function runMarketMakerStep(options = {}) {
 
     for (const side of sides) {
       // F-06: Skip side while a previous re-quote tx is still in-flight (prevents duplicate broadcast storms)
-      const flightKey = `${pair}:${side}`;
+      const flightKey = `${mmAccount.publicKey.toUpperCase()}:${pair}:${side}`;
       const prevFlight = mmInFlightByKey.get(flightKey);
       if (!dryRun && prevFlight) {
         const ageMs = Date.now() - prevFlight.sentAtMs;
@@ -445,13 +562,112 @@ async function runMarketMakerStep(options = {}) {
   }
 }
 
-function getMarketMakerStatus() {
-  const mmAcc = loadMarketMakerAccount();
+/**
+ * Execute ONE 5-Tier Ladder Market-Making Step across 1..5 distinct Sirius sub-accounts.
+ * Each tier uses its own half-spread (0.8% .. 4.5%, all strictly inside F-10's ±5.0% BFT collar),
+ * size weight, and smart deadband so the order book displays 5 Bid + 5 Ask levels on Day 1.
+ */
+async function runMarketMakerLadderStep(options = {}) {
+  const ladderAccounts = loadMarketMakerLadderAccounts({
+    overrideAccounts: options.overrideAccounts,
+    overrideAccount: options.overrideAccount,
+    useTestnetLadder: options.useTestnetLadder,
+  });
+  if (ladderAccounts.length === 0) {
+    throw new Error('Market Maker ladder not configured (set SIRIUS_L1_MM_LADDER_KEYS_FILE or SIRIUS_L1_MM_PRIVATE_KEY)');
+  }
+
+  const tierConfigs = Array.isArray(options.tiers) && options.tiers.length > 0 ? options.tiers : DEFAULT_LADDER_TIERS;
+  const totalSizeByPair = options.totalSizeByPair || { xpx_usdt: 2500, xpx_bnb: 7500 };
+  const pairs = Array.isArray(options.pairs) && options.pairs.length > 0
+    ? options.pairs.map((p) => nativeL1.sanitizePair(p)).filter((p) => p === 'xpx_usdt' || p === 'xpx_bnb')
+    : ['xpx_usdt', 'xpx_bnb'];
+  const sides = Array.isArray(options.sides) && options.sides.length > 0 ? options.sides : ['BUY', 'SELL'];
+  const dryRun = Boolean(options.dryRun);
+
+  const tierSummaries = [];
+  const allResults = [];
+
+  for (let i = 0; i < ladderAccounts.length; i += 1) {
+    const acc = ladderAccounts[i];
+    const tCfg = tierConfigs[i] || DEFAULT_LADDER_TIERS[Math.min(i, DEFAULT_LADDER_TIERS.length - 1)];
+    const halfSpreadPct = Number(tCfg.halfSpreadPct);
+    const deadbandPct = Number(tCfg.deadbandPct || DEFAULT_DEADBAND_PCT);
+    const sizeWeight = Number(tCfg.sizeWeight || 1 / ladderAccounts.length);
+    // Respect F-10 ±5.0% hard BFT collar cap: every tier stays strictly within [0.5%, 5.0%]
+    const tierCollarPct = Math.min(5.0, Math.max(DEFAULT_COLLAR_PCT, Number((halfSpreadPct + 0.5).toFixed(2))));
+
+    const sizeByPair = {};
+    for (const p of pairs) {
+      const minXpx = MIN_XPX_BY_PAIR[p] || 250;
+      sizeByPair[p] = Math.max(minXpx, Math.round(Number(totalSizeByPair[p] || minXpx * ladderAccounts.length) * sizeWeight));
+    }
+
+    const res = await runMarketMakerStep({
+      overrideAccount: acc,
+      overrideOracle: options.overrideOracle,
+      pairs,
+      sides,
+      halfSpreadPct,
+      deadbandPct,
+      maxCollarPct: tierCollarPct,
+      sizeByPair,
+      dryRun,
+    });
+
+    const taggedResults = (res.results || []).map((r) => ({
+      tier: tCfg.tier || i + 1,
+      tierName: tCfg.name || `MM-${i + 1}`,
+      mmAddress: acc.address.plain(),
+      halfSpreadPct,
+      ...r,
+    }));
+    allResults.push(...taggedResults);
+    tierSummaries.push({
+      tier: tCfg.tier || i + 1,
+      name: tCfg.name || `MM-${i + 1}`,
+      mmAddress: acc.address.plain(),
+      mmPublicKey: acc.publicKey.toUpperCase(),
+      halfSpreadPct,
+      deadbandPct,
+      maxCollarPct: tierCollarPct,
+      sizeWeight,
+      sizeByPair,
+      results: taggedResults,
+    });
+  }
+
   return {
     ok: true,
-    configured: Boolean(mmAcc),
-    mmAddress: mmAcc ? mmAcc.address.plain() : null,
-    mmPublicKey: mmAcc ? mmAcc.publicKey.toUpperCase() : null,
+    mode: 'ladder',
+    dryRun,
+    totalTiers: tierSummaries.length,
+    tiers: tierSummaries,
+    results: allResults,
+    telemetry: getMarketMakerStatus(),
+  };
+}
+
+function getMarketMakerStatus() {
+  const mmAcc = loadMarketMakerAccount();
+  let ladderAccounts = [];
+  try {
+    ladderAccounts = loadMarketMakerLadderAccounts();
+  } catch (_) {}
+  return {
+    ok: true,
+    configured: Boolean(mmAcc) || ladderAccounts.length > 0,
+    mmAddress: mmAcc ? mmAcc.address.plain() : (ladderAccounts[0] ? ladderAccounts[0].address.plain() : null),
+    mmPublicKey: mmAcc ? mmAcc.publicKey.toUpperCase() : (ladderAccounts[0] ? ladderAccounts[0].publicKey.toUpperCase() : null),
+    ladderMode: ladderAccounts.length > 1,
+    ladderTierCount: ladderAccounts.length,
+    ladderAccounts: ladderAccounts.map((acc, i) => ({
+      tier: (DEFAULT_LADDER_TIERS[i] && DEFAULT_LADDER_TIERS[i].tier) || i + 1,
+      name: (DEFAULT_LADDER_TIERS[i] && DEFAULT_LADDER_TIERS[i].name) || `MM-${i + 1}`,
+      address: acc.address.plain(),
+      halfSpreadPct: (DEFAULT_LADDER_TIERS[i] && DEFAULT_LADDER_TIERS[i].halfSpreadPct) || DEFAULT_HALF_SPREAD_PCT,
+      sizeWeight: (DEFAULT_LADDER_TIERS[i] && DEFAULT_LADDER_TIERS[i].sizeWeight) || 1,
+    })),
     config: {
       halfSpreadPct: DEFAULT_HALF_SPREAD_PCT,
       deadbandPct: DEFAULT_DEADBAND_PCT,
@@ -466,6 +682,7 @@ function getMarketMakerStatus() {
 if (require.main === module) {
   const args = process.argv.slice(2);
   const isDaemon = args.includes('--daemon');
+  const isLadder = args.includes('--ladder');
   const dryRun = args.includes('--dry-run');
   const pairIdx = args.indexOf('--pair');
   const pairs = pairIdx >= 0 && args[pairIdx + 1] ? [args[pairIdx + 1]] : ['xpx_usdt', 'xpx_bnb'];
@@ -475,7 +692,9 @@ if (require.main === module) {
   (async () => {
     const runOnce = async () => {
       try {
-        const res = await runMarketMakerStep({ pairs, dryRun });
+        const res = isLadder
+          ? await runMarketMakerLadderStep({ pairs, dryRun, useTestnetLadder: config.NETWORK_TYPE === 168 })
+          : await runMarketMakerStep({ pairs, dryRun });
         console.log(JSON.stringify(res, null, 2));
       } catch (err) {
         console.error('[Native L1 MM] Step error:', err.message);
@@ -485,7 +704,7 @@ if (require.main === module) {
 
     await runOnce();
     if (isDaemon) {
-      console.log(`[Native L1 MM] Daemon running every ${intervalMs}ms (deadband=±${DEFAULT_DEADBAND_PCT}%, collar=±${DEFAULT_COLLAR_PCT}%)...`);
+      console.log(`[Native L1 MM] ${isLadder ? '5-Tier Ladder ' : ''}Daemon running every ${intervalMs}ms (deadband=±${DEFAULT_DEADBAND_PCT}%, collar=±${DEFAULT_COLLAR_PCT}%)...`);
       setInterval(runOnce, intervalMs);
     } else {
       process.exit(0);
@@ -497,9 +716,12 @@ module.exports = {
   DEFAULT_DEADBAND_PCT,
   DEFAULT_HALF_SPREAD_PCT,
   DEFAULT_COLLAR_PCT,
+  DEFAULT_LADDER_TIERS,
   evaluateDeadbandDecision,
   loadMarketMakerAccount,
+  loadMarketMakerLadderAccounts,
   buildSignedMmQuoteTx,
   runMarketMakerStep,
+  runMarketMakerLadderStep,
   getMarketMakerStatus,
 };
