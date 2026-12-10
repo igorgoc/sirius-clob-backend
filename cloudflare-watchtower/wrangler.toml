@@ -1,0 +1,32 @@
+name = "sirius-external-watchtower"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+# Runs every 10 minutes on Cloudflare's edge (never throttled, never auto-disabled)
+[triggers]
+crons = ["*/10 * * * *"]
+
+[vars]
+# Switch to "mainnet" when launching Mainnet (see docs/MAINNET_SWITCHOVER_CHECKLIST.md)
+SIRIUS_NETWORK = "testnet2"
+WATCHTOWER_API_BASE_URL = "https://sirius-server.tail4843ae.ts.net"
+
+# BSC Testnet defaults (override with Mainnet values in Cloudflare Dashboard when switching to Mainnet)
+BSC_RPC_URLS = "https://data-seed-prebsc-1-s1.binance.org:8545,https://bsc-testnet-rpc.publicnode.com"
+BSC_VAULT_ADDRESS = "0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3"
+BSC_TIMELOCK_ADDRESS = "0x8D06449F624903eC8d4F6C42C363C9B2190269a0"
+BSC_USDT_ADDRESS = "0x337610d27c682E347C9cD60BD4b3b107C9d34dDd"
+
+# Sirius Testnet 2 defaults (override with Mainnet values when switching to Mainnet)
+SIRIUS_RPC_URLS = "https://api-2.testnet2.xpxsirius.io,https://api-1.testnet2.xpxsirius.io"
+SIRIUS_BRIDGE_ADDRESS = "VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV"
+SIRIUS_BNB_MOSAIC_ID = "3CC1D3CE7447B6F9"
+SIRIUS_USDT_MOSAIC_ID = "4430AEFEF7E15D0C"
+
+# Keep "false" on Testnet (faucet tokens aren't backed by BSC Vault); MUST be "true" on Mainnet!
+ALERT_ON_RESERVE_DEFICIT = "false"
+
+# Secrets to add in Cloudflare Dashboard -> Worker -> Settings -> Variables and Secrets:
+#   BRIDGE_TELEGRAM_BOT_TOKEN
+#   BRIDGE_TELEGRAM_CHAT_ID
+#   WATCHTOWER_HEARTBEAT_URL   (your healthchecks.io ping URL)

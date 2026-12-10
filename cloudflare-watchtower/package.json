@@ -1,0 +1,8 @@
+{
+  "name": "sirius-external-watchtower",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node test.mjs"
+  }
+}

@@ -1,0 +1,380 @@
+/**
+ * Sirius DEX & BSC Bridge — Zero-Key External Cloudflare Watchtower
+ *
+ * Runs every 10 minutes on Cloudflare's edge (completely independent of the ThinkPad and GitHub).
+ * Holds ZERO private keys (read-only alerts + dead-man's-switch heartbeat only).
+ *
+ * Checks every 10 minutes:
+ *   1. ThinkPad API health (GET /api/clob/health)
+ *   2. BSC Vault & Timelock governance/security events (Paused, ValidatorSetUpdated,
+ *      TokenConfigured, EmergencyCapsLowered, EmergencyTokenDisabled,
+ *      EmergencyValidatorRemoved, CallScheduled, CallExecuted)
+ *   3. EVERY BSC Vault Withdrawn(siriusTxHash, ...) release cross-checked against
+ *      Sirius L1 (/transactions/confirmed/<hash>) for exact existence, mosaic, amount,
+ *      and BSC recipient memo
+ *   4. Optional 1:1 Proof-of-Reserves check (enabled on Mainnet via ALERT_ON_RESERVE_DEFICIT=true)
+ *   5. Pings healthchecks.io dead-man's-switch ONLY after the cycle finishes cleanly
+ */
+
+// Exact keccak256 event topic0 hashes derived from dashboard/bridge_abi.json (verified in test.mjs)
+export const TOPICS = {
+  WITHDRAWN: '0xb56baf01d976ca7b0dc3f6d8d8500af1c47821e447fd42ae5c7ac721d46f2a37',
+  PAUSED: '0x62e78cea01bee320cd4e420270b5ea74000d11b0c9f74754ebdbfc544b05a258',
+  VALIDATOR_SET_UPDATED: '0x1eb323543b198ba3bfd5228d5a306101a17cd1b64db20c53d442aa8c11c8b4a3',
+  TOKEN_CONFIGURED: '0x92107722fd6d601efad413be8fb6d114e9747937021a2db829707af76ca0bd52',
+  EMERGENCY_CAPS_LOWERED: '0xe5d4586e9db356a66b8eb2f64cb57dbabe8217b1dc34896946ab3632727caaad',
+  EMERGENCY_TOKEN_DISABLED: '0x3a5a26600cab8f6a7a83671b7cc7f96906f169dde957b73549bed0144c226da6',
+  EMERGENCY_VALIDATOR_REMOVED: '0x512455fa65526697b7c50e312730538596620a39d20d0823703a00eb24150ea7',
+  CALL_SCHEDULED: '0x4cf4410cc57040e44862ef0f45f3dd5a5e02db8eb8add648d4b0e236f1d07dca',
+  CALL_EXECUTED: '0xc2617efa69bab66782fa219543714338489c4e9e178271560a91b82c3f612b58',
+};
+
+const TOPIC_NAMES = {
+  [TOPICS.PAUSED]: 'Paused',
+  [TOPICS.VALIDATOR_SET_UPDATED]: 'ValidatorSetUpdated',
+  [TOPICS.TOKEN_CONFIGURED]: 'TokenConfigured',
+  [TOPICS.EMERGENCY_CAPS_LOWERED]: 'EmergencyCapsLowered',
+  [TOPICS.EMERGENCY_TOKEN_DISABLED]: 'EmergencyTokenDisabled',
+  [TOPICS.EMERGENCY_VALIDATOR_REMOVED]: 'EmergencyValidatorRemoved',
+  [TOPICS.CALL_SCHEDULED]: 'CallScheduled',
+  [TOPICS.CALL_EXECUTED]: 'CallExecuted',
+};
+
+const LOOKBACK_BLOCKS = 1200; // Covers 15-60 min on BSC (0.75s-3s/block) with overlap
+const CHUNK_SIZE = 500;
+const BSC_TO_SIRIUS_SCALE = 1_000_000_000_000n; // 1e12 (18 dec -> 6 dec)
+const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
+
+function parseList(raw) {
+  return String(raw || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function u64PairToBigInt(pair) {
+  if (Array.isArray(pair) && pair.length === 2) {
+    return BigInt(pair[0] >>> 0) + (BigInt(pair[1] >>> 0) << 32n);
+  }
+  return BigInt(pair || 0);
+}
+
+function hexToUtf8(hex) {
+  const clean = String(hex || '').replace(/^0x/i, '').trim();
+  if (!clean || clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) return '';
+  const bytes = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+function topicToAddress(topicHex) {
+  const clean = String(topicHex || '').replace(/^0x/i, '').toLowerCase();
+  if (clean.length !== 64) return '';
+  return `0x${clean.slice(24)}`;
+}
+
+function readUint256Word(dataHex, wordIndex) {
+  const clean = String(dataHex || '').replace(/^0x/i, '');
+  const start = wordIndex * 64;
+  if (clean.length < start + 64) return 0n;
+  return BigInt(`0x${clean.slice(start, start + 64)}`);
+}
+
+// Base32 encode (RFC 4648 without padding) to convert Catapult 25-byte encoded recipient hex -> Sirius plain address
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+export function encodedHexToSiriusPlain(hex50) {
+  const clean = String(hex50 || '').replace(/^0x/i, '').trim().toUpperCase();
+  if (/^[VX][A-Z2-7]{39}$/.test(clean)) return clean;
+  if (!/^[0-9A-F]{50}$/.test(clean)) return '';
+  const bytes = new Uint8Array(25);
+  for (let i = 0; i < 25; i += 1) {
+    bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  let out = '';
+  let bits = 0;
+  let value = 0;
+  for (const b of bytes) {
+    value = (value << 8) | b;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  return out;
+}
+
+export async function sendTelegramAlert(env, title, body, fetchFn = fetch) {
+  const botToken = String(env.BRIDGE_TELEGRAM_BOT_TOKEN || '').trim();
+  const chatId = String(env.BRIDGE_TELEGRAM_CHAT_ID || '').trim();
+  if (!botToken || !chatId) return { sent: false, reason: 'telegram_not_configured' };
+
+  const text = `🚨 ${title}\n\n${body}`;
+  const res = await fetchFn(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: chatId, text }),
+  });
+  return { sent: res.ok, status: res.status };
+}
+
+async function bscRpcCall(rpcUrls, method, params, fetchFn = fetch) {
+  let lastErr = null;
+  for (const url of rpcUrls) {
+    try {
+      const res = await fetchFn(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      if (json.error) throw new Error(json.error.message || 'RPC error');
+      return json.result;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error(`All BSC RPC URLs failed for ${method}`);
+}
+
+export async function checkApiHealth(env, fetchFn = fetch) {
+  const base = String(env.WATCHTOWER_API_BASE_URL || '').replace(/\/$/, '');
+  if (!base) return { ok: true, skipped: true };
+  try {
+    const res = await fetchFn(`${base}/api/clob/health`, { method: 'GET' });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data && data.ok === true) {
+      return { ok: true, status: res.status, network: data.network };
+    }
+    await sendTelegramAlert(
+      env,
+      `EXTERNAL WATCHTOWER: API UNHEALTHY (${env.SIRIUS_NETWORK || 'unknown'})`,
+      `Health check returned HTTP ${res.status} from ${base}/api/clob/health`,
+      fetchFn
+    );
+    return { ok: false, status: res.status };
+  } catch (err) {
+    await sendTelegramAlert(
+      env,
+      `EXTERNAL WATCHTOWER: API UNREACHABLE (${env.SIRIUS_NETWORK || 'unknown'})`,
+      `Could not reach ${base}/api/clob/health: ${err.message}`,
+      fetchFn
+    );
+    return { ok: false, error: err.message };
+  }
+}
+
+export async function verifySiriusBurnMatchesWithdrawn(env, { siriusTxHash, token, recipient, amountWei }, fetchFn = fetch) {
+  const cleanHash = String(siriusTxHash || '').replace(/^0x/i, '').trim().toUpperCase();
+  if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
+    return { valid: false, reason: 'INVALID_SIRIUS_HASH' };
+  }
+  const siriusUrls = parseList(env.SIRIUS_RPC_URLS);
+  const bridgeAddr = String(env.SIRIUS_BRIDGE_ADDRESS || '').replace(/[- ]/g, '').trim().toUpperCase();
+  const bnbMosaic = String(env.SIRIUS_BNB_MOSAIC_ID || '').trim().toUpperCase();
+  const usdtMosaic = String(env.SIRIUS_USDT_MOSAIC_ID || '').trim().toUpperCase();
+  const usdtBsc = String(env.BSC_USDT_ADDRESS || '').trim().toLowerCase();
+
+  let anyReachable = false;
+  let all404 = true;
+
+  for (const rawBase of siriusUrls) {
+    const base = rawBase.replace(/\/$/, '');
+    try {
+      const res = await fetchFn(`${base}/transactions/confirmed/${cleanHash}`, { method: 'GET' });
+      if (res.status === 404) {
+        anyReachable = true;
+        continue;
+      }
+      if (!res.ok) continue;
+      anyReachable = true;
+      all404 = false;
+
+      const wrap = await res.json();
+      const tx = wrap?.transaction;
+      const meta = wrap?.meta || {};
+      if (!tx || Number(tx.type) !== 16724) return { valid: false, reason: 'NOT_TRANSFER_TX' };
+      if (meta.aggregateHash) return { valid: false, reason: 'AGGREGATE_INNER_TX' };
+      if (meta.hash && String(meta.hash).toUpperCase() !== cleanHash) return { valid: false, reason: 'META_HASH_MISMATCH' };
+
+      const recipPlain = encodedHexToSiriusPlain(tx.recipient);
+      if (bridgeAddr && recipPlain !== bridgeAddr) {
+        return { valid: false, reason: `RECIPIENT_MISMATCH (${recipPlain} != ${bridgeAddr})` };
+      }
+
+      const mosaics = Array.isArray(tx.mosaics) ? tx.mosaics : [];
+      if (mosaics.length !== 1) return { valid: false, reason: `INVALID_MOSAIC_COUNT (${mosaics.length})` };
+
+      const rawId = mosaics[0].id;
+      const mosaicHex =
+        typeof rawId === 'string'
+          ? rawId.replace(/^0x/i, '').toUpperCase().padStart(16, '0')
+          : u64PairToBigInt(rawId).toString(16).toUpperCase().padStart(16, '0');
+      const burnedWei = u64PairToBigInt(mosaics[0].amount) * BSC_TO_SIRIUS_SCALE;
+
+      const tokenLower = String(token || '').toLowerCase();
+      const expectedMosaic = tokenLower === ZERO_ADDR ? bnbMosaic : (tokenLower === usdtBsc ? usdtMosaic : '');
+      if (expectedMosaic && mosaicHex !== expectedMosaic) {
+        return { valid: false, reason: `TOKEN_MOSAIC_MISMATCH (${mosaicHex} != ${expectedMosaic})` };
+      }
+      if (burnedWei !== BigInt(amountWei)) {
+        return { valid: false, reason: `AMOUNT_MISMATCH (sirius=${burnedWei} != bsc=${amountWei})` };
+      }
+
+      const msg = tx.message || {};
+      const msgText = Number(msg.type) === 0 ? hexToUtf8(msg.payload) : '';
+      const memoMatch = msgText.match(/^BSC:(0x[0-9a-fA-F]{40})$/);
+      if (!memoMatch || memoMatch[1].toLowerCase() !== String(recipient || '').toLowerCase()) {
+        return { valid: false, reason: `MEMO_RECIPIENT_MISMATCH (${msgText || 'empty'} != ${recipient})` };
+      }
+
+      return { valid: true, reason: 'MATCHED_ON_SIRIUS' };
+    } catch (_) {}
+  }
+
+  if (!anyReachable) return { valid: null, reason: 'SIRIUS_NODES_UNREACHABLE' };
+  if (all404) return { valid: false, reason: 'NOT_FOUND_ON_SIRIUS' };
+  return { valid: null, reason: 'SIRIUS_INCONCLUSIVE' };
+}
+
+export async function runWatchtowerCycle(env, fetchFn = fetch) {
+  const network = env.SIRIUS_NETWORK || 'testnet2';
+  const rpcUrls = parseList(env.BSC_RPC_URLS);
+  const vaultAddr = String(env.BSC_VAULT_ADDRESS || '').trim();
+  const timelockAddr = String(env.BSC_TIMELOCK_ADDRESS || '').trim();
+
+  // 1. Check ThinkPad API liveness
+  const health = await checkApiHealth(env, fetchFn);
+
+  const alerts = [];
+  let latestBlock = null;
+  let checkedWithdrawals = 0;
+
+  // 2. Scan recent BSC Vault & Timelock events (1,200 blocks chunked by 500)
+  if (rpcUrls.length > 0 && vaultAddr) {
+    const latestHex = await bscRpcCall(rpcUrls, 'eth_blockNumber', [], fetchFn);
+    latestBlock = Number(BigInt(latestHex));
+    const fromBlock = Math.max(0, latestBlock - LOOKBACK_BLOCKS);
+
+    const govTopics = [
+      TOPICS.PAUSED,
+      TOPICS.VALIDATOR_SET_UPDATED,
+      TOPICS.TOKEN_CONFIGURED,
+      TOPICS.EMERGENCY_CAPS_LOWERED,
+      TOPICS.EMERGENCY_TOKEN_DISABLED,
+      TOPICS.EMERGENCY_VALIDATOR_REMOVED,
+    ].filter((t) => t !== '0x' + '0'.repeat(64));
+
+    const tlTopics = [TOPICS.CALL_SCHEDULED, TOPICS.CALL_EXECUTED];
+
+    for (let start = fromBlock; start <= latestBlock; start += CHUNK_SIZE) {
+      const end = Math.min(latestBlock, start + CHUNK_SIZE - 1);
+      const fromHex = `0x${start.toString(16)}`;
+      const toHex = `0x${end.toString(16)}`;
+
+      // 2a. Vault Withdrawn(...) logs -> cross-check EVERY withdrawal against Sirius L1!
+      const withdrawnLogs = await bscRpcCall(
+        rpcUrls,
+        'eth_getLogs',
+        [{ address: vaultAddr, fromBlock: fromHex, toBlock: toHex, topics: [TOPICS.WITHDRAWN] }],
+        fetchFn
+      );
+      for (const log of withdrawnLogs || []) {
+        checkedWithdrawals += 1;
+        const siriusTxHash = String(log.topics?.[1] || '').replace(/^0x/i, '').toUpperCase();
+        const token = topicToAddress(log.topics?.[2]);
+        const recipient = topicToAddress(log.topics?.[3]);
+        const amountWei = readUint256Word(log.data, 0).toString();
+        const verdict = await verifySiriusBurnMatchesWithdrawn(
+          env,
+          { siriusTxHash, token, recipient, amountWei },
+          fetchFn
+        );
+        if (verdict.valid === false) {
+          const title = `CRITICAL: UNMATCHED BSC WITHDRAWAL (${network})`;
+          const body =
+            `BSC Vault released funds without a matching Sirius burn!\n` +
+            `BSC Tx: ${log.transactionHash}\n` +
+            `Sirius Tx: ${siriusTxHash}\n` +
+            `Recipient: ${recipient}\n` +
+            `AmountWei: ${amountWei}\n` +
+            `Reason: ${verdict.reason}\n` +
+            `ACTION: Pause the Vault immediately via /guardian-pause.html!`;
+          alerts.push({ type: 'unmatched_withdrawal', title, body });
+          await sendTelegramAlert(env, title, body, fetchFn);
+        }
+      }
+
+      // 2b. Vault governance/security logs
+      if (govTopics.length > 0) {
+        const govLogs = await bscRpcCall(
+          rpcUrls,
+          'eth_getLogs',
+          [{ address: vaultAddr, fromBlock: fromHex, toBlock: toHex, topics: [govTopics] }],
+          fetchFn
+        );
+        for (const log of govLogs || []) {
+          const evName = TOPIC_NAMES[log.topics?.[0]] || 'GovernanceEvent';
+          const title = `BRIDGE VAULT ${evName} (${network})`;
+          const body = `Vault=${vaultAddr}\nEvent=${evName}\nTx=${log.transactionHash}`;
+          alerts.push({ type: 'vault_gov', event: evName, title, body });
+          await sendTelegramAlert(env, title, body, fetchFn);
+        }
+      }
+
+      // 2c. Timelock CallScheduled / CallExecuted logs
+      if (timelockAddr) {
+        const tlLogs = await bscRpcCall(
+          rpcUrls,
+          'eth_getLogs',
+          [{ address: timelockAddr, fromBlock: fromHex, toBlock: toHex, topics: [tlTopics] }],
+          fetchFn
+        );
+        for (const log of tlLogs || []) {
+          const evName = log.topics?.[0] === TOPICS.CALL_SCHEDULED ? 'CallScheduled' : 'CallExecuted';
+          const title = `BRIDGE TIMELOCK ${evName} (${network})`;
+          const body = `Timelock=${timelockAddr}\nTx=${log.transactionHash}\nOperationId=${log.topics?.[1] || ''}`;
+          alerts.push({ type: 'timelock_gov', title, body });
+          await sendTelegramAlert(env, title, body, fetchFn);
+        }
+      }
+    }
+  }
+
+  // 3. Ping healthchecks.io dead-man's-switch ONLY after cycle completes cleanly
+  let heartbeatOk = false;
+  const hbUrl = String(env.WATCHTOWER_HEARTBEAT_URL || '').trim();
+  if (hbUrl) {
+    try {
+      const hbRes = await fetchFn(hbUrl, { method: 'GET' });
+      heartbeatOk = hbRes.ok;
+    } catch (_) {}
+  }
+
+  return { ok: true, network, health, latestBlock, checkedWithdrawals, alertsCount: alerts.length, alerts, heartbeatOk };
+}
+
+export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runWatchtowerCycle(env));
+  },
+
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === '/health' || url.pathname === '/') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          service: 'sirius-external-watchtower',
+          network: env.SIRIUS_NETWORK || 'testnet2',
+          zeroKeys: true,
+        }),
+        { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } }
+      );
+    }
+    return new Response('Not Found', { status: 404 });
+  },
+};

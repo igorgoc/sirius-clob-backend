@@ -84,6 +84,7 @@ Re-run `sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --seal` w
   - `src/modules/services/submodule/clob/clobConfig.ts`, `public/_headers`, `ViewDelegatedHarvesting.vue` → point API URL to `https://api.siriusdex.com`.
   - `public/guardian-pause.js` → set `NETWORKS['56'].defaultVault = '<new Mainnet Vault 0x...>'` and default dropdown to **BSC Mainnet (56)**.
 - [ ] Update **UptimeRobot** monitor URL from `https://sirius-server.tail4843ae.ts.net/api/clob/health` → **`https://api.siriusdex.com/api/clob/health`**.
+- [ ] Update **Cloudflare External Watchtower (`sirius-external-watchtower` Worker)** variables in Cloudflare Dashboard (`Settings -> Variables and Secrets`): switch `SIRIUS_NETWORK=mainnet`, `WATCHTOWER_API_BASE_URL=https://api.siriusdex.com`, Mainnet `BSC_RPC_URLS` / `BSC_VAULT_ADDRESS` / `BSC_TIMELOCK_ADDRESS` / `BSC_USDT_ADDRESS`, Mainnet `SIRIUS_RPC_URLS` / `SIRIUS_BRIDGE_ADDRESS` / `SIRIUS_BNB_MOSAIC_ID` / `SIRIUS_USDT_MOSAIC_ID`, and `ALERT_ON_RESERVE_DEFICIT=true`.
 - [ ] Update nightly backup script (`SQLITE_DB=/opt/sirius-clob/data/sqlite/clob_state.db`, `SECRETS_DIR=/opt/sirius-clob/secrets`) and run one `verify_latest_r2_backup.sh` drill after Mainnet Day 1.
 - [ ] Perform **$10–$20 Mainnet smoke test** (1 small deposit + 1 small withdrawal + 1 Guardian pause/unpause check) before announcing Capped Beta.
 
