@@ -1142,6 +1142,23 @@ async function withBscRpcFailover(fn, overrideConfig = null) {
   throw lastErr || new Error('All BSC RPC endpoints failed');
 }
 
+function formatVaultShortTag(vaultAddress) {
+  const clean = String(vaultAddress || '').trim();
+  if (!/^0x[0-9a-fA-F]{40}$/.test(clean)) {
+    throw new Error(`Invalid vaultAddress for transfer ID scoping: "${vaultAddress}"`);
+  }
+  return clean.slice(2, 10).toLowerCase();
+}
+
+function buildDepositTransferId(bscChainId, vaultAddress, depositId) {
+  const chainNum = Number(bscChainId);
+  const depStr = String(depositId ?? '').trim();
+  if (!Number.isInteger(chainNum) || chainNum <= 0 || !/^\d+$/.test(depStr)) {
+    throw new Error(`Invalid deposit transfer ID params (chainId=${bscChainId}, depositId=${depositId})`);
+  }
+  return `IN:${chainNum}:${formatVaultShortTag(vaultAddress)}:${depStr}`;
+}
+
 /**
  * Verifies a BSC Vault Deposited(...) event from tx receipt and persists state in bridge_transfers.
  */
@@ -1211,7 +1228,7 @@ async function verifyAndIndexBscVaultDeposit(bscTxHash, { overrideProvider = nul
         continue;
       }
 
-      const transferId = `IN:${cfg.bscChainId}:${depositId}`;
+      const transferId = buildDepositTransferId(cfg.bscChainId, cfg.vaultAddress, depositId);
       const existingRow = clobDb.getBridgeTransferById(transferId, customDb);
       const nextStatus =
         existingRow && (existingRow.status === 'COMPLETED' || existingRow.status === 'QUORUM_SIGNED')
@@ -1665,6 +1682,8 @@ module.exports = {
   parseBscWithdrawMemo,
   formatBscWithdrawMemo,
   computePersonalDepositAddress,
+  formatVaultShortTag,
+  buildDepositTransferId,
   parseDecimalToSiriusAtomic,
   quoteWithdrawal,
   buildSiriusWithdrawInstruction,

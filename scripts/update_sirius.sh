@@ -61,6 +61,65 @@ require_ram_unlocked() {
   fi
 }
 
+BACKUP_DIR="${SIRIUS_BACKUP_DIR:-/var/backups/sirius-clob}"
+
+backup_sqlite_before_restart() {
+  local stamp container_name host_out tmp_in_container
+  stamp="$(date -u '+%Y%m%dT%H%M%SZ')"
+  container_name="${SIRIUS_API_CONTAINER:-sirius-clob-clob-api-1}"
+  mkdir -p "$BACKUP_DIR"
+  chmod 700 "$BACKUP_DIR" 2>/dev/null || true
+  host_out="${BACKUP_DIR}/pre-update-clob_state-${stamp}.db"
+  tmp_in_container="/tmp/pre-update-clob_state-${stamp}.db"
+
+  echo "=== Taking consistent SQLite backup (VACUUM INTO) before restart ==="
+  if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$container_name"; then
+    docker exec "$container_name" node -e '
+      const Database = require("better-sqlite3");
+      const src = "/app/cluster/clob_state.db";
+      const dst = process.argv[1];
+      const fs = require("fs");
+      if (!fs.existsSync(src)) { console.log("NO_DB"); process.exit(0); }
+      const db = new Database(src, { readonly: true });
+      db.exec("VACUUM INTO " + JSON.stringify(dst).replace(/^"|"$/g, "\x27"));
+      db.close();
+      const checkDb = new Database(dst, { readonly: true });
+      const res = checkDb.pragma("integrity_check", { simple: true });
+      checkDb.close();
+      if (res !== "ok") { throw new Error("SQLite integrity_check failed: " + res); }
+      console.log("VACUUM_OK");
+    ' "$tmp_in_container"
+    if docker exec "$container_name" test -f "$tmp_in_container" 2>/dev/null; then
+      docker cp "${container_name}:${tmp_in_container}" "$host_out"
+      docker exec "$container_name" rm -f "$tmp_in_container" 2>/dev/null || true
+      chmod 600 "$host_out"
+      echo "[OK] Consistent SQLite backup (VACUUM INTO, integrity_check=ok) saved: ${host_out} ($(du -h "$host_out" | cut -f1))"
+    else
+      echo "[INFO] No live /app/cluster/clob_state.db found inside ${container_name}; skipping VACUUM INTO."
+    fi
+  else
+    # Fallback when clob-api is not running: look for host SQLite DB under soak-data or data
+    local host_db=""
+    for candidate in "$REPO_DIR/soak-data/sqlite/clob_state.db" "$REPO_DIR/data/sqlite/clob_state.db" "$REPO_DIR/cluster/clob_state.db"; do
+      if [ -f "$candidate" ]; then
+        host_db="$candidate"
+        break
+      fi
+    done
+    if [ -n "$host_db" ] && command -v sqlite3 >/dev/null 2>&1; then
+      sqlite3 "$host_db" "VACUUM INTO '${host_out}';"
+      chmod 600 "$host_out"
+      echo "[OK] Consistent SQLite backup (VACUUM INTO) saved: ${host_out} ($(du -h "$host_out" | cut -f1))"
+    elif [ -n "$host_db" ] && command -v python3 >/dev/null 2>&1; then
+      python3 -c 'import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); c.execute("VACUUM INTO ?", (sys.argv[2],)); c.close()' "$host_db" "$host_out"
+      chmod 600 "$host_out"
+      echo "[OK] Consistent SQLite backup (VACUUM INTO via python3) saved: ${host_out} ($(du -h "$host_out" | cut -f1))"
+    else
+      echo "[INFO] ${container_name} not running and no host clob_state.db found; skipping pre-restart SQLite backup."
+    fi
+  fi
+}
+
 verify_post_start() {
   echo "=== Verifying health ($HEALTH_URL) ==="
   local ok=false
@@ -90,6 +149,7 @@ if [ "$MODE" = "rollback" ]; then
     exit 1
   fi
   echo "=== Rolling back $IMAGE_NAME -> $ROLLBACK_IMAGE ==="
+  backup_sqlite_before_restart
   docker tag "$ROLLBACK_IMAGE" "$IMAGE_NAME"
   SIRIUS_SECRETS_DIR="$RAM_DIR" docker compose -f "$COMPOSE_FILE" up -d --force-recreate
   verify_post_start
@@ -140,7 +200,8 @@ fi
 echo "=== 3. Building $IMAGE_NAME ==="
 docker build -t "$IMAGE_NAME" "$REPO_DIR"
 
-echo "=== 4. Recreating Compose stack ($COMPOSE_FILE) ==="
+echo "=== 4. Pre-restart SQLite snapshot & Recreating Compose stack ($COMPOSE_FILE) ==="
+backup_sqlite_before_restart
 SIRIUS_SECRETS_DIR="$RAM_DIR" docker compose -f "$COMPOSE_FILE" up -d --force-recreate
 
 verify_post_start

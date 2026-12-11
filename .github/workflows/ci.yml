@@ -2,7 +2,7 @@ name: Backend & Bridge Smart Contracts CI
 
 on:
   push:
-    branches: [main, 'fix/**', 'ops/**', 'feat/**', 'security/**']
+    branches: [main, 'fix/**', 'ops/**', 'feat/**', 'security/**', 'rc/**']
   pull_request:
     branches: [main]
 

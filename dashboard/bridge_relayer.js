@@ -277,8 +277,8 @@ async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn 
   bridgeAlerts
     .sendBridgeAlert(
       `Deposit Settled (${cfg.networkEnv})`,
-      `+${amtFloat} ${tok.symbol} -> ${transfer.dest_address}\nSirius Tx: ${String(res.txHash).toUpperCase()}`,
-      { key: `dep:${transfer.source_tx_hash}`, cooldownMs: 300_000 }
+      `+${amtFloat} ${tok.symbol} -> ${transfer.dest_address}\nTransfer: ${transfer.transfer_id}\nSirius Tx: ${String(res.txHash).toUpperCase()}`,
+      { key: `dep:${transfer.transfer_id}`, cooldownMs: 300_000 }
     )
     .catch(() => {});
 
@@ -321,7 +321,8 @@ async function findExistingSiriusDepositDelivery(
       const text = /^[0-9a-fA-F]+$/.test(hex) && hex.length % 2 === 0
         ? Buffer.from(hex, 'hex').toString('utf8')
         : hex;
-      if (!text.includes(needle)) continue;
+      // Exact delimiter match so `IN:97:1602f94c:1` NEVER prefix-matches `IN:97:1602f94c:10`
+      if (text !== needle && !text.startsWith(`${needle}:`)) continue;
 
       if (reqMosaic && reqAmount !== null) {
         let matchedAmt = 0n;
