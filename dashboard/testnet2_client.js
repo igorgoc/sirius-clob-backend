@@ -43,12 +43,109 @@ function uint64ToBigIntExact(u64) {
   }
   return BigInt(u64.compact());
 }
+const { ChronoUnit } = require('@js-joda/core');
 const config = require('./testnet2_config');
 
 const CANDIDATE_NODE_URLS = Array.from(
   new Set([config.NODE_URL, ...(config.FALLBACK_NODE_URLS || [])].filter(Boolean))
 );
 let activeNodeUrl = CANDIDATE_NODE_URLS[0] || config.NODE_URL;
+
+// Height-aware Sirius RPC health & staleness guard (prevents staying pinned to a frozen/lagging node)
+const NODE_HEIGHT_CACHE_TTL_MS = Math.max(5_000, Number(process.env.SIRIUS_NODE_HEIGHT_TTL_MS) || 30_000);
+const MAX_NODE_HEIGHT_LAG = Math.max(1, Number(process.env.SIRIUS_MAX_NODE_HEIGHT_LAG) || 10);
+let cachedNodeHeights = { checkedAt: 0, rankedUrls: null, heightsByUrl: {}, maxHeight: 0 };
+
+function parseSiriusHeight(resp) {
+  if (!resp || !resp.height) return 0;
+  if (Array.isArray(resp.height)) {
+    return Number(resp.height[1] || 0) * 4294967296 + Number(resp.height[0] || 0);
+  }
+  return Number(resp.height) || 0;
+}
+
+function resetNodeHeightCacheForTests() {
+  cachedNodeHeights = { checkedAt: 0, rankedUrls: null, heightsByUrl: {}, maxHeight: 0 };
+}
+
+/**
+ * Query `/chain/height` across all candidate Sirius REST nodes and rank healthy,
+ * non-lagging nodes highest-height first. Any node lagging > MAX_NODE_HEIGHT_LAG
+ * blocks behind the highest healthy peer is treated as stale and excluded unless
+ * every node fails.
+ */
+async function selectBestSiriusNode({ force = false, candidateUrls = null, fetchFn = null } = {}) {
+  const urls = Array.isArray(candidateUrls) && candidateUrls.length > 0
+    ? Array.from(new Set(candidateUrls.filter(Boolean)))
+    : CANDIDATE_NODE_URLS;
+  if (urls.length === 0) {
+    return { bestUrl: activeNodeUrl, rankedUrls: [activeNodeUrl], staleUrls: [], heightsByUrl: {}, maxHeight: 0 };
+  }
+  if (urls.length === 1 && !force) {
+    return { bestUrl: urls[0], rankedUrls: [urls[0]], staleUrls: [], heightsByUrl: {}, maxHeight: 0 };
+  }
+
+  const now = Date.now();
+  if (!force && !candidateUrls && !fetchFn && cachedNodeHeights.rankedUrls && now - cachedNodeHeights.checkedAt < NODE_HEIGHT_CACHE_TTL_MS) {
+    return {
+      bestUrl: cachedNodeHeights.rankedUrls[0] || activeNodeUrl,
+      rankedUrls: cachedNodeHeights.rankedUrls,
+      staleUrls: [],
+      heightsByUrl: cachedNodeHeights.heightsByUrl,
+      maxHeight: cachedNodeHeights.maxHeight,
+    };
+  }
+
+  const doFetch = fetchFn || fetchJson;
+  const results = await Promise.allSettled(
+    urls.map(async (u) => {
+      const hResp = await doFetch(`${u}/chain/height`, 3500);
+      const height = parseSiriusHeight(hResp);
+      if (!Number.isFinite(height) || height <= 0) {
+        throw new Error(`Invalid /chain/height from ${u}`);
+      }
+      return { url: u, height };
+    })
+  );
+
+  const healthy = [];
+  const heightsByUrl = {};
+  for (const r of results) {
+    if (r.status === 'fulfilled') {
+      healthy.push(r.value);
+      heightsByUrl[r.value.url] = r.value.height;
+    }
+  }
+
+  if (healthy.length === 0) {
+    return { bestUrl: activeNodeUrl, rankedUrls: urls, staleUrls: [], heightsByUrl, maxHeight: 0 };
+  }
+
+  healthy.sort((a, b) => b.height - a.height);
+  const maxHeight = healthy[0].height;
+  const fresh = healthy.filter((n) => maxHeight - n.height <= MAX_NODE_HEIGHT_LAG);
+  const stale = healthy.filter((n) => maxHeight - n.height > MAX_NODE_HEIGHT_LAG);
+  const rankedUrls = (fresh.length > 0 ? fresh : healthy).map((n) => n.url);
+  const bestUrl = rankedUrls[0];
+
+  if (!candidateUrls && !fetchFn) {
+    cachedNodeHeights = { checkedAt: now, rankedUrls, heightsByUrl, maxHeight };
+    if (bestUrl && bestUrl !== activeNodeUrl) {
+      const prevH = heightsByUrl[activeNodeUrl] || 0;
+      console.log(
+        `[Testnet2Client] Height-aware RPC switch: ${activeNodeUrl} (h=${prevH}) -> ${bestUrl} (h=${maxHeight})`
+      );
+      activeNodeUrl = bestUrl;
+    }
+    for (const s of stale) {
+      console.warn(
+        `[Testnet2Client] ⚠️ Skipping stale Sirius RPC ${s.url} (height=${s.height}, lagging ${maxHeight - s.height} blocks behind ${bestUrl} height=${maxHeight})`
+      );
+    }
+  }
+
+  return { bestUrl, rankedUrls, staleUrls: stale.map((s) => s.url), heightsByUrl, maxHeight };
+}
 
 const httpClientsByUrl = new Map();
 function getHttpClients(nodeUrl = activeNodeUrl) {
@@ -97,10 +194,19 @@ async function fetchJson(url, timeoutMs = 5000) {
  * Also checks `/node/health` if the primary node fails so frozen nodes (`ServiceUnavailable` / 503) are skipped.
  */
 async function withNodeFailover(fn) {
-  const orderedUrls = [
-    activeNodeUrl,
-    ...CANDIDATE_NODE_URLS.filter((u) => u !== activeNodeUrl),
-  ];
+  let orderedUrls;
+  if (CANDIDATE_NODE_URLS.length > 1) {
+    try {
+      const sel = await selectBestSiriusNode();
+      orderedUrls = sel.rankedUrls && sel.rankedUrls.length > 0
+        ? sel.rankedUrls
+        : [activeNodeUrl, ...CANDIDATE_NODE_URLS.filter((u) => u !== activeNodeUrl)];
+    } catch (_) {
+      orderedUrls = [activeNodeUrl, ...CANDIDATE_NODE_URLS.filter((u) => u !== activeNodeUrl)];
+    }
+  } else {
+    orderedUrls = [activeNodeUrl, ...CANDIDATE_NODE_URLS.filter((u) => u !== activeNodeUrl)];
+  }
   let lastError = null;
 
   for (let i = 0; i < orderedUrls.length; i++) {
@@ -329,9 +435,72 @@ async function verifyTransactionAccepted(txHash, maxWaitMs = 6000, pollIntervalM
 }
 
 /**
+ * Authoritative Sirius L1 transaction confirmation check on the highest-height synced node.
+ * Returns:
+ *   - { state: 'confirmed', txHash, height }  ONLY when `/transactions/confirmed/<hash>` confirms inclusion
+ *   - { state: 'failed', txHash, status }     when `/transactionStatus/<hash>` reports group === 'failed'
+ *   - { state: 'unconfirmed', txHash }        when in mempool (not yet in a confirmed block)
+ *   - { state: 'not_found', txHash }          when unknown to the synced node
+ */
+async function checkSiriusTxStatus(txHash, { fetchFn = null } = {}) {
+  const cleanHash = String(txHash || '').trim().toUpperCase();
+  if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
+    return { state: 'not_found', txHash: cleanHash };
+  }
+  const doFetch = fetchFn || fetchJson;
+  const runOnNode = async (_, nodeUrl) => {
+    try {
+      const conf = await doFetch(`${nodeUrl}/transactions/confirmed/${cleanHash}`, 4000);
+      const returnedHash = String(conf?.meta?.hash || '').trim().toUpperCase();
+      if (conf && conf.transaction && (!returnedHash || returnedHash === cleanHash)) {
+        return { state: 'confirmed', txHash: cleanHash, height: parseSiriusHeight({ height: conf.meta?.height }) };
+      }
+    } catch (e) {
+      if (e.status !== 404 && !(e.message && e.message.includes('404'))) {
+        throw e;
+      }
+    }
+    try {
+      const st = await doFetch(`${nodeUrl}/transactionStatus/${cleanHash}`, 3500);
+      if (st && st.group === 'confirmed') {
+        return { state: 'confirmed', txHash: cleanHash };
+      }
+      if (st && st.group === 'failed') {
+        return { state: 'failed', txHash: cleanHash, status: st.status || 'Validation failed' };
+      }
+      if (st && st.group === 'unconfirmed') {
+        return { state: 'unconfirmed', txHash: cleanHash };
+      }
+    } catch (e) {
+      if (e.status !== 404 && !(e.message && e.message.includes('404'))) {
+        throw e;
+      }
+    }
+    return { state: 'not_found', txHash: cleanHash };
+  };
+  if (fetchFn) {
+    return await runOnNode(null, activeNodeUrl);
+  }
+  return await withNodeFailover(runOnNode);
+}
+
+/**
  * Broadcast an on-chain transfer from the Exchange Vault to a user
  */
-async function broadcastVaultTransfer(vaultAccount, recipientAddressStr, mosaicIdHex, amountAtomic, messageStr = 'CLOB Withdrawal') {
+async function broadcastVaultTransfer(
+  vaultAccount,
+  recipientAddressStr,
+  mosaicIdHex,
+  amountAtomic,
+  messageStr = 'CLOB Withdrawal',
+  { deadlineMinutes = null } = {}
+) {
+  // Always select the highest-height synced Sirius node right before broadcasting a bridge/vault transfer!
+  if (CANDIDATE_NODE_URLS.length > 1) {
+    try {
+      await selectBestSiriusNode({ force: true });
+    } catch (_) {}
+  }
   const amt = BigInt(amountAtomic);
   if (amt <= 0n || amt > 0xFFFFFFFFFFFFFFFFn) {
     throw new Error(`Invalid transfer amount: ${amt.toString()}`);
@@ -361,8 +530,12 @@ async function broadcastVaultTransfer(vaultAccount, recipientAddressStr, mosaicI
   );
 
   const safeMsg = String(messageStr || 'CLOB Withdrawal').slice(0, 250);
+  const useMinutes = Number.isFinite(Number(deadlineMinutes)) && Number(deadlineMinutes) > 0 && Number(deadlineMinutes) < 1440;
+  const txDeadline = useMinutes
+    ? Deadline.create(Math.round(Number(deadlineMinutes)), ChronoUnit.MINUTES)
+    : Deadline.create();
   const transferTx = TransferTransaction.create(
-    Deadline.create(),
+    txDeadline,
     recipient,
     [mosaic],
     PlainMessage.create(safeMsg),
@@ -376,13 +549,15 @@ async function broadcastVaultTransfer(vaultAccount, recipientAddressStr, mosaicI
 
   const { response: res, nodeUrl } = await announceSignedTransaction(signedTx);
 
-  await verifyTransactionAccepted(signedTx.hash);
+  const accepted = await verifyTransactionAccepted(signedTx.hash);
 
   return {
     txHash: signedTx.hash,
     payload: signedTx.payload,
     status: res.message,
     endpoint: nodeUrl,
+    acceptedGroup: accepted && accepted.group ? accepted.group : 'announced',
+    deadlineMs: Date.now() + (useMinutes ? Math.round(Number(deadlineMinutes)) * 60_000 : 2 * 60 * 60_000),
   };
 }
 
@@ -471,6 +646,9 @@ module.exports = {
   fetchJson,
   withNodeFailover,
   getActiveNodeUrl,
+  selectBestSiriusNode,
+  checkSiriusTxStatus,
+  resetNodeHeightCacheForTests,
   announceSignedTransaction,
   verifyTransactionAccepted,
   getLatestHeight,
