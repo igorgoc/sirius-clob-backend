@@ -164,6 +164,7 @@ services:
     command: ["node", "dashboard/server.js"]
     env_file:
       - /etc/sirius-clob/api.env # Non-secret config ONLY (caps, RPCs, vault, alerts) — ZERO private keys
+      - /etc/sirius-clob/telegram.env # Non-secret Telegram alert config ONLY — ZERO private keys
     environment:
       NODE_ENV: production
       PORT: "8088"

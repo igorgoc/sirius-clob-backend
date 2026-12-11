@@ -1243,7 +1243,7 @@ function migrateLegacyDepositTransferIds({ networkEnv, bscChainId, vaultAddress 
     .prepare("SELECT transfer_id, status FROM bridge_transfers WHERE direction = 'BSC_TO_SIRIUS' AND network_env = ? AND transfer_id LIKE ?")
     .all(String(networkEnv || defaultNetworkEnv()), `${prefix}%`);
 
-  const TERMINAL_STATUSES = new Set(['COMPLETED', 'FAILED', 'REFUNDED']);
+  const TERMINAL_STATUSES = new Set(['COMPLETED', 'FAILED', 'FAILED_PERMANENT', 'REFUNDED']);
   const legacyRows = [];
   const nonTerminalLegacy = [];
   for (const r of rows) {
@@ -1262,7 +1262,7 @@ function migrateLegacyDepositTransferIds({ networkEnv, bscChainId, vaultAddress 
   if (nonTerminalLegacy.length > 0) {
     throw new Error(
       `FAIL-CLOSED: Cannot migrate legacy deposit transfer_id(s) while non-terminal BSC_TO_SIRIUS row(s) exist: ` +
-        `${nonTerminalLegacy.join(', ')}. Wait for in-flight deposits to reach COMPLETED/FAILED/REFUNDED or reconcile ` +
+        `${nonTerminalLegacy.join(', ')}. Wait for in-flight deposits to reach COMPLETED/FAILED/FAILED_PERMANENT/REFUNDED or reconcile ` +
         `manually before upgrading to vault-scoped IDs.`
     );
   }
@@ -2194,6 +2194,7 @@ module.exports = {
   saveBridgeSwapRecord,
   getBridgeSwapRecord,
   getBridgeRolling24hVolume,
+  BRIDGE_TRANSFER_RANK,
   upsertBridgeTransfer,
   claimBridgeTransferTransition,
   releaseBridgeTransferClaim,

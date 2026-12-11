@@ -1879,5 +1879,362 @@ function createTempDb() {
     }
   });
 
+  await test('30. rc-1.1 B-1: expired QUORUM_SIGNED re-signs cleanly via relayer tick & /api/bridge/withdraw/verify; COMPLETED is never re-signed', async () => {
+    const http = require('http');
+    const { spawn } = require('child_process');
+    const relayer = require('../dashboard/bridge_relayer');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-rc11-b1-'));
+    const dbPath = path.join(tmpDir, 'rc11.db');
+    const db = clobDb.getDb(dbPath);
+
+    try {
+      const cfg = {
+        ...baseCfg,
+        networkEnv: 'testnet2',
+        contractsDeployed: true,
+        vaultAddress: '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3',
+        minSiriusConfirmations: 2,
+      };
+      const senderAcc = sdk.Account.generateNewAccount(168);
+      const usdtId = cfg.tokens.USDT.siriusMosaicId;
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      const makeBurnTx = (hash, height = 9590000) => ({
+        meta: { height: [height, 0], hash },
+        transaction: {
+          type: 16724,
+          signer: senderAcc.publicKey,
+          recipient: cfg.siriusBridgeAddress,
+          mosaics: [{ id: usdtId, amount: '10000000' }], // 10 wUSDT
+          message: { type: 0, payload: Buffer.from(`BSC:${SAMPLE_BSC_USER}`, 'utf8').toString('hex') },
+        },
+      });
+
+      // Helper to age a stored QUORUM_SIGNED/COMPLETED row's proof_json deadline into the past (simulating TTL expiry)
+      const expireStoredProof = (transferId, expiredTs) => {
+        const row = clobDb.getBridgeTransferById(transferId, db);
+        const p = JSON.parse(row.proof_json);
+        p.value.deadline = String(expiredTs);
+        db.prepare('UPDATE bridge_transfers SET proof_json = ? WHERE transfer_id = ?').run(JSON.stringify(p), transferId);
+      };
+
+      // (a) Relayer tick (scanSiriusBurnWithdrawals) re-signs an expired QUORUM_SIGNED row
+      const hashA = 'AA57F33B'.repeat(8);
+      const txA = makeBurnTx(hashA, 9590000);
+      const expiredDeadlineA = nowSec - 120;
+      const initialA = await bridge.processSiriusWithdrawalTx(hashA, {
+        overrideSiriusTx: txA,
+        overrideChainHeight: 9590005, // 6 confirmations
+        overrideConfig: cfg,
+        overrideDeadlineSec: nowSec + 1800,
+        customDb: db,
+      });
+      assert.strictEqual(initialA.ok, true, `Initial sign A failed: ${JSON.stringify(initialA)}`);
+      assert.strictEqual(initialA.transfer.status, 'QUORUM_SIGNED');
+      expireStoredProof(`OUT:${hashA}`, expiredDeadlineA);
+      assert.strictEqual(Number(JSON.parse(clobDb.getBridgeTransferById(`OUT:${hashA}`, db).proof_json).value.deadline), expiredDeadlineA);
+
+      // Next relayer tick with higher chain height must NOT throw QUORUM_SIGNED -> BURNED!
+      const freshDeadlineA = nowSec + 3600;
+      const tickRes = await relayer.scanSiriusBurnWithdrawals({
+        overrideConfig: cfg,
+        overrideIncomingTxs: [txA],
+        overrideChainHeight: 9590020, // 21 confirmations
+        overrideDeadlineSec: freshDeadlineA,
+        customDb: db,
+      });
+      assert.strictEqual(tickRes.signed, 1, 'Relayer tick must re-sign expired QUORUM_SIGNED row');
+      const afterA = clobDb.getBridgeTransferById(`OUT:${hashA}`, db);
+      assert.strictEqual(afterA.status, 'QUORUM_SIGNED', 'Status must remain QUORUM_SIGNED');
+      assert.strictEqual(afterA.confirmations, 21, 'Confirmations must refresh to latest height');
+      const proofAfterA = JSON.parse(afterA.proof_json);
+      assert.strictEqual(Number(proofAfterA.value.deadline), freshDeadlineA, 'proof_json must be replaced with fresh deadline');
+      assert.ok(Array.isArray(proofAfterA.signatures) && proofAfterA.signatures.length >= 2);
+      assert.notStrictEqual(
+        JSON.stringify(proofAfterA.signatures),
+        JSON.stringify(initialA.proof.signatures),
+        'Re-signed signatures must reflect the new deadline'
+      );
+
+      // Also verify a lagging Sirius RPC (< minSiriusConfirmations) never regresses QUORUM_SIGNED -> CONFIRMING
+      const lagRes = await bridge.processSiriusWithdrawalTx(hashA, {
+        overrideSiriusTx: txA,
+        overrideChainHeight: 9590000, // 1 confirmation (< 2)
+        overrideConfig: cfg,
+        customDb: db,
+      });
+      assert.strictEqual(lagRes.ok, true);
+      assert.strictEqual(clobDb.getBridgeTransferById(`OUT:${hashA}`, db).status, 'QUORUM_SIGNED');
+
+      // (c) COMPLETED row is NEVER re-signed (both with expired proof_json AND with proof_json = null)
+      const hashC1 = 'CC11DD22'.repeat(8);
+      const txC1 = makeBurnTx(hashC1, 9590000);
+      const initC1 = await bridge.processSiriusWithdrawalTx(hashC1, {
+        overrideSiriusTx: txC1,
+        overrideChainHeight: 9590005,
+        overrideConfig: cfg,
+        overrideDeadlineSec: nowSec + 1800,
+        customDb: db,
+      });
+      assert.strictEqual(initC1.ok, true);
+      const expiredDeadlineC1 = nowSec - 600;
+      expireStoredProof(`OUT:${hashC1}`, expiredDeadlineC1);
+      clobDb.upsertBridgeTransfer(
+        {
+          transferId: `OUT:${hashC1}`,
+          direction: 'SIRIUS_TO_BSC',
+          networkEnv: 'testnet2',
+          token: 'USDT',
+          amountAtomic: '10000000',
+          amountWei: ethers.parseEther('10').toString(),
+          feeWei: ethers.parseEther('1').toString(),
+          netPayoutWei: ethers.parseEther('9').toString(),
+          sourceTxHash: hashC1,
+          destAddress: SAMPLE_BSC_USER,
+          destTxHash: '0x' + 'ee'.repeat(32),
+          status: 'COMPLETED',
+        },
+        db
+      );
+
+      let signCalls = 0;
+      const spyWallets = [
+        {
+          address: ethers.Wallet.createRandom().address,
+          signTypedData: async () => {
+            signCalls += 1;
+            throw new Error('MUST NEVER SIGN COMPLETED ROW');
+          },
+        },
+      ];
+      const c1Res = await bridge.processSiriusWithdrawalTx(hashC1, {
+        overrideSiriusTx: txC1,
+        overrideChainHeight: 9590050,
+        overrideWallets: spyWallets,
+        overrideConfig: cfg,
+        customDb: db,
+      });
+      assert.strictEqual(c1Res.ok, true);
+      assert.strictEqual(c1Res.idempotent, true);
+      assert.strictEqual(c1Res.transfer.status, 'COMPLETED');
+      assert.strictEqual(signCalls, 0, 'COMPLETED row with expired proof must NEVER invoke signers');
+      assert.strictEqual(
+        Number(JSON.parse(clobDb.getBridgeTransferById(`OUT:${hashC1}`, db).proof_json).value.deadline),
+        expiredDeadlineC1,
+        'COMPLETED row proof_json must remain untouched'
+      );
+
+      // COMPLETED row with proof_json = NULL must also never be re-signed
+      const hashC2 = 'CC33DD44'.repeat(8);
+      clobDb.upsertBridgeTransfer(
+        {
+          transferId: `OUT:${hashC2}`,
+          direction: 'SIRIUS_TO_BSC',
+          networkEnv: 'testnet2',
+          token: 'USDT',
+          amountAtomic: '10000000',
+          amountWei: ethers.parseEther('10').toString(),
+          feeWei: ethers.parseEther('1').toString(),
+          netPayoutWei: ethers.parseEther('9').toString(),
+          sourceTxHash: hashC2,
+          destAddress: SAMPLE_BSC_USER,
+          destTxHash: '0x' + 'ef'.repeat(32),
+          status: 'COMPLETED',
+        },
+        db
+      );
+      const c2Res = await bridge.processSiriusWithdrawalTx(hashC2, {
+        overrideSiriusTx: makeBurnTx(hashC2, 9590000),
+        overrideChainHeight: 9590050,
+        overrideWallets: spyWallets,
+        overrideConfig: cfg,
+        customDb: db,
+      });
+      assert.strictEqual(c2Res.ok, true);
+      assert.strictEqual(c2Res.idempotent, true);
+      assert.strictEqual(c2Res.transfer.status, 'COMPLETED');
+      assert.strictEqual(signCalls, 0, 'COMPLETED row with null proof_json must NEVER invoke signers');
+
+      // (b) Real HTTP POST /api/bridge/withdraw/verify against spawned dashboard/server.js
+      const hashB = 'BB66EE77'.repeat(8);
+      const txB = makeBurnTx(hashB, 9590000);
+      const expiredDeadlineB = nowSec - 180;
+      const initB = await bridge.processSiriusWithdrawalTx(hashB, {
+        overrideSiriusTx: txB,
+        overrideChainHeight: 9590005, // 6 confirmations
+        overrideConfig: cfg,
+        overrideDeadlineSec: nowSec + 1800,
+        customDb: db,
+      });
+      assert.strictEqual(initB.ok, true);
+      assert.strictEqual(initB.transfer.status, 'QUORUM_SIGNED');
+      expireStoredProof(`OUT:${hashB}`, expiredDeadlineB);
+      assert.strictEqual(Number(JSON.parse(clobDb.getBridgeTransferById(`OUT:${hashB}`, db).proof_json).value.deadline), expiredDeadlineB);
+      db.close();
+
+      // Spin up local mock Sirius Catapult HTTP node serving hashB + chain height
+      const mockCatapult = http.createServer((req, res) => {
+        if (req.url === `/transactions/confirmed/${hashB}`) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(txB));
+          return;
+        }
+        if (req.url === '/chain/height') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ height: [9590030, 0] })); // 31 confirmations
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'ResourceNotFound' }));
+      });
+      await new Promise((resolve) => mockCatapult.listen(0, '127.0.0.1', resolve));
+      const mockSiriusPort = mockCatapult.address().port;
+
+      const gwPort = 15994;
+      const w1 = ethers.Wallet.createRandom();
+      const w2 = ethers.Wallet.createRandom();
+      const w3 = ethers.Wallet.createRandom();
+      const gwProc = spawn(process.execPath, [path.join(__dirname, '../dashboard/server.js')], {
+        env: {
+          ...process.env,
+          PORT: String(gwPort),
+          HOST: '127.0.0.1',
+          SIRIUS_NETWORK: 'testnet2',
+          CLOB_DB_FILE: dbPath,
+          SIRIUS_NODE_URL: `http://127.0.0.1:${mockSiriusPort}`,
+          SIRIUS_FALLBACK_NODE_URLS: `http://127.0.0.1:${mockSiriusPort}`,
+          BSC_TESTNET_VAULT_ADDRESS: cfg.vaultAddress,
+          BSC_BRIDGE_VALIDATOR_1_PK: w1.privateKey,
+          BSC_BRIDGE_VALIDATOR_2_PK: w2.privateKey,
+          BSC_BRIDGE_VALIDATOR_3_PK: w3.privateKey,
+          BSC_SIGNER_ENDPOINTS: '',
+          BRIDGE_RELAYER_INTERVAL_MS: '600000',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      try {
+        const readyDeadline = Date.now() + 10000;
+        let isUp = false;
+        while (Date.now() < readyDeadline) {
+          try {
+            const h = await fetch(`http://127.0.0.1:${gwPort}/api/clob/health`);
+            if (h.status === 200) {
+              isUp = true;
+              break;
+            }
+          } catch (_) {}
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        assert.ok(isUp, 'dashboard/server.js must start for /api/bridge/withdraw/verify test');
+
+        const verifyResp = await fetch(`http://127.0.0.1:${gwPort}/api/bridge/withdraw/verify`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ siriusTxHash: hashB }),
+        });
+        const verifyJson = await verifyResp.json();
+        assert.strictEqual(verifyResp.status, 200, `Expected 200 from /api/bridge/withdraw/verify, got ${verifyResp.status}: ${JSON.stringify(verifyJson)}`);
+        assert.strictEqual(verifyJson.ok, true);
+        assert.strictEqual(verifyJson.idempotent, undefined, 'Expired QUORUM_SIGNED row must be freshly re-signed, not returned as stale cache');
+        assert.strictEqual(verifyJson.transfer.status, 'QUORUM_SIGNED', 'Status must remain QUORUM_SIGNED');
+        assert.strictEqual(verifyJson.transfer.confirmations, 31, 'Confirmations must refresh via /api/bridge/withdraw/verify');
+        const newDeadlineB = Number(verifyJson.proof?.value?.deadline || 0);
+        assert.ok(newDeadlineB > nowSec + 1800, `Expected fresh future deadline > ${nowSec + 1800}, got ${newDeadlineB}`);
+
+        // Verify persisted DB row has the new proof_json and status QUORUM_SIGNED
+        const checkDb = clobDb.getDb(dbPath);
+        try {
+          const persistedB = clobDb.getBridgeTransferById(`OUT:${hashB}`, checkDb);
+          assert.strictEqual(persistedB.status, 'QUORUM_SIGNED');
+          assert.strictEqual(Number(JSON.parse(persistedB.proof_json).value.deadline), newDeadlineB);
+        } finally {
+          checkDb.close();
+        }
+      } finally {
+        gwProc.kill('SIGTERM');
+        await new Promise((r) => setTimeout(r, 200));
+        await new Promise((resolve) => mockCatapult.close(resolve));
+      }
+    } finally {
+      try { db.close(); } catch (_) {}
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await test('31. rc-1.1 B-3: FAILED_PERMANENT is terminal in legacy migration and update_sirius.sh in-flight check', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-rc11-b3-'));
+    const dbPath = path.join(tmpDir, 'rc11-b3.db');
+    const db = clobDb.getDb(dbPath);
+
+    try {
+      const vaultA = '0x1111111111111111111111111111111111111111';
+      clobDb.upsertBridgeTransfer(
+        {
+          transferId: 'IN:97:55',
+          direction: 'BSC_TO_SIRIUS',
+          networkEnv: 'testnet2',
+          token: 'BNB',
+          amountAtomic: '10000',
+          amountWei: ethers.parseEther('0.01').toString(),
+          feeWei: '0',
+          netPayoutWei: ethers.parseEther('0.01').toString(),
+          sourceTxHash: '0x' + '55'.repeat(32),
+          sourceBlock: 500,
+          confirmations: 25,
+          sourceAddress: SAMPLE_BSC_USER,
+          destAddress: VALID_TESTNET_SIRIUS,
+          status: 'FAILED_PERMANENT',
+          errorMessage: 'Permanently invalid recipient',
+        },
+        db
+      );
+      clobDb.upsertBridgeTransfer(
+        {
+          transferId: 'IN:97:56',
+          direction: 'BSC_TO_SIRIUS',
+          networkEnv: 'testnet2',
+          token: 'BNB',
+          amountAtomic: '10000',
+          amountWei: ethers.parseEther('0.01').toString(),
+          feeWei: '0',
+          netPayoutWei: ethers.parseEther('0.01').toString(),
+          sourceTxHash: '0x' + '56'.repeat(32),
+          sourceBlock: 501,
+          confirmations: 25,
+          sourceAddress: SAMPLE_BSC_USER,
+          destAddress: VALID_TESTNET_SIRIUS,
+          destTxHash: '56'.repeat(32),
+          status: 'COMPLETED',
+        },
+        db
+      );
+
+      // Legacy migration MUST accept FAILED_PERMANENT as terminal and migrate both rows cleanly
+      const migRes = clobDb.assertBridgeVaultMatchesMeta(
+        { networkEnv: 'testnet2', bscChainId: 97, vaultAddress: vaultA },
+        db
+      );
+      assert.strictEqual(migRes.ok, true);
+      assert.strictEqual(migRes.migratedCount, 2);
+      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:11111111:55', db).status, 'FAILED_PERMANENT');
+      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:11111111:56', db).status, 'COMPLETED');
+
+      // Verify update_sirius.sh terminal-status SQL excludes FAILED_PERMANENT in both container and host branches
+      const updateScript = fs.readFileSync(path.join(__dirname, 'update_sirius.sh'), 'utf8');
+      const matches = updateScript.match(/status NOT IN \(\\x27COMPLETED\\x27,\\x27FAILED\\x27,\\x27FAILED_PERMANENT\\x27,\\x27REFUNDED\\x27\)/g) || [];
+      assert.strictEqual(matches.length, 2, 'update_sirius.sh must list FAILED_PERMANENT in both docker-exec and host-python SQL queries');
+
+      // Run the exact SQL query against our DB to confirm 0 non-terminal rows
+      const nonTerm = db
+        .prepare("SELECT COUNT(*) as n FROM bridge_transfers WHERE status NOT IN ('COMPLETED','FAILED','FAILED_PERMANENT','REFUNDED')")
+        .get().n;
+      assert.strictEqual(nonTerm, 0, 'COMPLETED + FAILED_PERMANENT rows must count as 0 non-terminal');
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();

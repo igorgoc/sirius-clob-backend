@@ -389,6 +389,9 @@ async function run() {
         );
         assert.ok(apiSection.includes('BSC_SIGNER_ENDPOINTS:'), `${file} clob-api must configure BSC_SIGNER_ENDPOINTS`);
         assert.ok(apiSection.includes('bsc-signer-net'), `${file} clob-api must attach to dedicated bsc-signer-net`);
+        assert.ok(apiSection.includes('/etc/sirius-clob/telegram.env'), `${file} clob-api must wire /etc/sirius-clob/telegram.env in env_file`);
+        const bscSignerSections = yaml.split('  bsc-signer-1:')[1].split('  clob-api:')[0];
+        assert.ok(!bscSignerSections.includes('telegram.env'), `${file} bsc-signer-1..3 must NOT mount telegram.env`);
         assert.ok(yaml.includes('\n  bsc-signer-net:'), `${file} must declare dedicated bsc-signer-net network`);
         const s1Section = yaml.split('  signer-1:')[1].split('  bsc-signer-1:')[0];
         assert.ok(!s1Section.includes('bsc-signer-net'), `${file} signer-1..3 must NOT attach to bsc-signer-net`);
@@ -974,6 +977,104 @@ async function run() {
           if (v === undefined) delete process.env[k];
           else process.env[k] = v;
         }
+      }
+    });
+
+    await test('15. rc-1.1 B-1(e): isolated signers anti-equivocation journal accepts fresh-deadline retry once prior deadline expires', async () => {
+      const Database = require('better-sqlite3');
+      const retryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-signer-retry-'));
+      const retrySigners = [];
+      const retryUrls = [];
+      const retryDbPaths = [];
+      const retryHash = 'E5E5E5E5'.repeat(8);
+      const retryMockTx = buildMockSiriusBurnTx({ hash: retryHash, height: 1005 });
+
+      try {
+        for (let i = 0; i < 3; i += 1) {
+          const dbFile = path.join(retryDir, `signer-${i + 1}.db`);
+          retryDbPaths.push(dbFile);
+          const inst = createBscEvmSignerServer({
+            nodeName: `bsc-signer-retry-${i + 1}`,
+            privateKey: valWallets[i].privateKey,
+            authToken: AUTH_TOKEN,
+            overrideConfig: cfg,
+            dbPath: dbFile,
+            fetchSiriusTxAndHeight: async (h) => ({ tx: h === retryHash ? retryMockTx : null, chainHeight: 1050 }),
+          });
+          retrySigners.push(inst);
+          retryUrls.push(await listenEphemeral(inst));
+        }
+
+        process.env.BSC_SIGNER_ENDPOINTS = retryUrls.join(',');
+        process.env.BSC_SIGNER_AUTH_TOKEN = AUTH_TOKEN;
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        const deadline1 = nowSec + 1800;
+        const q1 = await bridgeQuorum.signWithdrawalQuorum(
+          {
+            siriusTxHash: retryHash,
+            token: 'BNB',
+            recipient: HONEST_RECIPIENT,
+            amountWei: (100_000n * bridgeQuorum.BSC_TO_SIRIUS_SCALE).toString(),
+            feeWei: (2_000n * bridgeQuorum.BSC_TO_SIRIUS_SCALE).toString(),
+            deadline: deadline1,
+          },
+          { overrideConfig: cfg }
+        );
+        assert.strictEqual(q1.ok, true, `Initial signing must succeed: ${JSON.stringify(q1)}`);
+        assert.strictEqual(q1.quorumCount, 3);
+
+        // While deadline1 still has >5 min left, a different deadline MUST be rejected (anti-spam DEADLINE_STILL_ACTIVE)
+        const spamResp = await fetch(`${retryUrls[0]}/sign-withdrawal`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Signer-Auth': AUTH_TOKEN },
+          body: JSON.stringify({ siriusTxHash: retryHash, deadline: nowSec + 2400 }),
+        });
+        assert.strictEqual(spamResp.status, 409);
+        assert.strictEqual((await spamResp.json()).code, 'DEADLINE_STILL_ACTIVE');
+
+        // Age every signer's anti-equivocation journal row to an expired deadline (simulating time passing after expiry)
+        const expiredTs = nowSec - 60;
+        for (const dbFile of retryDbPaths) {
+          const jdb = new Database(dbFile);
+          jdb.prepare('UPDATE signed_burns SET deadline = ? WHERE sirius_tx_hash = ?').run(expiredTs, retryHash);
+          jdb.close();
+        }
+
+        // Now request a fresh-deadline retry -> all 3 isolated signers MUST accept and return new valid signatures!
+        const deadline2 = nowSec + 3600;
+        const q2 = await bridgeQuorum.signWithdrawalQuorum(
+          {
+            siriusTxHash: retryHash,
+            token: 'BNB',
+            recipient: HONEST_RECIPIENT,
+            amountWei: (100_000n * bridgeQuorum.BSC_TO_SIRIUS_SCALE).toString(),
+            feeWei: (2_000n * bridgeQuorum.BSC_TO_SIRIUS_SCALE).toString(),
+            deadline: deadline2,
+          },
+          { overrideConfig: cfg }
+        );
+        assert.strictEqual(q2.ok, true, `Fresh-deadline retry must succeed after expiry: ${JSON.stringify(q2)}`);
+        assert.strictEqual(q2.quorumCount, 3);
+        assert.strictEqual(Number(q2.value.deadline), deadline2);
+        assert.notStrictEqual(
+          JSON.stringify(q2.signatures),
+          JSON.stringify(q1.signatures),
+          'Fresh-deadline signatures must differ from expired proof signatures'
+        );
+
+        // Confirm every signer's SQLite journal recorded deadline2
+        for (const dbFile of retryDbPaths) {
+          const jdb = new Database(dbFile, { readonly: true });
+          const row = jdb.prepare('SELECT deadline FROM signed_burns WHERE sirius_tx_hash = ?').get(retryHash);
+          jdb.close();
+          assert.strictEqual(Number(row.deadline), deadline2);
+        }
+      } finally {
+        for (const s of retrySigners) {
+          try { await s.close(); } catch (_) {}
+        }
+        fs.rmSync(retryDir, { recursive: true, force: true });
       }
     });
   } finally {
