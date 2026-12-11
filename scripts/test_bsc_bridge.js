@@ -1509,5 +1509,125 @@ function createTempDb() {
     }
   });
 
+  await test('28. Hunt #3 H-1: multi-Deposited BSC tx indexes & settles ALL deposits (plus live SQLite UNIQUE migration)', async () => {
+    const Database = require('better-sqlite3');
+    const relayer = require('../dashboard/bridge_relayer');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-h1-multidep-'));
+    const dbPath = path.join(tmpDir, 'legacy_bridge.db');
+    try {
+      // 26a. Create a legacy DB with the old UNIQUE(source_tx_hash) constraint and 1 existing row
+      const legacyDb = new Database(dbPath);
+      legacyDb.exec(`
+        CREATE TABLE bridge_transfers (
+          transfer_id TEXT PRIMARY KEY,
+          direction TEXT NOT NULL CHECK(direction IN ('BSC_TO_SIRIUS', 'SIRIUS_TO_BSC')),
+          network_env TEXT NOT NULL,
+          token TEXT NOT NULL,
+          amount_atomic TEXT NOT NULL,
+          amount_wei TEXT NOT NULL,
+          fee_wei TEXT NOT NULL DEFAULT '0',
+          net_payout_wei TEXT NOT NULL,
+          source_tx_hash TEXT UNIQUE NOT NULL,
+          source_block INTEGER,
+          confirmations INTEGER NOT NULL DEFAULT 0,
+          source_address TEXT,
+          dest_address TEXT NOT NULL,
+          sirius_burn_tx_hash TEXT,
+          dest_tx_hash TEXT,
+          proof_json TEXT,
+          status TEXT NOT NULL,
+          error_message TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        INSERT INTO bridge_transfers VALUES (
+          'IN:97:1', 'BSC_TO_SIRIUS', 'testnet2', 'BNB', '10000', '10000000000000000', '0', '10000000000000000',
+          '0x${'11'.repeat(32)}', 100, 25, '${SAMPLE_BSC_USER}', '${VALID_TESTNET_SIRIUS}',
+          NULL, '${'AA'.repeat(32)}', NULL, 'COMPLETED', NULL, 1000, 1000
+        );
+      `);
+      legacyDb.close();
+
+      // Re-open via clobDb.getDb -> must migrate cleanly without losing IN:97:1
+      const migratedDb = clobDb.getDb(dbPath);
+      const preserved = clobDb.getBridgeTransferById('IN:97:1', migratedDb);
+      assert.ok(preserved && preserved.status === 'COMPLETED', 'Legacy row must be preserved across migration');
+
+      // 26b. Single BSC tx with TWO Deposited logs (depositId 101 = 0.02 BNB, depositId 102 = 0.03 BNB)
+      const iface = new ethers.Interface(bridge.BRIDGE_ABI.vaultAbi);
+      const multiTxHash = '0x' + '99'.repeat(32);
+      const log1 = iface.encodeEventLog('Deposited', [
+        101n,
+        ethers.ZeroAddress,
+        SAMPLE_BSC_USER,
+        ethers.parseEther('0.02'),
+        20_000n,
+        VALID_TESTNET_SIRIUS,
+      ]);
+      const log2 = iface.encodeEventLog('Deposited', [
+        102n,
+        ethers.ZeroAddress,
+        SAMPLE_BSC_USER,
+        ethers.parseEther('0.03'),
+        30_000n,
+        VALID_TESTNET_SIRIUS,
+      ]);
+      const mockReceipt = {
+        status: 1,
+        blockNumber: 500,
+        logs: [
+          { address: baseCfg.vaultAddress, topics: log1.topics, data: log1.data },
+          { address: baseCfg.vaultAddress, topics: log2.topics, data: log2.data },
+        ],
+      };
+      const mockProvider = {
+        getBlockNumber: async () => 550,
+        getTransactionReceipt: async (h) => (h.toLowerCase() === multiTxHash ? mockReceipt : null),
+        getLogs: async () => [
+          { address: baseCfg.vaultAddress, transactionHash: multiTxHash, blockNumber: 500, topics: log1.topics, data: log1.data },
+          { address: baseCfg.vaultAddress, transactionHash: multiTxHash, blockNumber: 500, topics: log2.topics, data: log2.data },
+        ],
+        call: async () => '0x',
+      };
+
+      const vRes = await bridge.verifyAndIndexBscVaultDeposit(multiTxHash, {
+        overrideProvider: mockProvider,
+        overrideConfig: baseCfg,
+        customDb: migratedDb,
+      });
+      assert.strictEqual(vRes.ok, true);
+      assert.strictEqual(vRes.transfers.length, 2, `Expected 2 indexed deposits, got ${vRes.transfers.length}`);
+
+      const rows = clobDb.listBridgeTransfersBySourceTx(multiTxHash, migratedDb);
+      assert.strictEqual(rows.length, 2, 'SQLite must store BOTH Deposited events from the same BSC txHash');
+      assert.strictEqual(rows[0].transfer_id, 'IN:97:101');
+      assert.strictEqual(rows[0].amount_atomic, '20000');
+      assert.strictEqual(rows[1].transfer_id, 'IN:97:102');
+      assert.strictEqual(rows[1].amount_atomic, '30000');
+
+      // 26c. Relayer scanAndSettleBscDeposits must settle BOTH deposits (settled === 2)
+      const deliveredIds = [];
+      let txSeq = 0;
+      const relRes = await relayer.scanAndSettleBscDeposits({
+        overrideConfig: baseCfg,
+        overrideProvider: mockProvider,
+        customDb: migratedDb,
+        overrideFindExistingDeliveryFn: async () => null,
+        overrideDeliverSiriusFn: async ({ transfer }) => {
+          deliveredIds.push(transfer.transfer_id);
+          txSeq += 1;
+          return { siriusTxHash: (txSeq === 1 ? 'C1' : 'C2').repeat(32) };
+        },
+      });
+      assert.strictEqual(relRes.settled, 2, `Expected relayer to settle BOTH deposits, got ${relRes.settled}`);
+      assert.deepStrictEqual(deliveredIds.sort(), ['IN:97:101', 'IN:97:102']);
+      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:101', migratedDb).status, 'COMPLETED');
+      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:102', migratedDb).status, 'COMPLETED');
+      migratedDb.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();

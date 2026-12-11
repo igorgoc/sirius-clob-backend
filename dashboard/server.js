@@ -3163,6 +3163,28 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // Hunt #3 Pass 2 M-3: Bounded 30s negative-result cache for /api/bridge/*/verify to prevent junk-hash RPC amplification
+  if (!global.__bridgeVerifyNegCache) {
+    global.__bridgeVerifyNegCache = new Map();
+  }
+  const verifyNegCache = global.__bridgeVerifyNegCache;
+  const getCachedNegVerify = (key) => {
+    const entry = verifyNegCache.get(key);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+      verifyNegCache.delete(key);
+      return null;
+    }
+    return entry.result;
+  };
+  const setCachedNegVerify = (key, result) => {
+    if (verifyNegCache.size >= 500) {
+      const oldestKey = verifyNegCache.keys().next().value;
+      if (oldestKey) verifyNegCache.delete(oldestKey);
+    }
+    verifyNegCache.set(key, { result, expiresAt: Date.now() + 30_000 });
+  };
+
   if (pathname === '/api/bridge/deposit/verify' && req.method === 'POST') {
     parseJsonBody(req)
       .then(async (body) => {
@@ -3172,7 +3194,17 @@ const server = http.createServer((req, res) => {
           res.end(JSON.stringify({ ok: false, error: 'Valid 0x-prefixed 64-hex BSC transaction hash required' }));
           return;
         }
+        const negKey = `dep:${bscHash.toLowerCase()}`;
+        const cachedNeg = getCachedNegVerify(negKey);
+        if (cachedNeg) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(cachedNeg));
+          return;
+        }
         const result = await bscBridgeQuorum.verifyAndIndexBscVaultDeposit(bscHash);
+        if (!result.ok && ['TX_NOT_FOUND', 'NO_DEPOSIT_EVENT', 'TX_REVERTED'].includes(result.code)) {
+          setCachedNegVerify(negKey, result);
+        }
         res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(result));
       })
@@ -3192,7 +3224,17 @@ const server = http.createServer((req, res) => {
           res.end(JSON.stringify({ ok: false, error: 'Valid 64-hex Sirius transaction hash required' }));
           return;
         }
+        const negKey = `wd:${sirHash.replace(/^0x/i, '').toUpperCase()}`;
+        const cachedNeg = getCachedNegVerify(negKey);
+        if (cachedNeg) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(cachedNeg));
+          return;
+        }
         const result = await bscBridgeQuorum.processSiriusWithdrawalTx(sirHash);
+        if (!result.ok && ['BURN_NOT_FOUND', 'INVALID_SIRIUS_TX_HASH', 'NO_VALID_MEMO'].includes(result.code)) {
+          setCachedNegVerify(negKey, result);
+        }
         res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(result));
       })
@@ -3217,7 +3259,12 @@ const server = http.createServer((req, res) => {
     const rawLimit = parseInt(parsedUrl.searchParams.get('limit') || '50', 10);
     const limit = Math.min(200, Math.max(1, Number.isFinite(rawLimit) ? rawLimit : 50));
     const cfg = bscBridgeQuorum.getActiveBridgeConfig();
-    const transfers = clobDb.listBridgeTransfers({ address, direction, networkEnv: cfg.networkEnv, limit });
+    // Hunt #3 L-3: Omit raw EIP-712 proof_json from public list endpoint (self-claim uses /api/bridge/withdraw/proof/:hash)
+    const rawTransfers = clobDb.listBridgeTransfers({ address, direction, networkEnv: cfg.networkEnv, limit });
+    const transfers = rawTransfers.map(({ proof_json, ...rest }) => ({
+      ...rest,
+      has_proof: Boolean(proof_json),
+    }));
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
     res.end(JSON.stringify({ ok: true, networkEnv: cfg.networkEnv, transfers }));
     return;
@@ -4303,44 +4350,67 @@ const HOST = process.env.HOST || '0.0.0.0';
 server.headersTimeout = 15_000;
 server.requestTimeout = 30_000;
 server.keepAliveTimeout = 60_000;
-server.listen(PORT, HOST, () => {
-  // Load persisted bridge circuit-breaker state immediately on boot (fail-closed if tripped/corrupt)
+
+async function startServerWithPreflightGuards() {
+  // Load persisted bridge circuit-breaker state immediately before accepting any HTTP traffic
   bscBridgeQuorum.loadBridgeCircuitBreakerState();
 
-  // Item 4a & 4c: Enforce Mainnet single_host_capped boot guard & forbid offline keys on VPS
-  if (
+  const isMainnetBoot =
     testnet2Config.NETWORK_TYPE === 184 ||
     String(testnet2Config.NETWORK_ENV || '').toLowerCase() === 'mainnet' ||
-    String(process.env.SIRIUS_NETWORK || '').toLowerCase() === 'mainnet'
-  ) {
+    String(process.env.SIRIUS_NETWORK || '').toLowerCase() === 'mainnet';
+
+  // Item 4a, 4c & Hunt #3 L-5 + M-1: Run Mainnet boot guards & on-chain multisig/threshold checks BEFORE server.listen()
+  if (isMainnetBoot) {
     try {
       bscBridgeQuorum.assertMainnetSingleHostCappedBoot();
+      const cfg = bscBridgeQuorum.getActiveBridgeConfig();
+      const candidateAddrs = [
+        process.env.BSC_BRIDGE_ADMIN_ADDRESS,
+        cfg.timelockAddress,
+        cfg.vaultAddress,
+      ].filter((a) => a && /^0x[0-9a-fA-F]{40}$/.test(a));
+      if (candidateAddrs.length > 0 && Array.isArray(cfg.bscRpcUrls) && cfg.bscRpcUrls.length > 0) {
+        const { ethers } = require('ethers');
+        const provider = new ethers.JsonRpcProvider(cfg.bscRpcUrls[0], cfg.bscChainId, { staticNetwork: true });
+        for (const addr of candidateAddrs) {
+          await bscBridgeQuorum.assertAdminNotTestMultisigOnMainnet(addr, provider, true);
+        }
+        if (cfg.vaultAddress) {
+          const vault = new ethers.Contract(cfg.vaultAddress, ['function validatorThreshold() view returns (uint256)'], provider);
+          const onChainThreshold = Number(await vault.validatorThreshold());
+          if (onChainThreshold > 0 && cfg.threshold !== onChainThreshold) {
+            throw new Error(
+              `FAIL-CLOSED ON MAINNET: configured BSC_BRIDGE_THRESHOLD (${cfg.threshold}) != on-chain vault.validatorThreshold() (${onChainThreshold})`
+            );
+          }
+        }
+      }
     } catch (bootErr) {
       console.error(`[Server] 🚨 ${bootErr.message}`);
       process.exit(1);
     }
-    // Pass 1 M-1: Verify on-chain admin/timelock/multisig is NOT TestSafeMultisig on BSC Mainnet
+  } else {
+    // Non-blocking Testnet cross-check: warn loudly if local threshold disagrees with on-chain vault.validatorThreshold()
     (async () => {
       try {
         const cfg = bscBridgeQuorum.getActiveBridgeConfig();
-        const candidateAddrs = [
-          process.env.BSC_BRIDGE_ADMIN_ADDRESS,
-          cfg.timelockAddress,
-          cfg.vaultAddress,
-        ].filter((a) => a && /^0x[0-9a-fA-F]{40}$/.test(a));
-        if (candidateAddrs.length > 0 && Array.isArray(cfg.bscRpcUrls) && cfg.bscRpcUrls.length > 0) {
+        if (cfg.vaultAddress && Array.isArray(cfg.bscRpcUrls) && cfg.bscRpcUrls.length > 0) {
           const { ethers } = require('ethers');
           const provider = new ethers.JsonRpcProvider(cfg.bscRpcUrls[0], cfg.bscChainId, { staticNetwork: true });
-          for (const addr of candidateAddrs) {
-            await bscBridgeQuorum.assertAdminNotTestMultisigOnMainnet(addr, provider, true);
+          const vault = new ethers.Contract(cfg.vaultAddress, ['function validatorThreshold() view returns (uint256)'], provider);
+          const onChainThreshold = Number(await vault.validatorThreshold());
+          if (onChainThreshold > 0 && cfg.threshold !== onChainThreshold) {
+            console.warn(
+              `[Server] ⚠️  BSC_BRIDGE_THRESHOLD (${cfg.threshold}) != on-chain vault.validatorThreshold() (${onChainThreshold})!`
+            );
           }
         }
-      } catch (adminErr) {
-        console.error(`[Server] 🚨 ${adminErr.message}`);
-        process.exit(1);
-      }
+      } catch (_) {}
     })();
   }
+
+  server.listen(PORT, HOST, () => {
   console.log(`==================================================================`);
   console.log(`🚀 Sirius Native L1 Exchange Gateway running at:`);
   console.log(`👉 http://${HOST}:${PORT}`);
@@ -4536,7 +4606,10 @@ server.listen(PORT, HOST, () => {
       console.warn('[LiquidityWatchdog] Check error:', err.message);
     }
   }, 12000);
-});
+  });
+}
+
+startServerWithPreflightGuards();
 
 // Graceful shutdown for Render / Docker / systemd restarts (flush SQLite WAL & stop background workers cleanly)
 let shutdownStarted = false;

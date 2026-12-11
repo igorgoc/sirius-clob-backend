@@ -13,8 +13,10 @@
   "riskReducer": "0x08CD369545363c550cB099e0873c3B96A413343a",
   "guardian": "0xc2be0f77ff7688437e276ab52f91d830185e5b83",
   "validators": [
-    "0x08CD369545363c550cB099e0873c3B96A413343a"
+    "0x22c89De9Cf91260B9EE9a563C04e2b45E4934E27",
+    "0x6Ee6220Ed7C334560A4fa70cDd7dbF040e798De8",
+    "0xD36DdccA1dE1e2328A1Db1cc1Dc2c91bEF9A8C34"
   ],
-  "threshold": 1,
+  "threshold": 2,
   "deployedAt": "2026-12-08T19:59:15.851Z"
 }

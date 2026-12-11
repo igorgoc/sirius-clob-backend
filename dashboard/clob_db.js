@@ -118,7 +118,7 @@ function getDb(customPath = null) {
       amount_wei TEXT NOT NULL,
       fee_wei TEXT NOT NULL DEFAULT '0',
       net_payout_wei TEXT NOT NULL,
-      source_tx_hash TEXT UNIQUE NOT NULL,
+      source_tx_hash TEXT NOT NULL,
       source_block INTEGER,
       confirmations INTEGER NOT NULL DEFAULT 0,
       source_address TEXT,
@@ -131,6 +131,7 @@ function getDb(customPath = null) {
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS idx_bridge_transfers_source_tx ON bridge_transfers(source_tx_hash);
     CREATE INDEX IF NOT EXISTS idx_bridge_transfers_dest ON bridge_transfers(dest_address);
     CREATE INDEX IF NOT EXISTS idx_bridge_transfers_src ON bridge_transfers(source_address);
     CREATE INDEX IF NOT EXISTS idx_bridge_transfers_status ON bridge_transfers(status);
@@ -280,6 +281,46 @@ function getDb(customPath = null) {
       db.exec('ALTER TABLE trading_settlements ADD COLUMN order_context_json TEXT;');
     }
   } catch (_) {}
+
+  // Automated schema migration (Hunt #3 H-1): allow multiple Deposited events per BSC txHash
+  // by keying strictly on transfer_id (IN:<chainId>:<depositId>) instead of UNIQUE(source_tx_hash).
+  const bridgeTransfersTable = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='bridge_transfers'").get();
+  if (bridgeTransfersTable && /source_tx_hash\s+TEXT\s+UNIQUE/i.test(bridgeTransfersTable.sql)) {
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE bridge_transfers_migrated (
+          transfer_id TEXT PRIMARY KEY,
+          direction TEXT NOT NULL CHECK(direction IN ('BSC_TO_SIRIUS', 'SIRIUS_TO_BSC')),
+          network_env TEXT NOT NULL,
+          token TEXT NOT NULL,
+          amount_atomic TEXT NOT NULL,
+          amount_wei TEXT NOT NULL,
+          fee_wei TEXT NOT NULL DEFAULT '0',
+          net_payout_wei TEXT NOT NULL,
+          source_tx_hash TEXT NOT NULL,
+          source_block INTEGER,
+          confirmations INTEGER NOT NULL DEFAULT 0,
+          source_address TEXT,
+          dest_address TEXT NOT NULL,
+          sirius_burn_tx_hash TEXT,
+          dest_tx_hash TEXT,
+          proof_json TEXT,
+          status TEXT NOT NULL,
+          error_message TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        INSERT INTO bridge_transfers_migrated SELECT * FROM bridge_transfers;
+        DROP TABLE bridge_transfers;
+        ALTER TABLE bridge_transfers_migrated RENAME TO bridge_transfers;
+        CREATE INDEX IF NOT EXISTS idx_bridge_transfers_source_tx ON bridge_transfers(source_tx_hash);
+        CREATE INDEX IF NOT EXISTS idx_bridge_transfers_dest ON bridge_transfers(dest_address);
+        CREATE INDEX IF NOT EXISTS idx_bridge_transfers_src ON bridge_transfers(source_address);
+        CREATE INDEX IF NOT EXISTS idx_bridge_transfers_status ON bridge_transfers(status);
+        CREATE INDEX IF NOT EXISTS idx_bridge_transfers_created ON bridge_transfers(created_at);
+      `);
+    })();
+  }
 
   // Automated schema migration to ensure CHECK constraints on pre-existing databases
   const balancesTable = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='account_balances'").get();
@@ -878,8 +919,8 @@ function upsertBridgeTransfer(record, customDb = null) {
   const now = Date.now();
   const tx = db.transaction(() => {
     const existing = db.prepare(
-      'SELECT status, transfer_id FROM bridge_transfers WHERE transfer_id = ? OR source_tx_hash = ?'
-    ).get(transferId, sourceTxHash);
+      'SELECT status, transfer_id FROM bridge_transfers WHERE transfer_id = ?'
+    ).get(transferId);
     if (existing) {
       const prevStatus = String(existing.status || '').toUpperCase();
       if (prevStatus === 'COMPLETED' && nextStatus !== 'COMPLETED') {
@@ -895,7 +936,7 @@ function upsertBridgeTransfer(record, customDb = null) {
         source_tx_hash, source_block, confirmations, source_address, dest_address,
         sirius_burn_tx_hash, dest_tx_hash, proof_json, status, error_message, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(source_tx_hash) DO UPDATE SET
+      ON CONFLICT(transfer_id) DO UPDATE SET
         confirmations = MAX(bridge_transfers.confirmations, excluded.confirmations),
         source_block = COALESCE(excluded.source_block, bridge_transfers.source_block),
         sirius_burn_tx_hash = COALESCE(excluded.sirius_burn_tx_hash, bridge_transfers.sirius_burn_tx_hash),
@@ -905,7 +946,7 @@ function upsertBridgeTransfer(record, customDb = null) {
         error_message = COALESCE(excluded.error_message, bridge_transfers.error_message),
         updated_at = excluded.updated_at
     `).run(
-      existing ? existing.transfer_id : transferId,
+      transferId,
       direction,
       String(record.networkEnv || defaultNetworkEnv()),
       String(record.token || '').toUpperCase(),
@@ -928,7 +969,7 @@ function upsertBridgeTransfer(record, customDb = null) {
     );
   });
   tx();
-  return getBridgeTransferBySourceTx(sourceTxHash, db);
+  return getBridgeTransferById(transferId, db);
 }
 
 function getBridgeTransferBySourceTx(sourceTxHash, customDb = null) {
@@ -936,35 +977,46 @@ function getBridgeTransferBySourceTx(sourceTxHash, customDb = null) {
   return db.prepare('SELECT * FROM bridge_transfers WHERE source_tx_hash = ?').get(String(sourceTxHash || '').trim().toLowerCase());
 }
 
+function listBridgeTransfersBySourceTx(sourceTxHash, customDb = null) {
+  const db = customDb || getDb();
+  return db
+    .prepare('SELECT * FROM bridge_transfers WHERE source_tx_hash = ? ORDER BY transfer_id ASC')
+    .all(String(sourceTxHash || '').trim().toLowerCase());
+}
+
 /**
  * Atomic SQLite Compare-And-Swap status claim for crash-safe & multi-process bridge settlement.
+ * Supports keying by unique transferId (preferred for multi-deposit BSC txs) or sourceTxHash.
  * Returns true ONLY for the single caller whose UPDATE transitioned the row from allowedFromStatuses -> nextStatus.
  */
 function claimBridgeTransferTransition(
-  { sourceTxHash, allowedFromStatuses, nextStatus, confirmations = null },
+  { transferId = null, sourceTxHash = null, allowedFromStatuses, nextStatus, confirmations = null },
   customDb = null
 ) {
   const db = customDb || getDb();
+  const cleanId = String(transferId || '').trim();
   const cleanHash = String(sourceTxHash || '').trim().toLowerCase();
   const normNext = String(nextStatus || '').trim().toUpperCase();
   const allowed = (Array.isArray(allowedFromStatuses) ? allowedFromStatuses : [])
     .map((s) => String(s || '').trim().toUpperCase())
     .filter((s) => Boolean(BRIDGE_TRANSFER_RANK[s]));
-  if (!cleanHash || !BRIDGE_TRANSFER_RANK[normNext] || allowed.length === 0) {
+  if ((!cleanId && !cleanHash) || !BRIDGE_TRANSFER_RANK[normNext] || allowed.length === 0) {
     return false;
   }
   const placeholders = allowed.map(() => '?').join(', ');
   const now = Date.now();
   const confVal = confirmations != null ? Number(confirmations) : null;
+  const whereCol = cleanId ? 'transfer_id' : 'source_tx_hash';
+  const whereVal = cleanId || cleanHash;
   const info = db
     .prepare(
       `UPDATE bridge_transfers
          SET status = ?,
              confirmations = CASE WHEN ? IS NOT NULL THEN MAX(confirmations, ?) ELSE confirmations END,
              updated_at = ?
-       WHERE source_tx_hash = ? AND status IN (${placeholders}) AND dest_tx_hash IS NULL`
+       WHERE ${whereCol} = ? AND status IN (${placeholders}) AND dest_tx_hash IS NULL`
     )
-    .run(normNext, confVal, confVal, now, cleanHash, ...allowed);
+    .run(normNext, confVal, confVal, now, whereVal, ...allowed);
   return info.changes === 1;
 }
 
@@ -974,23 +1026,26 @@ function claimBridgeTransferTransition(
  * while preserving zero double-mint guarantees).
  */
 function releaseBridgeTransferClaim(
-  { sourceTxHash, revertToStatus = 'CONFIRMING' },
+  { transferId = null, sourceTxHash = null, revertToStatus = 'CONFIRMING' },
   customDb = null
 ) {
   const db = customDb || getDb();
+  const cleanId = String(transferId || '').trim();
   const cleanHash = String(sourceTxHash || '').trim().toLowerCase();
   const normRevert = String(revertToStatus || 'CONFIRMING').trim().toUpperCase();
-  if (!cleanHash || (normRevert !== 'CONFIRMING' && normRevert !== 'DETECTED')) {
+  if ((!cleanId && !cleanHash) || (normRevert !== 'CONFIRMING' && normRevert !== 'DETECTED')) {
     return false;
   }
+  const whereCol = cleanId ? 'transfer_id' : 'source_tx_hash';
+  const whereVal = cleanId || cleanHash;
   const info = db
     .prepare(
       `UPDATE bridge_transfers
          SET status = ?,
              updated_at = ?
-       WHERE source_tx_hash = ? AND status = 'QUORUM_SIGNED' AND dest_tx_hash IS NULL`
+       WHERE ${whereCol} = ? AND status = 'QUORUM_SIGNED' AND dest_tx_hash IS NULL`
     )
-    .run(normRevert, Date.now(), cleanHash);
+    .run(normRevert, Date.now(), whereVal);
   return info.changes === 1;
 }
 
@@ -1982,6 +2037,7 @@ module.exports = {
   getBridgeCircuitBreakerState,
   saveBridgeCircuitBreakerState,
   getBridgeTransferBySourceTx,
+  listBridgeTransfersBySourceTx,
   getBridgeTransferById,
   listBridgeTransfers,
   listBridgeTransfersByStatus,
