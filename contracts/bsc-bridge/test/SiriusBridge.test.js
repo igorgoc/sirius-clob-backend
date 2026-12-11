@@ -1027,4 +1027,57 @@ describe("SiriusBridgeVault & Keyless CREATE2 DepositForwarderFactory", function
       capVault.connect(multisig).emergencyLowerTotalDepositCap(ethers.ZeroAddress, ethers.parseEther("2"))
     ).to.be.revertedWithCustomError(capVault, "InvalidTokenConfig");
   });
+
+  it("25. rc-1.1 B-1(d): processedWithdrawals prevents double payment when both an old proof and a re-signed fresh-deadline proof exist", async function () {
+    const depAmt = ethers.parseEther("100");
+    await usdt.connect(user).approve(await vault.getAddress(), depAmt);
+    await vault.connect(user).depositToken(await usdt.getAddress(), depAmt, VALID_TESTNET_SIRIUS);
+
+    const latestBlock = await ethers.provider.getBlock("latest");
+    const usdtAddr = await usdt.getAddress();
+    const withdrawAmt = ethers.parseEther("20");
+    const feeWei = await vault.quoteWithdrawFee(usdtAddr, withdrawAmt);
+
+    // Case 1: Old proof executes first -> fresh re-signed proof for the same siriusTxHash MUST revert
+    const hash1 = ethers.id("SIRIUS_RESIGN_DOUBLE_PAY_1");
+    const oldDeadline1 = BigInt(latestBlock.timestamp + 1800);
+    const newDeadline1 = BigInt(latestBlock.timestamp + 5400);
+    const oldProof1 = { siriusTxHash: hash1, token: usdtAddr, recipient: user.address, amountWei: withdrawAmt, feeWei, deadline: oldDeadline1 };
+    const newProof1 = { siriusTxHash: hash1, token: usdtAddr, recipient: user.address, amountWei: withdrawAmt, feeWei, deadline: newDeadline1 };
+    const oldSigs1 = await signWithdraw([v1, v2], vault, oldProof1);
+    const newSigs1 = await signWithdraw([v2, v3], vault, newProof1);
+
+    const balBefore1 = await usdt.balanceOf(user.address);
+    await expect(
+      vault.connect(relayer).withdraw(hash1, usdtAddr, user.address, withdrawAmt, feeWei, oldDeadline1, oldSigs1)
+    ).to.emit(vault, "Withdrawn");
+    expect(await vault.processedWithdrawals(hash1)).to.equal(true);
+    expect((await usdt.balanceOf(user.address)) - balBefore1).to.equal(withdrawAmt - feeWei);
+
+    await expect(
+      vault.connect(user).withdraw(hash1, usdtAddr, user.address, withdrawAmt, feeWei, newDeadline1, newSigs1)
+    ).to.be.revertedWithCustomError(vault, "WithdrawalAlreadyProcessed");
+    expect((await usdt.balanceOf(user.address)) - balBefore1).to.equal(withdrawAmt - feeWei);
+
+    // Case 2: Fresh re-signed proof executes first -> old still-valid proof for the same siriusTxHash MUST revert
+    const hash2 = ethers.id("SIRIUS_RESIGN_DOUBLE_PAY_2");
+    const oldDeadline2 = BigInt(latestBlock.timestamp + 1800);
+    const newDeadline2 = BigInt(latestBlock.timestamp + 5400);
+    const oldProof2 = { siriusTxHash: hash2, token: usdtAddr, recipient: user.address, amountWei: withdrawAmt, feeWei, deadline: oldDeadline2 };
+    const newProof2 = { siriusTxHash: hash2, token: usdtAddr, recipient: user.address, amountWei: withdrawAmt, feeWei, deadline: newDeadline2 };
+    const oldSigs2 = await signWithdraw([v1, v3], vault, oldProof2);
+    const newSigs2 = await signWithdraw([v1, v2], vault, newProof2);
+
+    const balBefore2 = await usdt.balanceOf(user.address);
+    await expect(
+      vault.connect(relayer).withdraw(hash2, usdtAddr, user.address, withdrawAmt, feeWei, newDeadline2, newSigs2)
+    ).to.emit(vault, "Withdrawn");
+    expect(await vault.processedWithdrawals(hash2)).to.equal(true);
+    expect((await usdt.balanceOf(user.address)) - balBefore2).to.equal(withdrawAmt - feeWei);
+
+    await expect(
+      vault.connect(user).withdraw(hash2, usdtAddr, user.address, withdrawAmt, feeWei, oldDeadline2, oldSigs2)
+    ).to.be.revertedWithCustomError(vault, "WithdrawalAlreadyProcessed");
+    expect((await usdt.balanceOf(user.address)) - balBefore2).to.equal(withdrawAmt - feeWei);
+  });
 });

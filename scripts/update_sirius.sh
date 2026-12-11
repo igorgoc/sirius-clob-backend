@@ -84,7 +84,7 @@ check_in_flight_transfers_before_restart() {
       if (!fs.existsSync(src)) { console.log("NON_TERMINAL=0"); process.exit(0); }
       const db = new Database(src, { readonly: true });
       const rows = db.prepare("SELECT status, COUNT(*) as n FROM bridge_transfers GROUP BY status ORDER BY status").all();
-      const nonTerm = db.prepare("SELECT COUNT(*) as n FROM bridge_transfers WHERE status NOT IN (\x27COMPLETED\x27,\x27FAILED\x27,\x27REFUNDED\x27)").get().n;
+      const nonTerm = db.prepare("SELECT COUNT(*) as n FROM bridge_transfers WHERE status NOT IN (\x27COMPLETED\x27,\x27FAILED\x27,\x27FAILED_PERMANENT\x27,\x27REFUNDED\x27)").get().n;
       db.close();
       for (const r of rows) console.log("STATUS_ROW=" + r.status + ":" + r.n);
       console.log("NON_TERMINAL=" + nonTerm);
@@ -102,7 +102,7 @@ check_in_flight_transfers_before_restart() {
 import sqlite3, sys
 c = sqlite3.connect(sys.argv[1])
 rows = c.execute("SELECT status, COUNT(*) FROM bridge_transfers GROUP BY status ORDER BY status").fetchall()
-nt = c.execute("SELECT COUNT(*) FROM bridge_transfers WHERE status NOT IN (\x27COMPLETED\x27,\x27FAILED\x27,\x27REFUNDED\x27)").fetchone()[0]
+nt = c.execute("SELECT COUNT(*) FROM bridge_transfers WHERE status NOT IN (\x27COMPLETED\x27,\x27FAILED\x27,\x27FAILED_PERMANENT\x27,\x27REFUNDED\x27)").fetchone()[0]
 c.close()
 for s, n in rows: print(f"STATUS_ROW={s}:{n}")
 print(f"NON_TERMINAL={nt}")

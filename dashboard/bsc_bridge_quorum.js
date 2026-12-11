@@ -1230,12 +1230,7 @@ async function verifyAndIndexBscVaultDeposit(bscTxHash, { overrideProvider = nul
 
       const transferId = buildDepositTransferId(cfg.bscChainId, cfg.vaultAddress, depositId);
       const existingRow = clobDb.getBridgeTransferById(transferId, customDb);
-      const nextStatus =
-        existingRow && (existingRow.status === 'COMPLETED' || existingRow.status === 'QUORUM_SIGNED')
-          ? existingRow.status
-          : finalConfirmed
-            ? 'CONFIRMING'
-            : 'DETECTED';
+      const nextStatus = preserveOrAdvanceTransferStatus(existingRow, finalConfirmed ? 'CONFIRMING' : 'DETECTED');
 
       const saved = clobDb.upsertBridgeTransfer(
         {
@@ -1278,6 +1273,14 @@ async function verifyAndIndexBscVaultDeposit(bscTxHash, { overrideProvider = nul
 }
 
 const inFlightWithdrawals = new Map(); // siriusTxHash -> Promise
+
+function preserveOrAdvanceTransferStatus(existingRow, candidateStatus) {
+  const cand = String(candidateStatus || 'DETECTED').trim().toUpperCase();
+  if (!existingRow || !existingRow.status) return cand;
+  const prev = String(existingRow.status).trim().toUpperCase();
+  const ranks = clobDb.BRIDGE_TRANSFER_RANK || {};
+  return (ranks[prev] || 0) > (ranks[cand] || 0) ? prev : cand;
+}
 
 /**
  * Verifies a confirmed Sirius L1 withdrawal transfer sent to siriusBridgeAddress,
@@ -1322,28 +1325,33 @@ async function _processSiriusWithdrawalTxInner(
     return { ok: false, code: 'MAINNET_BRIDGE_DISABLED', error: 'BSC Mainnet bridge is not enabled yet.' };
   }
 
-  // Return cached proof immediately if already processed, still fresh, and matches hash/vault/network
+  // Never touch a terminal COMPLETED or FAILED_PERMANENT row; return cached proof if QUORUM_SIGNED is still fresh
   const existing = clobDb.getBridgeTransferBySourceTx(cleanHash, customDb);
   if (
     existing &&
     existing.direction === 'SIRIUS_TO_BSC' &&
-    existing.network_env === cfg.networkEnv &&
-    (existing.status === 'QUORUM_SIGNED' || existing.status === 'COMPLETED') &&
-    existing.proof_json
+    existing.network_env === cfg.networkEnv
   ) {
     let proof = null;
-    try { proof = JSON.parse(existing.proof_json); } catch (_) {}
-    const nowSec = Math.floor(Date.now() / 1000);
-    const proofDeadline = Number(proof?.value?.deadline || 0);
-    const expectedHash32 = `0x${cleanHash.toLowerCase()}`;
-    const proofMatches =
-      proof &&
-      String(proof.value?.siriusTxHash || '').toLowerCase() === expectedHash32 &&
-      (!cfg.vaultAddress || String(proof.vaultAddress || '').toLowerCase() === cfg.vaultAddress.toLowerCase());
-    if (existing.status === 'COMPLETED' || (proofMatches && proofDeadline > nowSec + 60)) {
+    if (existing.proof_json) {
+      try { proof = JSON.parse(existing.proof_json); } catch (_) {}
+    }
+    if (existing.status === 'COMPLETED' || existing.status === 'FAILED_PERMANENT') {
       return { ok: true, idempotent: true, transfer: existing, proof };
     }
-    // Otherwise (QUORUM_SIGNED with expired deadline), fall through to re-sign fresh deadline for the already-burned tx!
+    if (existing.status === 'QUORUM_SIGNED' && proof) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const proofDeadline = Number(proof?.value?.deadline || 0);
+      const expectedHash32 = `0x${cleanHash.toLowerCase()}`;
+      const proofMatches =
+        String(proof.value?.siriusTxHash || '').toLowerCase() === expectedHash32 &&
+        (!cfg.vaultAddress || String(proof.vaultAddress || '').toLowerCase() === cfg.vaultAddress.toLowerCase());
+      if (proofMatches && proofDeadline > nowSec + 60) {
+        return { ok: true, idempotent: true, transfer: existing, proof };
+      }
+      // Otherwise (QUORUM_SIGNED with expired/expiring deadline), fall through to re-sign with a fresh deadline
+      // while keeping status QUORUM_SIGNED (never regressing to BURNED).
+    }
   }
 
   let txData = overrideSiriusTx;
@@ -1455,6 +1463,7 @@ async function _processSiriusWithdrawalTxInner(
 
   const transferId = `OUT:${cleanHash}`;
   if (confirmations < cfg.minSiriusConfirmations) {
+    const preConfirmStatus = preserveOrAdvanceTransferStatus(existing, 'CONFIRMING');
     const saved = clobDb.upsertBridgeTransfer(
       {
         transferId,
@@ -1470,7 +1479,7 @@ async function _processSiriusWithdrawalTxInner(
         confirmations,
         sourceAddress: senderPlain,
         destAddress: memoCheck.address,
-        status: 'CONFIRMING',
+        status: preConfirmStatus,
       },
       customDb
     );
@@ -1484,7 +1493,9 @@ async function _processSiriusWithdrawalTxInner(
     };
   }
 
-  // Record confirmed burn arrival BEFORE generating EIP-712 signatures
+  // Record confirmed burn arrival BEFORE generating EIP-712 signatures.
+  // Never regress an existing QUORUM_SIGNED (or later) row back to BURNED — keep status and refresh confirmations.
+  const preSignStatus = preserveOrAdvanceTransferStatus(existing, 'BURNED');
   clobDb.upsertBridgeTransfer(
     {
       transferId,
@@ -1501,7 +1512,7 @@ async function _processSiriusWithdrawalTxInner(
       sourceAddress: senderPlain,
       destAddress: memoCheck.address,
       siriusBurnTxHash: cleanHash,
-      status: 'BURNED',
+      status: preSignStatus,
     },
     customDb
   );
@@ -1519,6 +1530,16 @@ async function _processSiriusWithdrawalTxInner(
     { overrideWallets, overrideConfig: cfg }
   );
   if (!quorum.ok) return quorum;
+
+  // Guard against concurrent settlement completing the row while quorum signing was in flight
+  const latestBeforeSave = clobDb.getBridgeTransferById(transferId, customDb);
+  if (latestBeforeSave && (latestBeforeSave.status === 'COMPLETED' || latestBeforeSave.status === 'FAILED_PERMANENT')) {
+    let latestProof = null;
+    if (latestBeforeSave.proof_json) {
+      try { latestProof = JSON.parse(latestBeforeSave.proof_json); } catch (_) {}
+    }
+    return { ok: true, idempotent: true, transfer: latestBeforeSave, proof: latestProof };
+  }
 
   const saved = clobDb.upsertBridgeTransfer(
     {
