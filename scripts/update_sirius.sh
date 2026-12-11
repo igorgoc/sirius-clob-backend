@@ -185,8 +185,13 @@ backup_sqlite_before_restart() {
       console.log("VACUUM_OK");
     ' "$tmp_in_container"
     if docker exec "$container_name" test -f "$tmp_in_container" 2>/dev/null; then
-      docker cp "${container_name}:${tmp_in_container}" "$host_out"
+      # Stream via `docker exec cat` because /tmp is a tmpfs mount (docker cp cannot read container tmpfs mounts!)
+      docker exec "$container_name" cat "$tmp_in_container" > "$host_out"
       docker exec "$container_name" rm -f "$tmp_in_container" 2>/dev/null || true
+      if [ ! -s "$host_out" ]; then
+        echo "[FAIL] Pre-update SQLite backup is empty: ${host_out}" >&2
+        exit 1
+      fi
       chmod 600 "$host_out"
       echo "[OK] Consistent SQLite backup (VACUUM INTO, integrity_check=ok) saved: ${host_out} ($(du -h "$host_out" | cut -f1))"
       prune_pre_update_backups
