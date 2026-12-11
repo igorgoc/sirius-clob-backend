@@ -4355,6 +4355,27 @@ async function startServerWithPreflightGuards() {
   // Load persisted bridge circuit-breaker state immediately before accepting any HTTP traffic
   bscBridgeQuorum.loadBridgeCircuitBreakerState();
 
+  // RC-1 Vault Identity Guard: verify configured vault matches bridge_meta (and migrate legacy unscoped IN:<chain>:<id> rows).
+  // Refuses to start if the vault changed without running scripts/archive_bridge_vault_state.js.
+  try {
+    const bootBridgeCfg = bscBridgeQuorum.getActiveBridgeConfig();
+    if (bootBridgeCfg.vaultAddress) {
+      const metaCheck = clobDb.assertBridgeVaultMatchesMeta({
+        networkEnv: bootBridgeCfg.networkEnv,
+        bscChainId: bootBridgeCfg.bscChainId,
+        vaultAddress: bootBridgeCfg.vaultAddress,
+      });
+      if (metaCheck.migratedCount > 0) {
+        console.log(
+          `[Server] Migrated ${metaCheck.migratedCount} legacy deposit transfer_id(s) to vault-scoped format (${bootBridgeCfg.vaultAddress})`
+        );
+      }
+    }
+  } catch (vaultMetaErr) {
+    console.error(`[Server] 🚨 ${vaultMetaErr.message}`);
+    process.exit(1);
+  }
+
   const isMainnetBoot =
     testnet2Config.NETWORK_TYPE === 184 ||
     String(testnet2Config.NETWORK_ENV || '').toLowerCase() === 'mainnet' ||

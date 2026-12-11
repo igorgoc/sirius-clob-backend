@@ -159,6 +159,12 @@ function getDb(customPath = null) {
       updated_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS bridge_meta (
+      meta_key TEXT PRIMARY KEY,
+      meta_value TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS bridge_watched_forwarders (
       sirius_address TEXT PRIMARY KEY,
       forwarder_address TEXT NOT NULL,
@@ -1198,6 +1204,165 @@ function getLatestBridgeReserveSnapshot(networkEnv = null, customDb = null) {
   return { ...row, solvent: Boolean(row.solvent), pausedOnBsc: Boolean(row.paused_on_bsc), snapshot: parsed };
 }
 
+function getBridgeMeta(metaKey, customDb = null) {
+  const db = customDb || getDb();
+  const row = db.prepare('SELECT meta_value, updated_at FROM bridge_meta WHERE meta_key = ?').get(String(metaKey || '').trim());
+  return row ? row.meta_value : null;
+}
+
+function setBridgeMeta(metaKey, metaValue, customDb = null) {
+  const db = customDb || getDb();
+  const k = String(metaKey || '').trim();
+  const v = String(metaValue ?? '').trim();
+  if (!k) throw new Error('bridge_meta key is required');
+  db.prepare(`
+    INSERT INTO bridge_meta (meta_key, meta_value, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(meta_key) DO UPDATE SET
+      meta_value = excluded.meta_value,
+      updated_at = excluded.updated_at
+  `).run(k, v, Date.now());
+  return v;
+}
+
+/**
+ * Migrates legacy unscoped deposit IDs (`IN:<chainId>:<depositId>`) in bridge_transfers
+ * to vault-scoped IDs (`IN:<chainId>:<vaultShort8>:<depositId>`) inside a single transaction.
+ */
+function migrateLegacyDepositTransferIds({ networkEnv, bscChainId, vaultAddress }, customDb = null) {
+  const db = customDb || getDb();
+  const cleanVault = String(vaultAddress || '').trim();
+  if (!/^0x[0-9a-fA-F]{40}$/.test(cleanVault)) {
+    throw new Error(`Invalid vaultAddress for legacy transfer ID migration: "${vaultAddress}"`);
+  }
+  const vaultShort = cleanVault.slice(2, 10).toLowerCase();
+  const prefix = `IN:${Number(bscChainId)}:`;
+  const legacyPattern = new RegExp(`^IN:${Number(bscChainId)}:(\\d+)$`);
+
+  const rows = db
+    .prepare("SELECT transfer_id, status FROM bridge_transfers WHERE direction = 'BSC_TO_SIRIUS' AND network_env = ? AND transfer_id LIKE ?")
+    .all(String(networkEnv || defaultNetworkEnv()), `${prefix}%`);
+
+  const TERMINAL_STATUSES = new Set(['COMPLETED', 'FAILED', 'REFUNDED']);
+  const legacyRows = [];
+  const nonTerminalLegacy = [];
+  for (const r of rows) {
+    const m = String(r.transfer_id || '').match(legacyPattern);
+    if (!m) continue;
+    const status = String(r.status || '').toUpperCase();
+    legacyRows.push({ transfer_id: r.transfer_id, depositId: m[1], status });
+    if (!TERMINAL_STATUSES.has(status)) {
+      nonTerminalLegacy.push(`${r.transfer_id}(${status})`);
+    }
+  }
+
+  // Fail closed: never rewrite transfer_id while any legacy BSC_TO_SIRIUS deposit is non-terminal,
+  // because an in-flight Sirius delivery memo (`BRIDGE:IN:IN:<chain>:<id>`) would no longer match the
+  // new vault-scoped needle (`BRIDGE:IN:IN:<chain>:<vault8>:<id>`) and could cause a double delivery!
+  if (nonTerminalLegacy.length > 0) {
+    throw new Error(
+      `FAIL-CLOSED: Cannot migrate legacy deposit transfer_id(s) while non-terminal BSC_TO_SIRIUS row(s) exist: ` +
+        `${nonTerminalLegacy.join(', ')}. Wait for in-flight deposits to reach COMPLETED/FAILED/REFUNDED or reconcile ` +
+        `manually before upgrading to vault-scoped IDs.`
+    );
+  }
+
+  let migratedCount = 0;
+  const updateStmt = db.prepare('UPDATE bridge_transfers SET transfer_id = ?, updated_at = ? WHERE transfer_id = ?');
+  const existsStmt = db.prepare('SELECT 1 FROM bridge_transfers WHERE transfer_id = ?');
+
+  const tx = db.transaction(() => {
+    const now = Date.now();
+    for (const r of legacyRows) {
+      const newId = `IN:${Number(bscChainId)}:${vaultShort}:${r.depositId}`;
+      if (existsStmt.get(newId)) continue;
+      updateStmt.run(newId, now, r.transfer_id);
+      migratedCount += 1;
+    }
+  });
+  tx();
+  return { migratedCount, vaultShort };
+}
+
+/**
+ * Startup Vault Identity Guard:
+ * Stores active_vault_address:<networkEnv> in bridge_meta on first boot (and migrates legacy IN:<chainId>:<id> rows).
+ * On subsequent boots, REFUSES to start if the configured/manifest vaultAddress differs from the stored one,
+ * unless the operator has explicitly run the documented archive step (`scripts/archive_bridge_vault_state.js`).
+ */
+function assertBridgeVaultMatchesMeta({ networkEnv, bscChainId, vaultAddress }, customDb = null) {
+  const db = customDb || getDb();
+  const envName = String(networkEnv || defaultNetworkEnv()).trim().toLowerCase();
+  const cleanVault = String(vaultAddress || '').trim();
+  if (!/^0x[0-9a-fA-F]{40}$/.test(cleanVault)) {
+    return { ok: true, skipped: true, reason: 'NO_VAULT_CONFIGURED' };
+  }
+  const normVault = cleanVault.toLowerCase();
+  const metaKey = `active_vault_address:${envName}`;
+  const stored = getBridgeMeta(metaKey, db);
+
+  if (!stored) {
+    // Run legacy migration FIRST so a refusal on non-terminal legacy rows leaves bridge_meta untouched
+    const mig = migrateLegacyDepositTransferIds({ networkEnv: envName, bscChainId, vaultAddress: normVault }, db);
+    setBridgeMeta(metaKey, normVault, db);
+    return { ok: true, initialized: true, vaultAddress: normVault, migratedCount: mig.migratedCount };
+  }
+
+  if (stored.toLowerCase() !== normVault) {
+    throw new Error(
+      `FAIL-CLOSED: Configured BSC Vault (${cleanVault}) differs from stored bridge_meta vault (${stored}) for ${envName}. ` +
+        `Refusing to start to prevent depositId/cursor collisions across vault redeploys. ` +
+        `Run the documented archive step first: node scripts/archive_bridge_vault_state.js --confirm-archive-vault --network ${envName} --new-vault ${cleanVault}`
+    );
+  }
+
+  const mig = migrateLegacyDepositTransferIds({ networkEnv: envName, bscChainId, vaultAddress: normVault }, db);
+  return { ok: true, initialized: false, vaultAddress: normVault, migratedCount: mig.migratedCount };
+}
+
+/**
+ * Explicit archive-and-switch step for Vault redeploys:
+ * Archives the previous active_vault_address in bridge_meta, migrates any unscoped legacy rows under the old vault,
+ * resets the BSC deposit scan cursor so the new vault scans cleanly, and records the new active vault address.
+ */
+function archiveAndSwitchBridgeVault({ networkEnv, bscChainId, newVaultAddress }, customDb = null) {
+  const db = customDb || getDb();
+  const envName = String(networkEnv || defaultNetworkEnv()).trim().toLowerCase();
+  const cleanNew = String(newVaultAddress || '').trim();
+  if (!/^0x[0-9a-fA-F]{40}$/.test(cleanNew)) {
+    throw new Error(`Invalid newVaultAddress: "${newVaultAddress}"`);
+  }
+  const normNew = cleanNew.toLowerCase();
+  const metaKey = `active_vault_address:${envName}`;
+  const oldVault = getBridgeMeta(metaKey, db);
+
+  const result = db.transaction(() => {
+    const now = Date.now();
+    let migratedLegacy = 0;
+    if (oldVault && /^0x[0-9a-fA-F]{40}$/.test(oldVault)) {
+      migratedLegacy = migrateLegacyDepositTransferIds(
+        { networkEnv: envName, bscChainId, vaultAddress: oldVault },
+        db
+      ).migratedCount;
+      setBridgeMeta(`archived_vault:${envName}:${oldVault.toLowerCase()}:${now}`, oldVault.toLowerCase(), db);
+    }
+    setBridgeMeta(metaKey, normNew, db);
+    // Reset BSC deposit scan cursor(s) for this network so the new vault starts fresh without stale block height
+    const delInfo = db
+      .prepare('DELETE FROM bridge_cursors WHERE cursor_key LIKE ? OR cursor_key LIKE ? OR cursor_key LIKE ?')
+      .run(`bsc_deposits:${envName}:%`, `bsc_deposit_scan:${envName}:%`, `bsc_deposits_${Number(bscChainId)}%`);
+    return {
+      ok: true,
+      networkEnv: envName,
+      previousVault: oldVault ? oldVault.toLowerCase() : null,
+      activeVault: normNew,
+      migratedLegacy,
+      cursorsReset: delInfo.changes,
+    };
+  })();
+  return result;
+}
+
 function getBridgeCursor(cursorKey, customDb = null) {
   const db = customDb || getDb();
   const row = db.prepare('SELECT block_height FROM bridge_cursors WHERE cursor_key = ?').get(String(cursorKey || ''));
@@ -2043,6 +2208,11 @@ module.exports = {
   listBridgeTransfersByStatus,
   recordBridgeReserveSnapshot,
   getLatestBridgeReserveSnapshot,
+  getBridgeMeta,
+  setBridgeMeta,
+  migrateLegacyDepositTransferIds,
+  assertBridgeVaultMatchesMeta,
+  archiveAndSwitchBridgeVault,
   getBridgeCursor,
   setBridgeCursor,
   registerWatchedBridgeForwarder,

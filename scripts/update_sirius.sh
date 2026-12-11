@@ -11,7 +11,14 @@
 #      building the new image, so `--rollback` restores the previous version in 5s.
 #   3. Runs `scripts/check_no_keys_on_disk.sh` after restart and fails if any
 #      plaintext bridge key is detected on disk or in Docker metadata.
-#   4. Verifies `/api/clob/health` returns ok=true; auto-warns with rollback cmd on failure.
+#   4. Before restarting, prints bridge_transfers counts per status and requires a
+#      second explicit "yes" confirmation if any transfers are non-terminal.
+#   5. Takes an atomic online SQLite snapshot (VACUUM INTO + PRAGMA integrity_check)
+#      into /var/backups/sirius-clob/pre-update-clob_state-<UTC>.db (unencrypted
+#      local rollback copy, chmod 600, contains ZERO private keys; retention keeps
+#      the last 10 pre-update-*.db files). Nightly off-server R2 backups remain
+#      separately age-encrypted.
+#   6. Verifies `/api/clob/health` returns ok=true; auto-warns with rollback cmd on failure.
 #
 # Usage:
 #   sudo bash scripts/update_sirius.sh                          # Update default compose stack (shows diff + requires "yes")
@@ -61,6 +68,156 @@ require_ram_unlocked() {
   fi
 }
 
+BACKUP_DIR="${SIRIUS_BACKUP_DIR:-/var/backups/sirius-clob}"
+PRE_UPDATE_RETENTION="${SIRIUS_PRE_UPDATE_RETENTION:-10}"
+
+check_in_flight_transfers_before_restart() {
+  local container_name status_out non_term confirm2
+  container_name="${SIRIUS_API_CONTAINER:-sirius-clob-clob-api-1}"
+  echo "=== Checking bridge_transfers status counts before restart ==="
+  status_out=""
+  if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$container_name"; then
+    status_out="$(docker exec "$container_name" node -e '
+      const fs = require("fs");
+      const Database = require("better-sqlite3");
+      const src = "/app/cluster/clob_state.db";
+      if (!fs.existsSync(src)) { console.log("NON_TERMINAL=0"); process.exit(0); }
+      const db = new Database(src, { readonly: true });
+      const rows = db.prepare("SELECT status, COUNT(*) as n FROM bridge_transfers GROUP BY status ORDER BY status").all();
+      const nonTerm = db.prepare("SELECT COUNT(*) as n FROM bridge_transfers WHERE status NOT IN (\x27COMPLETED\x27,\x27FAILED\x27,\x27REFUNDED\x27)").get().n;
+      db.close();
+      for (const r of rows) console.log("STATUS_ROW=" + r.status + ":" + r.n);
+      console.log("NON_TERMINAL=" + nonTerm);
+    ' 2>/dev/null || true)"
+  else
+    local host_db=""
+    for candidate in "$REPO_DIR/soak-data/sqlite/clob_state.db" "$REPO_DIR/data/sqlite/clob_state.db" "$REPO_DIR/cluster/clob_state.db"; do
+      if [ -f "$candidate" ]; then
+        host_db="$candidate"
+        break
+      fi
+    done
+    if [ -n "$host_db" ] && command -v python3 >/dev/null 2>&1; then
+      status_out="$(python3 -c '
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+rows = c.execute("SELECT status, COUNT(*) FROM bridge_transfers GROUP BY status ORDER BY status").fetchall()
+nt = c.execute("SELECT COUNT(*) FROM bridge_transfers WHERE status NOT IN (\x27COMPLETED\x27,\x27FAILED\x27,\x27REFUNDED\x27)").fetchone()[0]
+c.close()
+for s, n in rows: print(f"STATUS_ROW={s}:{n}")
+print(f"NON_TERMINAL={nt}")
+' "$host_db" 2>/dev/null || true)"
+    fi
+  fi
+
+  if [ -z "$status_out" ]; then
+    echo "  (No bridge_transfers table/DB detected yet)"
+    return 0
+  fi
+
+  local any_rows=0
+  while IFS= read -r line; do
+    case "$line" in
+      STATUS_ROW=*)
+        any_rows=1
+        echo "  - ${line#STATUS_ROW=}"
+        ;;
+    esac
+  done <<< "$status_out"
+  [ "$any_rows" -eq 0 ] && echo "  (0 rows in bridge_transfers)"
+
+  non_term="$(echo "$status_out" | sed -n 's/^NON_TERMINAL=//p' | tail -n 1)"
+  non_term="${non_term:-0}"
+  if [ "$non_term" -gt 0 ]; then
+    echo ""
+    echo "⚠️  [WARNING] ${non_term} NON-TERMINAL bridge transfer(s) are currently in flight!"
+    echo "    Restarting mid-flight can delay settlement or fail a legacy-ID migration."
+    if [ "$AUTO_YES" != true ]; then
+      read -r -p 'Type "yes" AGAIN to confirm restarting with non-terminal transfers in flight (anything else aborts): ' confirm2
+      if [ "$confirm2" != "yes" ]; then
+        echo "[ABORTED] Restart cancelled while non-terminal transfers are in flight."
+        exit 1
+      fi
+    fi
+  else
+    echo "[OK] All bridge transfers are in terminal state (0 non-terminal)."
+  fi
+}
+
+prune_pre_update_backups() {
+  local keep pruned_count
+  keep="$PRE_UPDATE_RETENTION"
+  pruned_count=0
+  while IFS= read -r old_file; do
+    [ -z "$old_file" ] && continue
+    rm -f "$old_file"
+    pruned_count=$((pruned_count + 1))
+  done < <(ls -1t "${BACKUP_DIR}"/pre-update-*.db 2>/dev/null | tail -n +"$((keep + 1))" || true)
+  if [ "$pruned_count" -gt 0 ]; then
+    echo "[OK] Pruned ${pruned_count} old pre-update SQLite snapshot(s) in ${BACKUP_DIR} (keeping last ${keep})."
+  fi
+}
+
+backup_sqlite_before_restart() {
+  local stamp container_name host_out tmp_in_container
+  stamp="$(date -u '+%Y%m%dT%H%M%SZ')"
+  container_name="${SIRIUS_API_CONTAINER:-sirius-clob-clob-api-1}"
+  mkdir -p "$BACKUP_DIR"
+  chmod 700 "$BACKUP_DIR" 2>/dev/null || true
+  host_out="${BACKUP_DIR}/pre-update-clob_state-${stamp}.db"
+  tmp_in_container="/tmp/pre-update-clob_state-${stamp}.db"
+
+  echo "=== Taking consistent SQLite backup (VACUUM INTO) before restart ==="
+  if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$container_name"; then
+    docker exec "$container_name" node -e '
+      const Database = require("better-sqlite3");
+      const src = "/app/cluster/clob_state.db";
+      const dst = process.argv[1];
+      const fs = require("fs");
+      if (!fs.existsSync(src)) { console.log("NO_DB"); process.exit(0); }
+      const db = new Database(src, { readonly: true });
+      db.exec("VACUUM INTO " + JSON.stringify(dst).replace(/^"|"$/g, "\x27"));
+      db.close();
+      const checkDb = new Database(dst, { readonly: true });
+      const res = checkDb.pragma("integrity_check", { simple: true });
+      checkDb.close();
+      if (res !== "ok") { throw new Error("SQLite integrity_check failed: " + res); }
+      console.log("VACUUM_OK");
+    ' "$tmp_in_container"
+    if docker exec "$container_name" test -f "$tmp_in_container" 2>/dev/null; then
+      docker cp "${container_name}:${tmp_in_container}" "$host_out"
+      docker exec "$container_name" rm -f "$tmp_in_container" 2>/dev/null || true
+      chmod 600 "$host_out"
+      echo "[OK] Consistent SQLite backup (VACUUM INTO, integrity_check=ok) saved: ${host_out} ($(du -h "$host_out" | cut -f1))"
+      prune_pre_update_backups
+    else
+      echo "[INFO] No live /app/cluster/clob_state.db found inside ${container_name}; skipping VACUUM INTO."
+    fi
+  else
+    # Fallback when clob-api is not running: look for host SQLite DB under soak-data or data
+    local host_db=""
+    for candidate in "$REPO_DIR/soak-data/sqlite/clob_state.db" "$REPO_DIR/data/sqlite/clob_state.db" "$REPO_DIR/cluster/clob_state.db"; do
+      if [ -f "$candidate" ]; then
+        host_db="$candidate"
+        break
+      fi
+    done
+    if [ -n "$host_db" ] && command -v sqlite3 >/dev/null 2>&1; then
+      sqlite3 "$host_db" "VACUUM INTO '${host_out}';"
+      chmod 600 "$host_out"
+      echo "[OK] Consistent SQLite backup (VACUUM INTO) saved: ${host_out} ($(du -h "$host_out" | cut -f1))"
+      prune_pre_update_backups
+    elif [ -n "$host_db" ] && command -v python3 >/dev/null 2>&1; then
+      python3 -c 'import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); c.execute("VACUUM INTO ?", (sys.argv[2],)); c.close()' "$host_db" "$host_out"
+      chmod 600 "$host_out"
+      echo "[OK] Consistent SQLite backup (VACUUM INTO via python3) saved: ${host_out} ($(du -h "$host_out" | cut -f1))"
+      prune_pre_update_backups
+    else
+      echo "[INFO] ${container_name} not running and no host clob_state.db found; skipping pre-restart SQLite backup."
+    fi
+  fi
+}
+
 verify_post_start() {
   echo "=== Verifying health ($HEALTH_URL) ==="
   local ok=false
@@ -90,6 +247,7 @@ if [ "$MODE" = "rollback" ]; then
     exit 1
   fi
   echo "=== Rolling back $IMAGE_NAME -> $ROLLBACK_IMAGE ==="
+  backup_sqlite_before_restart
   docker tag "$ROLLBACK_IMAGE" "$IMAGE_NAME"
   SIRIUS_SECRETS_DIR="$RAM_DIR" docker compose -f "$COMPOSE_FILE" up -d --force-recreate
   verify_post_start
@@ -140,7 +298,9 @@ fi
 echo "=== 3. Building $IMAGE_NAME ==="
 docker build -t "$IMAGE_NAME" "$REPO_DIR"
 
-echo "=== 4. Recreating Compose stack ($COMPOSE_FILE) ==="
+echo "=== 4. Pre-restart transfer check, SQLite snapshot & Recreating Compose stack ($COMPOSE_FILE) ==="
+check_in_flight_transfers_before_restart
+backup_sqlite_before_restart
 SIRIUS_SECRETS_DIR="$RAM_DIR" docker compose -f "$COMPOSE_FILE" up -d --force-recreate
 
 verify_post_start

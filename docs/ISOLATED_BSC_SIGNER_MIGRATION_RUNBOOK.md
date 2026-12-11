@@ -24,8 +24,9 @@ ssh -t sirius-server "sudo SIRIUS_COMPOSE_FILE=/opt/sirius-clob/docker-compose.t
 **Expected output:**
 - Prints `git log --oneline PREV..origin/main` and changed files.
 - Prompts `Type "yes" to pull, rebuild, and restart...`
-- Tags previous image as `sirius-clob-backend:rollback`.
-- Rebuilds `sirius-clob-backend:latest`.
+- Tags previous image as `sirius-clob-backend:rollback` and rebuilds `sirius-clob-backend:latest`.
+- Prints `bridge_transfers` counts per status before restarting — if **any** transfer is non-terminal (not `COMPLETED`/`FAILED`/`REFUNDED`), warns loudly and requires typing `"yes"` **a second time**.
+- Saves an atomic online SQLite snapshot (`VACUUM INTO` + `PRAGMA integrity_check=ok`) to **`/var/backups/sirius-clob/pre-update-clob_state-<UTC>.db`** (`chmod 600`, **unencrypted local host rollback copy**, contains operational transfer/order rows only and **zero private keys**; retention automatically keeps the **last 10** `pre-update-*.db` files). Nightly off-server Cloudflare R2 backups remain separately `age`-encrypted.
 
 ### Step 1B — Unlock RAM-only secrets (creates `bsc_signer_auth_token_*`, sets UIDs `1011..1013`, auto-chowns data dirs) & start stack
 ```bash

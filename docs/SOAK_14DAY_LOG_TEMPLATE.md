@@ -2,7 +2,9 @@
 
 > **Goal:** Run the Mainnet-shaped 2-of-3 Testnet stack (`docs/TESTNET_2OF3_SOAK_GUIDE.md` + isolated `bsc-signer-1..3` from `docs/ISOLATED_BSC_SIGNER_MIGRATION_RUNBOOK.md`) on `sirius-server` with zero Sev-1/Sev-2 failures before touching Mainnet.
 >
-> **Soak Reset Rule:** **Day 1 restarts on the isolated-signer migration day (2026-12-10)** — any earlier pre-migration days do not count toward the soak window.
+> **Release Candidate & Soak Reset Rule (`rc-1`):**
+> - **Day 1 = the deploy day of tag `rc-1`** on `sirius-server`. Earlier pre-`rc-1` days do not count toward the 14-day soak window.
+> - **Soak Freeze Rule:** Once `rc-1` is deployed, code and configuration on the soak host are **FROZEN** for 14 consecutive days. **Only High-severity security or fund-safety fixes are allowed during the soak**, and **every deployed change resets the 14-day soak clock back to Day 1** (tagged `rc-2`, `rc-3`, etc.).
 >
 > **Target Contracts:**
 > - Vault v4: `0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3`
@@ -11,8 +13,9 @@
 
 ---
 
-## Pre-Soak Gate (Must Pass Before Day 1)
-- [ ] Phone Guardian `pause_drill.js` completed on `0x1602...60f3` in **< 120 seconds** — Recorded time: `___ s`
+## Pre-Soak Gate (Must Pass Before `rc-1` Day 1)
+- [ ] Both repos tagged **`rc-1`** from green-CI `main` commits (`sirius-clob-backend` + `web-wallet-exchange`) and deployed on `sirius-server` (with pre-restart `VACUUM INTO` backup verified)
+- [ ] Phone Guardian `pause_drill.js` completed on `0x1602...60f3` in **< 120 seconds** (AND zero-Cloudflare backup path in `docs/EMERGENCY_PAUSE_RUNBOOK.md` bookmarked on phone) — Recorded time: `___ s`
 - [ ] Vault unpaused and verified `paused() == false`
 - [ ] Vault rotated to **2-of-3** via `BridgeTimelock` (300s) (`testnet_rotate_to_2of3_timelock.js`)
 - [ ] RAM-only `tmpfs` unlock tested across a real ThinkPad reboot (`unlock_thinkpad_ram_keys.sh --status` showed `UNMOUNTED` after reboot, `tmpfs` after unlock)

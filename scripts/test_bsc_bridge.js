@@ -1589,6 +1589,7 @@ function createTempDb() {
         ],
         call: async () => '0x',
       };
+      mockProvider.provider = mockProvider;
 
       const vRes = await bridge.verifyAndIndexBscVaultDeposit(multiTxHash, {
         overrideProvider: mockProvider,
@@ -1598,11 +1599,14 @@ function createTempDb() {
       assert.strictEqual(vRes.ok, true);
       assert.strictEqual(vRes.transfers.length, 2, `Expected 2 indexed deposits, got ${vRes.transfers.length}`);
 
+      const vaultShort = bridge.formatVaultShortTag(baseCfg.vaultAddress);
+      const id101 = `IN:97:${vaultShort}:101`;
+      const id102 = `IN:97:${vaultShort}:102`;
       const rows = clobDb.listBridgeTransfersBySourceTx(multiTxHash, migratedDb);
       assert.strictEqual(rows.length, 2, 'SQLite must store BOTH Deposited events from the same BSC txHash');
-      assert.strictEqual(rows[0].transfer_id, 'IN:97:101');
+      assert.strictEqual(rows[0].transfer_id, id101);
       assert.strictEqual(rows[0].amount_atomic, '20000');
-      assert.strictEqual(rows[1].transfer_id, 'IN:97:102');
+      assert.strictEqual(rows[1].transfer_id, id102);
       assert.strictEqual(rows[1].amount_atomic, '30000');
 
       // 26c. Relayer scanAndSettleBscDeposits must settle BOTH deposits (settled === 2)
@@ -1620,11 +1624,257 @@ function createTempDb() {
         },
       });
       assert.strictEqual(relRes.settled, 2, `Expected relayer to settle BOTH deposits, got ${relRes.settled}`);
-      assert.deepStrictEqual(deliveredIds.sort(), ['IN:97:101', 'IN:97:102']);
-      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:101', migratedDb).status, 'COMPLETED');
-      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:102', migratedDb).status, 'COMPLETED');
+      assert.deepStrictEqual(deliveredIds.sort(), [id101, id102]);
+      assert.strictEqual(clobDb.getBridgeTransferById(id101, migratedDb).status, 'COMPLETED');
+      assert.strictEqual(clobDb.getBridgeTransferById(id102, migratedDb).status, 'COMPLETED');
       migratedDb.close();
     } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await test('29. RC-1 Vault Redeploy & Meta Guard: vault-scoped IDs + legacy migration + refusal until archive + depositId=1 credited exactly once', async () => {
+    const relayer = require('../dashboard/bridge_relayer');
+    const l1Client = require('../dashboard/testnet2_client');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-rc1-vault-redeploy-'));
+    const dbPath = path.join(tmpDir, 'redeploy.db');
+    const vaultA = '0x1111111111111111111111111111111111111111';
+    const vaultB = '0x2222222222222222222222222222222222222222';
+    const cfgA = { ...baseCfg, vaultAddress: vaultA };
+    const cfgB = { ...baseCfg, vaultAddress: vaultB };
+    const db = clobDb.getDb(dbPath);
+    try {
+      // 29a. Seed a legacy unscoped row IN:97:1 (COMPLETED) + test fail-closed refusal on non-terminal legacy rows!
+      clobDb.upsertBridgeTransfer(
+        {
+          transferId: 'IN:97:1',
+          direction: 'BSC_TO_SIRIUS',
+          networkEnv: 'testnet2',
+          token: 'BNB',
+          amountAtomic: '10000',
+          amountWei: ethers.parseEther('0.01').toString(),
+          feeWei: '0',
+          netPayoutWei: ethers.parseEther('0.01').toString(),
+          sourceTxHash: '0x' + 'aa'.repeat(32),
+          sourceBlock: 100,
+          confirmations: 30,
+          sourceAddress: SAMPLE_BSC_USER,
+          destAddress: VALID_TESTNET_SIRIUS,
+          destTxHash: 'AA'.repeat(32),
+          status: 'COMPLETED',
+        },
+        db
+      );
+
+      // Non-terminal legacy rows (CONFIRMING & QUORUM_SIGNED) MUST refuse migration (fail-closed)
+      // so an in-flight Sirius delivery memo is never mismatched against a rewritten transfer_id!
+      clobDb.upsertBridgeTransfer(
+        {
+          transferId: 'IN:97:2',
+          direction: 'BSC_TO_SIRIUS',
+          networkEnv: 'testnet2',
+          token: 'BNB',
+          amountAtomic: '10000',
+          amountWei: ethers.parseEther('0.01').toString(),
+          feeWei: '0',
+          netPayoutWei: ethers.parseEther('0.01').toString(),
+          sourceTxHash: '0x' + 'a2'.repeat(32),
+          sourceBlock: 101,
+          confirmations: 25,
+          sourceAddress: SAMPLE_BSC_USER,
+          destAddress: VALID_TESTNET_SIRIUS,
+          status: 'CONFIRMING',
+        },
+        db
+      );
+      assert.throws(
+        () => clobDb.assertBridgeVaultMatchesMeta({ networkEnv: 'testnet2', bscChainId: 97, vaultAddress: vaultA }, db),
+        /FAIL-CLOSED: Cannot migrate legacy deposit transfer_id\(s\) while non-terminal BSC_TO_SIRIUS row\(s\) exist: IN:97:2\(CONFIRMING\)/,
+        'Legacy CONFIRMING row must refuse migration fail-closed'
+      );
+      // bridge_meta must remain untouched after failed migration
+      assert.strictEqual(clobDb.getBridgeMeta('active_vault_address:testnet2', db), null);
+
+      // Advance IN:97:2 to QUORUM_SIGNED -> STILL must refuse migration fail-closed!
+      clobDb.upsertBridgeTransfer(
+        {
+          transferId: 'IN:97:2',
+          direction: 'BSC_TO_SIRIUS',
+          networkEnv: 'testnet2',
+          token: 'BNB',
+          amountAtomic: '10000',
+          amountWei: ethers.parseEther('0.01').toString(),
+          feeWei: '0',
+          netPayoutWei: ethers.parseEther('0.01').toString(),
+          sourceTxHash: '0x' + 'a2'.repeat(32),
+          sourceBlock: 101,
+          confirmations: 25,
+          sourceAddress: SAMPLE_BSC_USER,
+          destAddress: VALID_TESTNET_SIRIUS,
+          status: 'QUORUM_SIGNED',
+        },
+        db
+      );
+      assert.throws(
+        () => clobDb.assertBridgeVaultMatchesMeta({ networkEnv: 'testnet2', bscChainId: 97, vaultAddress: vaultA }, db),
+        /FAIL-CLOSED: Cannot migrate legacy deposit transfer_id\(s\) while non-terminal BSC_TO_SIRIUS row\(s\) exist: IN:97:2\(QUORUM_SIGNED\)/,
+        'Legacy QUORUM_SIGNED row must refuse migration fail-closed'
+      );
+      assert.strictEqual(clobDb.getBridgeMeta('active_vault_address:testnet2', db), null);
+
+      // Once IN:97:2 finishes (COMPLETED), migration & bridge_meta init succeed cleanly!
+      clobDb.upsertBridgeTransfer(
+        {
+          transferId: 'IN:97:2',
+          direction: 'BSC_TO_SIRIUS',
+          networkEnv: 'testnet2',
+          token: 'BNB',
+          amountAtomic: '10000',
+          amountWei: ethers.parseEther('0.01').toString(),
+          feeWei: '0',
+          netPayoutWei: ethers.parseEther('0.01').toString(),
+          sourceTxHash: '0x' + 'a2'.repeat(32),
+          sourceBlock: 101,
+          confirmations: 25,
+          sourceAddress: SAMPLE_BSC_USER,
+          destAddress: VALID_TESTNET_SIRIUS,
+          destTxHash: 'A2'.repeat(32),
+          status: 'COMPLETED',
+        },
+        db
+      );
+
+      // First boot with Vault A initializes bridge_meta and migrates IN:97:1 & IN:97:2 -> IN:97:11111111:{1,2}
+      const initRes = clobDb.assertBridgeVaultMatchesMeta(
+        { networkEnv: 'testnet2', bscChainId: 97, vaultAddress: vaultA },
+        db
+      );
+      assert.strictEqual(initRes.ok, true);
+      assert.strictEqual(initRes.migratedCount, 2);
+      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:1', db), undefined);
+      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:2', db), undefined);
+      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:11111111:1', db).status, 'COMPLETED');
+      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:11111111:2', db).status, 'COMPLETED');
+
+      // 29b. Redeploy to Vault B WITHOUT running archive step -> MUST REFUSE TO START!
+      assert.throws(
+        () => clobDb.assertBridgeVaultMatchesMeta({ networkEnv: 'testnet2', bscChainId: 97, vaultAddress: vaultB }, db),
+        /FAIL-CLOSED: Configured BSC Vault .* differs from stored bridge_meta vault/
+      );
+
+      // 29c. Run explicit archive-and-switch step -> succeeds, archives Vault A, activates Vault B
+      const archRes = clobDb.archiveAndSwitchBridgeVault(
+        { networkEnv: 'testnet2', bscChainId: 97, newVaultAddress: vaultB },
+        db
+      );
+      assert.strictEqual(archRes.ok, true);
+      assert.strictEqual(archRes.previousVault, vaultA);
+      assert.strictEqual(archRes.activeVault, vaultB);
+      const afterArch = clobDb.assertBridgeVaultMatchesMeta(
+        { networkEnv: 'testnet2', bscChainId: 97, vaultAddress: vaultB },
+        db
+      );
+      assert.strictEqual(afterArch.ok, true);
+
+      // 29d. Vault B emits depositId = 1 (restarted counter!) -> MUST get ID IN:97:22222222:1 and credit EXACTLY ONCE!
+      const iface = new ethers.Interface(bridge.BRIDGE_ABI.vaultAbi);
+      const txHashB1 = '0x' + 'bb'.repeat(32);
+      const logB1 = iface.encodeEventLog('Deposited', [
+        1n,
+        ethers.ZeroAddress,
+        SAMPLE_BSC_USER,
+        ethers.parseEther('0.05'),
+        50_000n,
+        VALID_TESTNET_SIRIUS,
+      ]);
+      const mockProviderB = {
+        getBlockNumber: async () => 900,
+        getBlock: async () => ({ number: 880 }),
+        getTransactionReceipt: async (h) =>
+          h.toLowerCase() === txHashB1
+            ? { status: 1, blockNumber: 850, logs: [{ address: vaultB, topics: logB1.topics, data: logB1.data }] }
+            : null,
+        getLogs: async () => [
+          {
+            address: vaultB,
+            transactionHash: txHashB1,
+            blockNumber: 850,
+            blockHash: '0x' + 'cc'.repeat(32),
+            transactionIndex: 0,
+            index: 0,
+            removed: false,
+            topics: logB1.topics,
+            data: logB1.data,
+          },
+        ],
+        call: async () => '0x',
+      };
+      mockProviderB.provider = mockProviderB;
+
+      let deliverCalls = 0;
+      const deliveredMemos = [];
+      const tick1 = await relayer.scanAndSettleBscDeposits({
+        overrideConfig: cfgB,
+        overrideProvider: mockProviderB,
+        customDb: db,
+        overrideFindExistingDeliveryFn: async () => null,
+        overrideDeliverSiriusFn: async ({ transfer }) => {
+          deliverCalls += 1;
+          deliveredMemos.push(`BRIDGE:IN:${transfer.transfer_id}:${transfer.source_tx_hash.slice(0, 14)}`);
+          return { siriusTxHash: 'B1'.repeat(32) };
+        },
+      });
+      assert.strictEqual(tick1.settled, 1, 'Vault B depositId=1 must be settled once');
+      assert.strictEqual(deliverCalls, 1);
+      assert.strictEqual(deliveredMemos[0], `BRIDGE:IN:IN:97:22222222:1:${txHashB1.slice(0, 14)}`);
+      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:22222222:1', db).status, 'COMPLETED');
+      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:11111111:1', db).status, 'COMPLETED');
+
+      // Second tick on the same block / tx MUST NOT double-credit Vault B depositId=1!
+      const tick2 = await relayer.scanAndSettleBscDeposits({
+        overrideConfig: cfgB,
+        overrideProvider: mockProviderB,
+        customDb: db,
+        overrideFindExistingDeliveryFn: async () => null,
+        overrideDeliverSiriusFn: async () => {
+          deliverCalls += 1;
+          return { siriusTxHash: 'B2'.repeat(32) };
+        },
+      });
+      assert.strictEqual(tick2.settled, 0, 'Vault B depositId=1 must NOT double-credit on repeat scan');
+      assert.strictEqual(deliverCalls, 1);
+
+      // 29e. Verify findExistingSiriusDepositDelivery exact boundary:
+      // Vault A's memo (11111111:1) and Vault B's depositId=10 (22222222:10) MUST NOT match 22222222:1!
+      const origFailover = l1Client.withNodeFailover;
+      try {
+        l1Client.withNodeFailover = async () => [
+          {
+            meta: { hash: 'FA'.repeat(32) },
+            transaction: {
+              type: 16724,
+              signer: '11'.repeat(32),
+              message: { payload: Buffer.from('BRIDGE:IN:IN:97:11111111:1:0xaaaaaaaaaaaa', 'utf8').toString('hex') },
+              mosaics: [],
+            },
+          },
+          {
+            meta: { hash: 'FB'.repeat(32) },
+            transaction: {
+              type: 16724,
+              signer: '11'.repeat(32),
+              message: { payload: Buffer.from('BRIDGE:IN:IN:97:22222222:10:0xbbbbbbbbbbbb', 'utf8').toString('hex') },
+              mosaics: [],
+            },
+          },
+        ];
+        const noMatch = await relayer.findExistingSiriusDepositDelivery(VALID_TESTNET_SIRIUS, 'IN:97:22222222:1');
+        assert.strictEqual(noMatch, null, 'Vault A memo and depositId=10 memo must NOT false-match Vault B depositId=1');
+      } finally {
+        l1Client.withNodeFailover = origFailover;
+      }
+    } finally {
+      db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
