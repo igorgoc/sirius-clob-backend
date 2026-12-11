@@ -260,7 +260,9 @@ async function runReservesAudit({
     BNB: String(cfg.tokens?.BNB?.siriusMosaicId || '').replace(/^0x/i, '').trim().toUpperCase(),
   };
   let bridgeInventoryBySym = { USDT: 0n, BNB: 0n };
+  let hotFloatBySym = { USDT: null, BNB: null };
   let inventoryFetchFailed = false;
+  const hotFloatAddrClean = String(cfg.siriusHotFloatAddress || '').replace(/[- ]/g, '').trim().toUpperCase();
 
   if (overrideSiriusInventory !== null) {
     for (const sym of ['USDT', 'BNB']) {
@@ -274,7 +276,9 @@ async function runReservesAudit({
       const results = await Promise.all(
         inventoryAddresses.map((addr) => fetchSiriusAccountMosaicBalances(addr, wantedMosaicIds))
       );
-      for (const balMap of results) {
+      for (let idx = 0; idx < results.length; idx++) {
+        const balMap = results[idx];
+        const addr = inventoryAddresses[idx];
         if (!balMap) {
           inventoryFetchFailed = true;
           break;
@@ -283,6 +287,9 @@ async function runReservesAudit({
           const mId = mosaicIdBySym[sym];
           if (mId && balMap[mId] !== undefined) {
             bridgeInventoryBySym[sym] += balMap[mId];
+            if (hotFloatAddrClean && addr === hotFloatAddrClean) {
+              hotFloatBySym[sym] = balMap[mId];
+            }
           }
         }
       }
@@ -330,12 +337,29 @@ async function runReservesAudit({
           )
           .catch(() => {});
       }
+      // Hunt #3 M-2: Monitor Sirius hot-float balance against configured siriusHotFloatLimitAtomic
+      const hotFloatLimitAtomic = BigInt(tok.siriusHotFloatLimitAtomic || 0n);
+      const hotFloatBalanceAtomic = hotFloatBySym[sym];
+      const hotFloatExceeded =
+        hotFloatLimitAtomic > 0n && hotFloatBalanceAtomic !== null && hotFloatBalanceAtomic > hotFloatLimitAtomic;
+      if (hotFloatExceeded) {
+        bridgeAlerts
+          .sendBridgeAlert(
+            `HOT-FLOAT CAP EXCEEDED (${cfg.networkEnv} ${sym})`,
+            `Sirius hot-float wallet holds ${(Number(hotFloatBalanceAtomic) / 1e6).toFixed(4)} ${sym}, exceeding configured limit ${(Number(hotFloatLimitAtomic) / 1e6).toFixed(4)} ${sym}. Sweep excess back to Cold Issuer!`,
+            { key: `hotfloat:${cfg.networkEnv}:${sym}`, cooldownMs: 300_000 }
+          )
+          .catch(() => {});
+      }
       assets[sym] = {
         ...ev,
         siriusTotalSupplyAtomic: siriusTotalSupply.toString(),
         siriusTotalSupplyFloat: Number(siriusTotalSupply) / 1e6,
         siriusBridgeInventoryAtomic: invAtomic.toString(),
         siriusBridgeInventoryFloat: Number(invAtomic) / 1e6,
+        hotFloatBalanceFloat: hotFloatBalanceAtomic !== null ? Number(hotFloatBalanceAtomic) / 1e6 : null,
+        hotFloatLimitFloat: hotFloatLimitAtomic > 0n ? Number(hotFloatLimitAtomic) / 1e6 : null,
+        hotFloatExceeded,
         status: ev.solvent ? 'BACKED_1_TO_1' : 'DEFICIT_ALERT',
         remainingDailyCapFloat: Number(bscSnap.remainingDailyCapWei / bridgeQuorum.BSC_TO_SIRIUS_SCALE) / 1e6,
         dailyCapUsedPct: Number(dailyCapUsedPct.toFixed(2)),
@@ -406,18 +430,27 @@ async function runReservesAudit({
     assets,
   };
 
+  const prevReport = lastReport;
   lastReport = report;
-  try {
-    clobDb.recordBridgeReserveSnapshot(
-      {
-        networkEnv: cfg.networkEnv,
-        solvent: confirmedSolvent,
-        pausedOnBsc: anyPausedOnBsc,
-        snapshot: report,
-      },
-      customDb
-    );
-  } catch (_) {}
+  // Hunt #3 L-6: Avoid unauthenticated SQLite write amplification on unchanged ?refresh=1 polls
+  const shouldPersistSnapshot =
+    !prevReport ||
+    prevReport.confirmedSolvent !== confirmedSolvent ||
+    prevReport.pausedOnBsc !== anyPausedOnBsc ||
+    checkedAt - Number(prevReport.checkedAt || 0) >= 60_000;
+  if (shouldPersistSnapshot) {
+    try {
+      clobDb.recordBridgeReserveSnapshot(
+        {
+          networkEnv: cfg.networkEnv,
+          solvent: confirmedSolvent,
+          pausedOnBsc: anyPausedOnBsc,
+          snapshot: report,
+        },
+        customDb
+      );
+    } catch (_) {}
+  }
 
   return report;
 }

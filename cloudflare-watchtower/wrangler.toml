@@ -14,7 +14,7 @@ WATCHTOWER_API_BASE_URL = "https://sirius-server.tail4843ae.ts.net"
 # BSC Testnet defaults (override with Mainnet values in Cloudflare Dashboard when switching to Mainnet)
 BSC_RPC_URLS = "https://data-seed-prebsc-1-s1.binance.org:8545,https://bsc-testnet-rpc.publicnode.com"
 BSC_VAULT_ADDRESS = "0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3"
-BSC_TIMELOCK_ADDRESS = "0x8D06449F624903eC8d4F6C42C363C9B2190269a0"
+BSC_TIMELOCK_ADDRESS = "0x8D06a6D31B625FD143deE45179e21B7E324EB9a0"
 BSC_USDT_ADDRESS = "0x337610d27c682E347C9cD60BD4b3b107C9d34dDd"
 
 # Sirius Testnet 2 defaults (override with Mainnet values when switching to Mainnet)

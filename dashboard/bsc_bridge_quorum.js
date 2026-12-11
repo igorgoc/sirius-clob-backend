@@ -1166,71 +1166,93 @@ async function verifyAndIndexBscVaultDeposit(bscTxHash, { overrideProvider = nul
     const confirmations = Math.max(0, Number(latestBlock) - Number(receipt.blockNumber) + 1);
     const iface = new ethers.Interface(BRIDGE_ABI.vaultAbi);
 
-    let matched = null;
+    const matchedDeposits = [];
     for (const log of receipt.logs || []) {
       if (String(log.address || '').toLowerCase() !== cfg.vaultAddress.toLowerCase()) continue;
       try {
         const parsed = iface.parseLog(log);
         if (parsed && parsed.name === 'Deposited') {
-          matched = parsed.args;
-          break;
+          matchedDeposits.push(parsed.args);
         }
       } catch (_) {}
     }
-    if (!matched) {
+    if (matchedDeposits.length === 0) {
       return { ok: false, code: 'NO_DEPOSIT_EVENT', error: 'No Deposited event emitted by official SiriusBridgeVault' };
     }
 
-    const depositId = matched.depositId.toString();
-    const tokenAddr = String(matched.token).toLowerCase();
-    const tokenSym =
-      tokenAddr === ethers.ZeroAddress.toLowerCase()
-        ? 'BNB'
-        : tokenAddr === cfg.usdtContract.toLowerCase()
-          ? 'USDT'
-          : null;
-    if (!tokenSym) {
-      return { ok: false, code: 'UNRECOGNIZED_TOKEN', error: `Unsupported deposit token ${matched.token}` };
-    }
-
-    const siriusCheck = validateSiriusAddress(matched.siriusAddress, cfg.siriusNetworkType);
-    if (!siriusCheck.valid) {
-      return { ok: false, code: 'INVALID_SIRIUS_ADDRESS', error: siriusCheck.error };
-    }
-
-    const amountWei = BigInt(matched.amountWei);
-    const amountAtomic = BigInt(matched.siriusAtomic);
-    if (amountAtomic * BSC_TO_SIRIUS_SCALE !== amountWei || amountAtomic <= 0n) {
-      return { ok: false, code: 'QUANTIZATION_MISMATCH', error: 'Event amountWei / siriusAtomic invariant mismatch' };
-    }
-
     const finalConfirmed = confirmations >= cfg.minBscConfirmations;
-    const saved = clobDb.upsertBridgeTransfer(
-      {
-        transferId: `IN:${cfg.bscChainId}:${depositId}`,
-        direction: 'BSC_TO_SIRIUS',
-        networkEnv: cfg.networkEnv,
-        token: tokenSym,
-        amountAtomic: amountAtomic.toString(),
-        amountWei: amountWei.toString(),
-        feeWei: '0',
-        netPayoutWei: amountWei.toString(),
-        sourceTxHash: cleanHash,
-        sourceBlock: Number(receipt.blockNumber),
-        confirmations,
-        sourceAddress: ethers.getAddress(matched.sender),
-        destAddress: siriusCheck.address,
-        status: finalConfirmed ? 'CONFIRMING' : 'DETECTED',
-      },
-      customDb
-    );
+    const savedTransfers = [];
+    let firstError = null;
+
+    for (const matched of matchedDeposits) {
+      const depositId = matched.depositId.toString();
+      const tokenAddr = String(matched.token).toLowerCase();
+      const tokenSym =
+        tokenAddr === ethers.ZeroAddress.toLowerCase()
+          ? 'BNB'
+          : tokenAddr === cfg.usdtContract.toLowerCase()
+            ? 'USDT'
+            : null;
+      if (!tokenSym) {
+        if (!firstError) firstError = { ok: false, code: 'UNRECOGNIZED_TOKEN', error: `Unsupported deposit token ${matched.token}` };
+        continue;
+      }
+
+      const siriusCheck = validateSiriusAddress(matched.siriusAddress, cfg.siriusNetworkType);
+      if (!siriusCheck.valid) {
+        if (!firstError) firstError = { ok: false, code: 'INVALID_SIRIUS_ADDRESS', error: siriusCheck.error };
+        continue;
+      }
+
+      const amountWei = BigInt(matched.amountWei);
+      const amountAtomic = BigInt(matched.siriusAtomic);
+      if (amountAtomic * BSC_TO_SIRIUS_SCALE !== amountWei || amountAtomic <= 0n) {
+        if (!firstError) firstError = { ok: false, code: 'QUANTIZATION_MISMATCH', error: 'Event amountWei / siriusAtomic invariant mismatch' };
+        continue;
+      }
+
+      const transferId = `IN:${cfg.bscChainId}:${depositId}`;
+      const existingRow = clobDb.getBridgeTransferById(transferId, customDb);
+      const nextStatus =
+        existingRow && (existingRow.status === 'COMPLETED' || existingRow.status === 'QUORUM_SIGNED')
+          ? existingRow.status
+          : finalConfirmed
+            ? 'CONFIRMING'
+            : 'DETECTED';
+
+      const saved = clobDb.upsertBridgeTransfer(
+        {
+          transferId,
+          direction: 'BSC_TO_SIRIUS',
+          networkEnv: cfg.networkEnv,
+          token: tokenSym,
+          amountAtomic: amountAtomic.toString(),
+          amountWei: amountWei.toString(),
+          feeWei: '0',
+          netPayoutWei: amountWei.toString(),
+          sourceTxHash: cleanHash,
+          sourceBlock: Number(receipt.blockNumber),
+          confirmations,
+          sourceAddress: ethers.getAddress(matched.sender),
+          destAddress: siriusCheck.address,
+          status: nextStatus,
+        },
+        customDb
+      );
+      savedTransfers.push(saved);
+    }
+
+    if (savedTransfers.length === 0) {
+      return firstError || { ok: false, code: 'NO_VALID_DEPOSIT_EVENT', error: 'No valid Deposited event found in receipt' };
+    }
 
     return {
       ok: true,
       finalConfirmed,
       confirmations,
       requiredConfirmations: cfg.minBscConfirmations,
-      transfer: saved,
+      transfer: savedTransfers[0],
+      transfers: savedTransfers,
     };
   };
 
