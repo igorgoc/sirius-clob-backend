@@ -1240,8 +1240,32 @@ function migrateLegacyDepositTransferIds({ networkEnv, bscChainId, vaultAddress 
   const legacyPattern = new RegExp(`^IN:${Number(bscChainId)}:(\\d+)$`);
 
   const rows = db
-    .prepare("SELECT transfer_id FROM bridge_transfers WHERE direction = 'BSC_TO_SIRIUS' AND network_env = ? AND transfer_id LIKE ?")
+    .prepare("SELECT transfer_id, status FROM bridge_transfers WHERE direction = 'BSC_TO_SIRIUS' AND network_env = ? AND transfer_id LIKE ?")
     .all(String(networkEnv || defaultNetworkEnv()), `${prefix}%`);
+
+  const TERMINAL_STATUSES = new Set(['COMPLETED', 'FAILED', 'REFUNDED']);
+  const legacyRows = [];
+  const nonTerminalLegacy = [];
+  for (const r of rows) {
+    const m = String(r.transfer_id || '').match(legacyPattern);
+    if (!m) continue;
+    const status = String(r.status || '').toUpperCase();
+    legacyRows.push({ transfer_id: r.transfer_id, depositId: m[1], status });
+    if (!TERMINAL_STATUSES.has(status)) {
+      nonTerminalLegacy.push(`${r.transfer_id}(${status})`);
+    }
+  }
+
+  // Fail closed: never rewrite transfer_id while any legacy BSC_TO_SIRIUS deposit is non-terminal,
+  // because an in-flight Sirius delivery memo (`BRIDGE:IN:IN:<chain>:<id>`) would no longer match the
+  // new vault-scoped needle (`BRIDGE:IN:IN:<chain>:<vault8>:<id>`) and could cause a double delivery!
+  if (nonTerminalLegacy.length > 0) {
+    throw new Error(
+      `FAIL-CLOSED: Cannot migrate legacy deposit transfer_id(s) while non-terminal BSC_TO_SIRIUS row(s) exist: ` +
+        `${nonTerminalLegacy.join(', ')}. Wait for in-flight deposits to reach COMPLETED/FAILED/REFUNDED or reconcile ` +
+        `manually before upgrading to vault-scoped IDs.`
+    );
+  }
 
   let migratedCount = 0;
   const updateStmt = db.prepare('UPDATE bridge_transfers SET transfer_id = ?, updated_at = ? WHERE transfer_id = ?');
@@ -1249,10 +1273,8 @@ function migrateLegacyDepositTransferIds({ networkEnv, bscChainId, vaultAddress 
 
   const tx = db.transaction(() => {
     const now = Date.now();
-    for (const r of rows) {
-      const m = String(r.transfer_id || '').match(legacyPattern);
-      if (!m) continue;
-      const newId = `IN:${Number(bscChainId)}:${vaultShort}:${m[1]}`;
+    for (const r of legacyRows) {
+      const newId = `IN:${Number(bscChainId)}:${vaultShort}:${r.depositId}`;
       if (existsStmt.get(newId)) continue;
       updateStmt.run(newId, now, r.transfer_id);
       migratedCount += 1;
@@ -1280,8 +1302,9 @@ function assertBridgeVaultMatchesMeta({ networkEnv, bscChainId, vaultAddress }, 
   const stored = getBridgeMeta(metaKey, db);
 
   if (!stored) {
-    setBridgeMeta(metaKey, normVault, db);
+    // Run legacy migration FIRST so a refusal on non-terminal legacy rows leaves bridge_meta untouched
     const mig = migrateLegacyDepositTransferIds({ networkEnv: envName, bscChainId, vaultAddress: normVault }, db);
+    setBridgeMeta(metaKey, normVault, db);
     return { ok: true, initialized: true, vaultAddress: normVault, migratedCount: mig.migratedCount };
   }
 

@@ -1644,7 +1644,7 @@ function createTempDb() {
     const cfgB = { ...baseCfg, vaultAddress: vaultB };
     const db = clobDb.getDb(dbPath);
     try {
-      // 29a. Seed a legacy unscoped row IN:97:1 (COMPLETED) from Vault A before upgrade
+      // 29a. Seed a legacy unscoped row IN:97:1 (COMPLETED) + test fail-closed refusal on non-terminal legacy rows!
       clobDb.upsertBridgeTransfer(
         {
           transferId: 'IN:97:1',
@@ -1666,15 +1666,95 @@ function createTempDb() {
         db
       );
 
-      // First boot with Vault A initializes bridge_meta and migrates IN:97:1 -> IN:97:11111111:1
+      // Non-terminal legacy rows (CONFIRMING & QUORUM_SIGNED) MUST refuse migration (fail-closed)
+      // so an in-flight Sirius delivery memo is never mismatched against a rewritten transfer_id!
+      clobDb.upsertBridgeTransfer(
+        {
+          transferId: 'IN:97:2',
+          direction: 'BSC_TO_SIRIUS',
+          networkEnv: 'testnet2',
+          token: 'BNB',
+          amountAtomic: '10000',
+          amountWei: ethers.parseEther('0.01').toString(),
+          feeWei: '0',
+          netPayoutWei: ethers.parseEther('0.01').toString(),
+          sourceTxHash: '0x' + 'a2'.repeat(32),
+          sourceBlock: 101,
+          confirmations: 25,
+          sourceAddress: SAMPLE_BSC_USER,
+          destAddress: VALID_TESTNET_SIRIUS,
+          status: 'CONFIRMING',
+        },
+        db
+      );
+      assert.throws(
+        () => clobDb.assertBridgeVaultMatchesMeta({ networkEnv: 'testnet2', bscChainId: 97, vaultAddress: vaultA }, db),
+        /FAIL-CLOSED: Cannot migrate legacy deposit transfer_id\(s\) while non-terminal BSC_TO_SIRIUS row\(s\) exist: IN:97:2\(CONFIRMING\)/,
+        'Legacy CONFIRMING row must refuse migration fail-closed'
+      );
+      // bridge_meta must remain untouched after failed migration
+      assert.strictEqual(clobDb.getBridgeMeta('active_vault_address:testnet2', db), null);
+
+      // Advance IN:97:2 to QUORUM_SIGNED -> STILL must refuse migration fail-closed!
+      clobDb.upsertBridgeTransfer(
+        {
+          transferId: 'IN:97:2',
+          direction: 'BSC_TO_SIRIUS',
+          networkEnv: 'testnet2',
+          token: 'BNB',
+          amountAtomic: '10000',
+          amountWei: ethers.parseEther('0.01').toString(),
+          feeWei: '0',
+          netPayoutWei: ethers.parseEther('0.01').toString(),
+          sourceTxHash: '0x' + 'a2'.repeat(32),
+          sourceBlock: 101,
+          confirmations: 25,
+          sourceAddress: SAMPLE_BSC_USER,
+          destAddress: VALID_TESTNET_SIRIUS,
+          status: 'QUORUM_SIGNED',
+        },
+        db
+      );
+      assert.throws(
+        () => clobDb.assertBridgeVaultMatchesMeta({ networkEnv: 'testnet2', bscChainId: 97, vaultAddress: vaultA }, db),
+        /FAIL-CLOSED: Cannot migrate legacy deposit transfer_id\(s\) while non-terminal BSC_TO_SIRIUS row\(s\) exist: IN:97:2\(QUORUM_SIGNED\)/,
+        'Legacy QUORUM_SIGNED row must refuse migration fail-closed'
+      );
+      assert.strictEqual(clobDb.getBridgeMeta('active_vault_address:testnet2', db), null);
+
+      // Once IN:97:2 finishes (COMPLETED), migration & bridge_meta init succeed cleanly!
+      clobDb.upsertBridgeTransfer(
+        {
+          transferId: 'IN:97:2',
+          direction: 'BSC_TO_SIRIUS',
+          networkEnv: 'testnet2',
+          token: 'BNB',
+          amountAtomic: '10000',
+          amountWei: ethers.parseEther('0.01').toString(),
+          feeWei: '0',
+          netPayoutWei: ethers.parseEther('0.01').toString(),
+          sourceTxHash: '0x' + 'a2'.repeat(32),
+          sourceBlock: 101,
+          confirmations: 25,
+          sourceAddress: SAMPLE_BSC_USER,
+          destAddress: VALID_TESTNET_SIRIUS,
+          destTxHash: 'A2'.repeat(32),
+          status: 'COMPLETED',
+        },
+        db
+      );
+
+      // First boot with Vault A initializes bridge_meta and migrates IN:97:1 & IN:97:2 -> IN:97:11111111:{1,2}
       const initRes = clobDb.assertBridgeVaultMatchesMeta(
         { networkEnv: 'testnet2', bscChainId: 97, vaultAddress: vaultA },
         db
       );
       assert.strictEqual(initRes.ok, true);
-      assert.strictEqual(initRes.migratedCount, 1);
+      assert.strictEqual(initRes.migratedCount, 2);
       assert.strictEqual(clobDb.getBridgeTransferById('IN:97:1', db), undefined);
+      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:2', db), undefined);
       assert.strictEqual(clobDb.getBridgeTransferById('IN:97:11111111:1', db).status, 'COMPLETED');
+      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:11111111:2', db).status, 'COMPLETED');
 
       // 29b. Redeploy to Vault B WITHOUT running archive step -> MUST REFUSE TO START!
       assert.throws(
