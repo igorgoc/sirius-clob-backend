@@ -39,6 +39,14 @@ const settlingDepositHashes = new Set();
 const relayingWithdrawHashes = new Set();
 const depositRetryState = new Map(); // bscTxHash -> { attempts, nextRetryAt, firstStuckAt }
 const STUCK_DEPOSIT_ALERT_MS = Math.max(1_000, Number(process.env.BRIDGE_STUCK_DEPOSIT_ALERT_MS) || 300_000);
+// Short 5-minute Sirius Catapult deadline for bridge deposit deliveries:
+// if a node silently drops an announced tx, after 6 minutes (deadline + 60s safety margin)
+// the old tx is cryptographically unconfirmable forever, enabling safe zero-double-mint re-broadcast.
+const SIRIUS_DEPOSIT_DEADLINE_MINUTES = Math.max(2, Math.min(60, Number(process.env.SIRIUS_DEPOSIT_DEADLINE_MINUTES) || 5));
+const SIRIUS_DELIVERY_EXPIRED_RETRY_MS = Math.max(
+  60_000,
+  Number(process.env.SIRIUS_DELIVERY_EXPIRED_RETRY_MS) || (SIRIUS_DEPOSIT_DEADLINE_MINUTES + 1) * 60 * 1000
+);
 
 function makePreBroadcastError(message) {
   const err = new Error(message);
@@ -267,22 +275,17 @@ async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn 
     transfer.dest_address,
     tok.siriusMosaicId,
     amountAtomic,
-    memo
+    memo,
+    { deadlineMinutes: SIRIUS_DEPOSIT_DEADLINE_MINUTES }
   );
   if (!res || !res.txHash) {
     throw new Error('Sirius node did not return txHash for deposit delivery');
   }
 
-  const amtFloat = (Number(amountAtomic) / 1e6).toFixed(tok.symbol === 'BNB' ? 4 : 2);
-  bridgeAlerts
-    .sendBridgeAlert(
-      `Deposit Settled (${cfg.networkEnv})`,
-      `+${amtFloat} ${tok.symbol} -> ${transfer.dest_address}\nTransfer: ${transfer.transfer_id}\nSirius Tx: ${String(res.txHash).toUpperCase()}`,
-      { key: `dep:${transfer.transfer_id}`, cooldownMs: 300_000 }
-    )
-    .catch(() => {});
-
-  return { siriusTxHash: String(res.txHash).toUpperCase() };
+  return {
+    siriusTxHash: String(res.txHash).toUpperCase(),
+    confirmed: res.acceptedGroup === 'confirmed',
+  };
 }
 
 /**
@@ -379,6 +382,8 @@ async function scanAndSettleBscDeposits({
   overrideProvider = null,
   overrideDeliverSiriusFn = null,
   overrideFindExistingDeliveryFn = null,
+  overrideCheckSiriusTxFn = null,
+  overrideExpiredRetryMs = null,
   customDb = null,
 } = {}) {
   const cfg = overrideConfig || bridgeQuorum.getActiveBridgeConfig();
@@ -463,11 +468,53 @@ async function scanAndSettleBscDeposits({
 
   const deliverFn = overrideDeliverSiriusFn || defaultDeliverSiriusDeposit;
   const findExistingFn = overrideFindExistingDeliveryFn || findExistingSiriusDepositDelivery;
+  const checkSiriusTxFn = overrideCheckSiriusTxFn || l1Client.checkSiriusTxStatus;
+  const expiredRetryMs =
+    overrideExpiredRetryMs !== null && overrideExpiredRetryMs !== undefined
+      ? Math.max(0, Number(overrideExpiredRetryMs))
+      : SIRIUS_DELIVERY_EXPIRED_RETRY_MS;
+  const requireOnChainConfirm = !overrideDeliverSiriusFn || Boolean(overrideCheckSiriusTxFn);
   let settled = 0;
   let allEventsIndexed = true;
   const retryBaseMs = Number.isFinite(Number(process.env.BRIDGE_DEPOSIT_RETRY_BASE_MS))
     ? Math.max(0, Number(process.env.BRIDGE_DEPOSIT_RETRY_BASE_MS))
     : 5_000;
+
+  const markDepositCompletedAndAlert = (existingRow, bscTxHash, siriusTxHash, confirmations) => {
+    const cleanSirHash = String(siriusTxHash).toUpperCase();
+    clobDb.upsertBridgeTransfer(
+      {
+        transferId: existingRow.transfer_id,
+        direction: 'BSC_TO_SIRIUS',
+        networkEnv: cfg.networkEnv,
+        token: existingRow.token,
+        amountAtomic: existingRow.amount_atomic,
+        amountWei: existingRow.amount_wei,
+        feeWei: '0',
+        netPayoutWei: existingRow.amount_wei,
+        sourceTxHash: bscTxHash,
+        sourceBlock: existingRow.source_block,
+        confirmations,
+        sourceAddress: existingRow.source_address,
+        destAddress: existingRow.dest_address,
+        destTxHash: cleanSirHash,
+        status: 'COMPLETED',
+      },
+      customDb
+    );
+    depositRetryState.delete(existingRow.transfer_id);
+    settled += 1;
+    relayerMetrics.depositsSettled += 1;
+    const tokSym = String(existingRow.token || '').toUpperCase();
+    const amtFloat = (Number(existingRow.amount_atomic || 0) / 1e6).toFixed(tokSym === 'BNB' ? 4 : 2);
+    bridgeAlerts
+      .sendBridgeAlert(
+        `Deposit Settled (${cfg.networkEnv})`,
+        `+${amtFloat} ${tokSym} -> ${existingRow.dest_address}\nTransfer: ${existingRow.transfer_id}\nSirius Tx: ${cleanSirHash}`,
+        { key: `dep:${existingRow.transfer_id}`, cooldownMs: 300_000 }
+      )
+      .catch(() => {});
+  };
 
   for (const bscTxHash of txHashSet) {
     if (!bscTxHash) continue;
@@ -505,13 +552,28 @@ async function scanAndSettleBscDeposits({
       settlingDepositHashes.add(transferId);
       try {
         const existing = clobDb.getBridgeTransferById(transferId, customDb) || verifiedTransfer;
-        if (existing && (existing.status === 'COMPLETED' || existing.dest_tx_hash)) {
+        if (existing && existing.status === 'COMPLETED') {
           depositRetryState.delete(transferId);
           continue;
         }
 
-        // Crash-recovery path: if a previous run claimed QUORUM_SIGNED before crashing, check Sirius L1 first!
+        // Crash-recovery & Sirius finality confirmation path for QUORUM_SIGNED deposits:
+        // NEVER mark COMPLETED until confirmed on-chain on a synced Sirius L1 node!
         if (existing && existing.status === 'QUORUM_SIGNED') {
+          let txCheck = null;
+          if (existing.dest_tx_hash) {
+            try {
+              txCheck = await checkSiriusTxFn(existing.dest_tx_hash);
+            } catch (checkErr) {
+              relayerMetrics.lastError = `checkSiriusDelivery(${transferId}): ${checkErr.message}`;
+              continue;
+            }
+            if (txCheck && txCheck.state === 'confirmed') {
+              markDepositCompletedAndAlert(existing, bscTxHash, existing.dest_tx_hash, existing.confirmations);
+              continue;
+            }
+          }
+
           let expectedSenderPubKey = null;
           try { expectedSenderPubKey = getSiriusDeliveryAccount(cfg).publicKey; } catch (_) {}
           const tokMeta = cfg.tokens[String(existing.token || '').toUpperCase()] || null;
@@ -521,31 +583,46 @@ async function scanAndSettleBscDeposits({
             expectedAmountAtomic: existing.amount_atomic,
           });
           if (alreadyOnSirius) {
-            clobDb.upsertBridgeTransfer(
-              {
-                transferId: existing.transfer_id,
-                direction: 'BSC_TO_SIRIUS',
-                networkEnv: cfg.networkEnv,
-                token: existing.token,
-                amountAtomic: existing.amount_atomic,
-                amountWei: existing.amount_wei,
-                feeWei: '0',
-                netPayoutWei: existing.amount_wei,
-                sourceTxHash: bscTxHash,
-                sourceBlock: existing.source_block,
-                confirmations: existing.confirmations,
-                sourceAddress: existing.source_address,
-                destAddress: existing.dest_address,
-                destTxHash: alreadyOnSirius,
-                status: 'COMPLETED',
-              },
-              customDb
-            );
-            depositRetryState.delete(transferId);
-            settled += 1;
-            relayerMetrics.depositsSettled += 1;
+            markDepositCompletedAndAlert(existing, bscTxHash, alreadyOnSirius, existing.confirmations);
             continue;
           }
+
+          // If a previously broadcast dest_tx_hash explicitly failed on-chain OR its short Catapult deadline
+          // has cryptographically expired while still not_found on the synced node, safely clear dest_tx_hash
+          // and revert QUORUM_SIGNED -> CONFIRMING so the next tick re-broadcasts with zero double-mint risk!
+          if (existing.dest_tx_hash && txCheck) {
+            let broadcastMeta = null;
+            if (existing.proof_json) {
+              try { broadcastMeta = JSON.parse(existing.proof_json); } catch (_) {}
+            }
+            const broadcastAt = Number(broadcastMeta?.siriusBroadcastAt || existing.created_at || existing.updated_at || 0);
+            const deadlineAt = Number(broadcastMeta?.siriusDeadlineAt || (broadcastAt + expiredRetryMs));
+            const nowMs = Date.now();
+            const ageMs = Math.max(0, nowMs - broadcastAt);
+            const isDefinitivelyFailed = txCheck.state === 'failed';
+            const isExpiredDropped = txCheck.state === 'not_found' && (nowMs >= deadlineAt || ageMs >= expiredRetryMs);
+            if (isDefinitivelyFailed || isExpiredDropped) {
+              const reason = isDefinitivelyFailed
+                ? `Sirius tx ${existing.dest_tx_hash} failed (${txCheck.status || 'rejected'})`
+                : `Sirius tx ${existing.dest_tx_hash} unconfirmed/not_found past deadline (${Math.round(ageMs / 1000)}s)`;
+              console.warn(`[BridgeRelayer] ⚠️ Resetting unconfirmed deposit delivery ${transferId} for safe retry: ${reason}`);
+              bridgeAlerts
+                .sendBridgeAlert(
+                  `Retrying Unconfirmed Sirius Deposit (${cfg.networkEnv})`,
+                  `Deposit ${transferId} (${existing.token} atomic=${existing.amount_atomic}): ${reason}. Re-broadcasting on synced Sirius node.`,
+                  { key: `retry_sir:${transferId}:${existing.dest_tx_hash}`, cooldownMs: 120_000 }
+                )
+                .catch(() => {});
+              clobDb.resetFailedOrExpiredSiriusDelivery(
+                { transferId, expectedDestTxHash: existing.dest_tx_hash },
+                customDb
+              );
+              depositRetryState.delete(transferId);
+              relayerMetrics.lastError = `retrySiriusDelivery(${transferId}): ${reason}`;
+              continue;
+            }
+          }
+
           // Row is already safely indexed in SQLite — do NOT freeze the BSC block cursor for other users.
           // Alert operator if an ambiguous QUORUM_SIGNED row remains unconfirmed past STUCK_DEPOSIT_ALERT_MS.
           const st = depositRetryState.get(transferId) || { attempts: 0, nextRetryAt: 0, firstStuckAt: Date.now() };
@@ -556,12 +633,12 @@ async function scanAndSettleBscDeposits({
             bridgeAlerts
               .sendBridgeAlert(
                 `STUCK DEPOSIT IN QUORUM_SIGNED (${cfg.networkEnv})`,
-                `Deposit ${transferId} (${bscTxHash}, ${existing.token} atomic=${existing.amount_atomic}) has been in QUORUM_SIGNED with dest_tx_hash=NULL for ${Math.round(stuckMs / 1000)}s. Manual reconciliation required.`,
+                `Deposit ${transferId} (${bscTxHash}, ${existing.token} atomic=${existing.amount_atomic}) has been in QUORUM_SIGNED (dest_tx_hash=${existing.dest_tx_hash || 'NULL'}) for ${Math.round(stuckMs / 1000)}s.`,
                 { key: `stuck:${transferId}`, cooldownMs: 300_000 }
               )
               .catch(() => {});
           }
-          relayerMetrics.lastError = `deposit(${transferId}) awaiting Sirius L1 reconciliation (QUORUM_SIGNED)`;
+          relayerMetrics.lastError = `deposit(${transferId}) awaiting Sirius L1 confirmation (QUORUM_SIGNED)`;
           continue;
         }
 
@@ -582,29 +659,52 @@ async function scanAndSettleBscDeposits({
         // Phase 2: Deliver exact 6-decimal atomic units on Sirius L1
         const delivery = await deliverFn({ cfg, transfer: existing, customDb });
         if (delivery && delivery.siriusTxHash) {
-          clobDb.upsertBridgeTransfer(
-            {
-              transferId,
-              direction: 'BSC_TO_SIRIUS',
-              networkEnv: cfg.networkEnv,
-              token: existing.token,
-              amountAtomic: existing.amount_atomic,
-              amountWei: existing.amount_wei,
-              feeWei: '0',
-              netPayoutWei: existing.amount_wei,
-              sourceTxHash: bscTxHash,
-              sourceBlock: existing.source_block,
-              confirmations: verified.confirmations,
-              sourceAddress: existing.source_address,
-              destAddress: existing.dest_address,
-              destTxHash: String(delivery.siriusTxHash).toUpperCase(),
-              status: 'COMPLETED',
-            },
-            customDb
-          );
-          depositRetryState.delete(transferId);
-          settled += 1;
-          relayerMetrics.depositsSettled += 1;
+          const sirHash = String(delivery.siriusTxHash).toUpperCase();
+          let isConfirmedOnSirius = !requireOnChainConfirm && delivery.confirmed !== false;
+          if (!isConfirmedOnSirius) {
+            if (delivery.confirmed === true) {
+              isConfirmedOnSirius = true;
+            } else {
+              try {
+                const postCheck = await checkSiriusTxFn(sirHash);
+                isConfirmedOnSirius = Boolean(postCheck && postCheck.state === 'confirmed');
+              } catch (_) {
+                isConfirmedOnSirius = false;
+              }
+            }
+          }
+
+          if (isConfirmedOnSirius) {
+            markDepositCompletedAndAlert(existing, bscTxHash, sirHash, verified.confirmations);
+          } else {
+            // Persist announced dest_tx_hash + broadcast deadline metadata while keeping status QUORUM_SIGNED
+            // until Sirius confirms it on-chain (immune to updated_at refreshes and process restarts!)
+            const broadcastNow = Date.now();
+            clobDb.upsertBridgeTransfer(
+              {
+                transferId,
+                direction: 'BSC_TO_SIRIUS',
+                networkEnv: cfg.networkEnv,
+                token: existing.token,
+                amountAtomic: existing.amount_atomic,
+                amountWei: existing.amount_wei,
+                feeWei: '0',
+                netPayoutWei: existing.amount_wei,
+                sourceTxHash: bscTxHash,
+                sourceBlock: existing.source_block,
+                confirmations: verified.confirmations,
+                sourceAddress: existing.source_address,
+                destAddress: existing.dest_address,
+                destTxHash: sirHash,
+                proofJson: {
+                  siriusBroadcastAt: broadcastNow,
+                  siriusDeadlineAt: broadcastNow + expiredRetryMs,
+                },
+                status: 'QUORUM_SIGNED',
+              },
+              customDb
+            );
+          }
         }
       } catch (err) {
         if (err && err.preBroadcast === true) {

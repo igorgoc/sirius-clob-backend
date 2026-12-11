@@ -1056,6 +1056,35 @@ function releaseBridgeTransferClaim(
 }
 
 /**
+ * Safely clear a FAILED or cryptographically EXPIRED unconfirmed Sirius delivery tx_hash
+ * on a QUORUM_SIGNED BSC_TO_SIRIUS row so the relayer can re-broadcast on a synced node.
+ * CAS-guarded by exact expectedDestTxHash and status='QUORUM_SIGNED' (can NEVER touch COMPLETED).
+ */
+function resetFailedOrExpiredSiriusDelivery(
+  { transferId, expectedDestTxHash },
+  customDb = null
+) {
+  const db = customDb || getDb();
+  const cleanId = String(transferId || '').trim();
+  const cleanDest = String(expectedDestTxHash || '').trim().toUpperCase();
+  if (!cleanId || !cleanDest) return false;
+  const info = db
+    .prepare(
+      `UPDATE bridge_transfers
+         SET status = 'CONFIRMING',
+             dest_tx_hash = NULL,
+             proof_json = NULL,
+             updated_at = ?
+       WHERE transfer_id = ?
+         AND UPPER(direction) = 'BSC_TO_SIRIUS'
+         AND UPPER(status) = 'QUORUM_SIGNED'
+         AND UPPER(dest_tx_hash) = ?`
+    )
+    .run(Date.now(), cleanId, cleanDest);
+  return info.changes === 1;
+}
+
+/**
  * Exact BigInt sum of ALL COMPLETED bridge transfers for a given (direction, token, networkEnv)
  * with NO pagination cap (replaces the 200-row clamped listBridgeTransfers scan).
  */
@@ -2198,6 +2227,7 @@ module.exports = {
   upsertBridgeTransfer,
   claimBridgeTransferTransition,
   releaseBridgeTransferClaim,
+  resetFailedOrExpiredSiriusDelivery,
   sumCompletedBridgeTransferAtomic,
   getBridgeNetOutstandingAtomic,
   getBridgeCircuitBreakerState,

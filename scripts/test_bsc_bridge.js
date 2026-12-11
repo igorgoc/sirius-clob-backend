@@ -2236,5 +2236,188 @@ function createTempDb() {
     }
   });
 
+  await test('32. rc-1.2: BSC->Sirius never marks COMPLETED until Sirius confirms; expired/failed tx retries without double-mint; stale Sirius RPC skipped', async () => {
+    const relayer = require('../dashboard/bridge_relayer');
+    const l1Client = require('../dashboard/testnet2_client');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-rc12-confirm-'));
+    const dbPath = path.join(tmpDir, 'rc12.db');
+    const db = clobDb.getDb(dbPath);
+
+    try {
+      // (d) Height-aware Sirius RPC selection skips stale node (33k blocks behind, exact live Testnet 2 failure!)
+      const sel = await l1Client.selectBestSiriusNode({
+        force: true,
+        candidateUrls: ['https://api-1.testnet2.xpxsirius.io', 'https://api-2.testnet2.xpxsirius.io'],
+        fetchFn: async (url) => {
+          if (url.includes('api-1')) return { height: [9609284, 0] }; // stale!
+          if (url.includes('api-2')) return { height: [9642355, 0] }; // live tip!
+          throw new Error('unexpected url');
+        },
+      });
+      assert.strictEqual(sel.bestUrl, 'https://api-2.testnet2.xpxsirius.io', 'Must pick highest-height Sirius node');
+      assert.deepStrictEqual(sel.rankedUrls, ['https://api-2.testnet2.xpxsirius.io'], 'Stale node lagging >10 blocks must be excluded');
+      assert.deepStrictEqual(sel.staleUrls, ['https://api-1.testnet2.xpxsirius.io']);
+
+      const vaultAddr = '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3';
+      const cfg = { ...baseCfg, vaultAddress: vaultAddr };
+      const iface = new ethers.Interface(bridge.BRIDGE_ABI.vaultAbi);
+
+      const makeProviderForDeposit = (depId, txHash) => {
+        const log = iface.encodeEventLog('Deposited', [
+          BigInt(depId),
+          ethers.ZeroAddress,
+          SAMPLE_BSC_USER,
+          ethers.parseEther('0.012'),
+          12_000n,
+          VALID_TESTNET_SIRIUS,
+        ]);
+        const p = {
+          getBlockNumber: async () => 1000,
+          getBlock: async () => ({ number: 980 }),
+          getTransactionReceipt: async (h) =>
+            h.toLowerCase() === txHash.toLowerCase()
+              ? { status: 1, blockNumber: 950, logs: [{ address: vaultAddr, topics: log.topics, data: log.data }] }
+              : null,
+          getLogs: async () => [
+            {
+              address: vaultAddr,
+              transactionHash: txHash,
+              blockNumber: 950,
+              blockHash: '0x' + '12'.repeat(32),
+              transactionIndex: 0,
+              index: 0,
+              removed: false,
+              topics: log.topics,
+              data: log.data,
+            },
+          ],
+          call: async () => '0x',
+        };
+        p.provider = p;
+        return p;
+      };
+
+      // (a) + (b): Announced tx returning unconfirmed/not_found MUST stay QUORUM_SIGNED (never COMPLETED),
+      // then transition to COMPLETED on the next tick once /transactions/confirmed/<hash> confirms!
+      const bscTx1 = '0x' + 'd1'.repeat(32);
+      const prov1 = makeProviderForDeposit(101, bscTx1);
+      const sirTx1 = 'A1'.repeat(32);
+      let deliverCalls1 = 0;
+      let tx1State = { state: 'unconfirmed', txHash: sirTx1 };
+
+      const t1 = await relayer.scanAndSettleBscDeposits({
+        overrideConfig: cfg,
+        overrideProvider: prov1,
+        customDb: db,
+        overrideFindExistingDeliveryFn: async () => null,
+        overrideCheckSiriusTxFn: async () => tx1State,
+        overrideDeliverSiriusFn: async () => {
+          deliverCalls1 += 1;
+          return { siriusTxHash: sirTx1, confirmed: false };
+        },
+      });
+      assert.strictEqual(t1.settled, 0, 'Unconfirmed Sirius broadcast must NOT count as settled');
+      assert.strictEqual(deliverCalls1, 1);
+      const row1AfterBroadcast = clobDb.getBridgeTransferById('IN:97:1602f94c:101', db);
+      assert.strictEqual(row1AfterBroadcast.status, 'QUORUM_SIGNED', 'Status must stay QUORUM_SIGNED until Sirius confirms');
+      assert.strictEqual(row1AfterBroadcast.dest_tx_hash, sirTx1);
+
+      // Next tick: Sirius confirms sirTx1 -> MUST transition to COMPLETED without re-broadcasting!
+      tx1State = { state: 'confirmed', txHash: sirTx1 };
+      const t2 = await relayer.scanAndSettleBscDeposits({
+        overrideConfig: cfg,
+        overrideProvider: prov1,
+        customDb: db,
+        overrideFindExistingDeliveryFn: async () => null,
+        overrideCheckSiriusTxFn: async () => tx1State,
+        overrideDeliverSiriusFn: async () => {
+          deliverCalls1 += 1;
+          return { siriusTxHash: 'FF'.repeat(32), confirmed: false };
+        },
+      });
+      assert.strictEqual(t2.settled, 1, 'Confirmed Sirius tx must settle on reconciliation tick');
+      assert.strictEqual(deliverCalls1, 1, 'Must NEVER double-broadcast once confirmed');
+      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:1602f94c:101', db).status, 'COMPLETED');
+
+      // (c) Dropped tx (not_found past deadline) resets QUORUM_SIGNED -> CONFIRMING and safely re-broadcasts once!
+      const bscTx2 = '0x' + 'd2'.repeat(32);
+      const prov2 = makeProviderForDeposit(102, bscTx2);
+      const droppedHash = 'B1'.repeat(32);
+      const retryHash = 'B2'.repeat(32);
+      let deliverCalls2 = 0;
+
+      // Tick 1: broadcast to stale node (not_found on synced node) -> stays QUORUM_SIGNED
+      await relayer.scanAndSettleBscDeposits({
+        overrideConfig: cfg,
+        overrideProvider: prov2,
+        customDb: db,
+        overrideFindExistingDeliveryFn: async () => null,
+        overrideCheckSiriusTxFn: async () => ({ state: 'not_found', txHash: droppedHash }),
+        overrideDeliverSiriusFn: async () => {
+          deliverCalls2 += 1;
+          return { siriusTxHash: droppedHash, confirmed: false };
+        },
+      });
+      assert.strictEqual(deliverCalls2, 1);
+      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:1602f94c:102', db).status, 'QUORUM_SIGNED');
+
+      // Age stored broadcast deadline metadata past the 6-minute deadline window
+      const pastTs = Date.now() - 10 * 60 * 1000;
+      db.prepare('UPDATE bridge_transfers SET proof_json = ?, updated_at = ? WHERE transfer_id = ?').run(
+        JSON.stringify({ siriusBroadcastAt: pastTs, siriusDeadlineAt: pastTs + 6 * 60 * 1000 }),
+        pastTs,
+        'IN:97:1602f94c:102'
+      );
+
+      // Tick 2: expired & not_found on synced node (and findExisting returns null) -> safely resets to CONFIRMING
+      const tDrop = await relayer.scanAndSettleBscDeposits({
+        overrideConfig: cfg,
+        overrideProvider: prov2,
+        customDb: db,
+        overrideExpiredRetryMs: 6 * 60 * 1000,
+        overrideFindExistingDeliveryFn: async () => null,
+        overrideCheckSiriusTxFn: async () => ({ state: 'not_found', txHash: droppedHash }),
+        overrideDeliverSiriusFn: async () => {
+          deliverCalls2 += 1;
+          return { siriusTxHash: retryHash, confirmed: false };
+        },
+      });
+      assert.strictEqual(tDrop.settled, 0);
+      const afterReset = clobDb.getBridgeTransferById('IN:97:1602f94c:102', db);
+      assert.strictEqual(afterReset.status, 'CONFIRMING', 'Expired dropped tx must reset to CONFIRMING for retry');
+      assert.strictEqual(afterReset.dest_tx_hash, null);
+
+      // Tick 3: re-broadcasts retryHash and confirms on synced node -> COMPLETED!
+      const tRetry = await relayer.scanAndSettleBscDeposits({
+        overrideConfig: cfg,
+        overrideProvider: prov2,
+        customDb: db,
+        overrideFindExistingDeliveryFn: async () => null,
+        overrideCheckSiriusTxFn: async (h) =>
+          h === retryHash ? { state: 'confirmed', txHash: retryHash } : { state: 'not_found', txHash: h },
+        overrideDeliverSiriusFn: async () => {
+          deliverCalls2 += 1;
+          return { siriusTxHash: retryHash, confirmed: false };
+        },
+      });
+      assert.strictEqual(tRetry.settled, 1);
+      assert.strictEqual(deliverCalls2, 2);
+      const final2 = clobDb.getBridgeTransferById('IN:97:1602f94c:102', db);
+      assert.strictEqual(final2.status, 'COMPLETED');
+      assert.strictEqual(final2.dest_tx_hash, retryHash);
+
+      // Verify resetFailedOrExpiredSiriusDelivery NEVER touches a COMPLETED row!
+      const cannotTouch = clobDb.resetFailedOrExpiredSiriusDelivery(
+        { transferId: 'IN:97:1602f94c:102', expectedDestTxHash: retryHash },
+        db
+      );
+      assert.strictEqual(cannotTouch, false, 'CAS reset must NEVER mutate COMPLETED row');
+      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:1602f94c:102', db).status, 'COMPLETED');
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();
