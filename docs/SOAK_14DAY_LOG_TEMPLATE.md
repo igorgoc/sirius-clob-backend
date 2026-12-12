@@ -2,13 +2,14 @@
 
 > **Goal:** Run the Mainnet-shaped 2-of-3 Testnet stack (`docs/TESTNET_2OF3_SOAK_GUIDE.md` + isolated `bsc-signer-1..3` from `docs/ISOLATED_BSC_SIGNER_MIGRATION_RUNBOOK.md`) on `sirius-server` with zero Sev-1/Sev-2 failures before touching Mainnet.
 >
-> **Release Candidate & Hard Soak Freeze Rule (`rc-1.2`):**
-> - **Day 1 = the deploy day of tag `rc-1.2`** on `sirius-server`. Earlier pre-`rc-1.2` days do not count toward the 14-day soak window.
+> **Release Candidate & Hard Soak Freeze Rule (`rc-2`):**
+> - **Day 1 = the deploy day of tag `rc-2`** on `sirius-server`. Earlier pre-`rc-2` days do not count toward the 14-day soak window.
 > - **Recorded Release Candidate Tags (never move existing tags):**
 >   - `rc-1`: backend `7c9107d`, frontend `a79f9b3` (initial RC; surfaced expired-deadline `QUORUM_SIGNED -> BURNED` re-sign bug + unwired `telegram.env`)
 >   - `rc-1.1`: backend `06ca09e`, frontend `a79f9b3` (fixed B-1/B-2/B-3; 10-user live soak test surfaced stale Sirius RPC failover + premature `COMPLETED` before Sirius confirmation)
->   - `rc-1.2`: backend `<record merge commit hash upon tagging rc-1.2>`, frontend `a79f9b3` (unchanged — High-severity fund-safety fix: height-aware Sirius RPC selection + confirmed-only `BSC_TO_SIRIUS` finality + safe expired/failed retry)
-> - **Hard Soak Freeze Rule:** From `rc-1.2` deploy onward, the freeze is **HARD** for 14 consecutive days. **Only High-severity fund-safety fixes are allowed during the soak**, and **each deployed fix gets a new tag (`rc-1.3`, `rc-2`, ...) and resets the 14-day soak clock back to Day 1**.
+>   - `rc-1.2`: backend `31fd335`, frontend `a79f9b3` (height-aware Sirius RPC selection + confirmed-only `BSC_TO_SIRIUS` finality + safe expired/failed retry; passed 10-user E2E, Test A trading, and Test B kill-1/kill-2 signer drills)
+>   - `rc-2`: backend `<record merge commit hash upon tagging rc-2>`, frontend `<record merge commit hash upon tagging rc-2>` (Hunt #4/#5/#6 hardening: NULL-hash crash recovery + synced-node guard + round-robin queue; authenticated L1 mempool overlay + 404 purge + 10 XPX UI fee cap + ignore stale PancakeSwap fallback + auth-gated `?refresh=1`; watchtower outage alert + KV scan-gap detector; frontend pre-sign economic quote-binding check)
+> - **Hard Soak Freeze Rule:** From `rc-2` deploy onward, the freeze is **HARD** for 14 consecutive days. **Only High-severity fund-safety fixes are allowed during the soak**, and **each deployed fix gets a new tag (`rc-2.1`, `rc-3`, ...) and resets the 14-day soak clock back to Day 1**.
 >
 > **Target Contracts:**
 > - Vault v4: `0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3`

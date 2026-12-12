@@ -17,12 +17,11 @@ function fsyncDirBestEffort(dir) {
   }
 }
 
-function writeAndFsyncTemp(tmpPath, content, mode = null) {
+function writeAndFsyncTemp(tmpPath, content, mode = 0o600) {
   let fd = null;
   try {
-    fd = mode !== null && mode !== undefined
-      ? fs.openSync(tmpPath, 'w', mode)
-      : fs.openSync(tmpPath, 'w');
+    const safeMode = mode !== null && mode !== undefined ? mode : 0o600;
+    fd = fs.openSync(tmpPath, 'w', safeMode);
     fs.writeFileSync(fd, content, 'utf8');
     fs.fsyncSync(fd);
     fs.closeSync(fd);
@@ -45,7 +44,7 @@ function writeAndFsyncTemp(tmpPath, content, mode = null) {
  *    (so a corrupt primary file NEVER overwrites a known-good `.bak` backup)
  * 3. Atomically renames temp file over target path and fsyncs the parent directory
  */
-function atomicWriteJsonSync(filePath, data, { backup = true, mode = null, spaces = 2 } = {}) {
+function atomicWriteJsonSync(filePath, data, { backup = true, mode = 0o600, spaces = 2 } = {}) {
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });

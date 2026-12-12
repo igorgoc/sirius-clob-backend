@@ -682,12 +682,14 @@ function computeSweepPlan({
     });
   }
 
-  // Optional transparent UI/Router fee (always rounded UP to whole integer XPX, e.g. 1.60 XPX -> 2 XPX)
+  // Optional transparent UI/Router fee (always rounded UP to whole integer XPX, capped at 10 XPX to match wallet CLIENT_MAX_UI_FEE_ATOMIC)
+  const MAX_UI_FEE_ATOMIC = 10n * ONE_XPX_ATOMIC;
   const safeFeeBps = Math.min(100, Math.max(0, Math.floor(Number(uiFeeBps) || 0)));
   let uiFeeDescriptor = null;
   if (safeFeeBps > 0 && totalFilledXpx > 0n && feeCollectorAddress) {
     const rawFeeXpxAtomic = (totalFilledXpx * BigInt(safeFeeBps)) / 10000n;
-    const feeXpxAtomic = roundUpWholeXpxAtomic(rawFeeXpxAtomic);
+    const roundedFee = roundUpWholeXpxAtomic(rawFeeXpxAtomic);
+    const feeXpxAtomic = roundedFee > MAX_UI_FEE_ATOMIC ? MAX_UI_FEE_ATOMIC : roundedFee;
     if (feeXpxAtomic > 0n) {
       uiFeeDescriptor = {
         kind: 'TRANSFER_UI_FEE',
@@ -1547,7 +1549,7 @@ const DEPTH_CACHE_TTL_MS = 4000;
 const TRADES_CACHE_TTL_MS = 8000;
 const BLOCK_TS_CACHE_MAX = 5000;
 const MEMPOOL_TX_TTL_MS = 45000; // Auto-expire pending reservation if not confirmed within 45s (~3 blocks)
-const MAX_MEMPOOL_ENTRIES = 2000;
+const MAX_MEMPOOL_ENTRIES = 250; // Bounded anti-DoS cap (Hunt #5 M-4)
 const MAX_MEMPOOL_TXS_PER_SIGNER = 4; // Anti-DoS cap per signer publicKey
 
 /**
@@ -1787,7 +1789,14 @@ function pruneExpiredMempoolTxs(nowMs = Date.now()) {
   return pruned;
 }
 
-function registerPendingMempoolTx({ txHash, cleanPayload, pair = null, actionsOverride = null, skipSignatureCheck = false }) {
+function registerPendingMempoolTx({
+  txHash,
+  cleanPayload,
+  pair = null,
+  actionsOverride = null,
+  skipSignatureCheck = false,
+  verifiedUnconfirmed = undefined,
+}) {
   pruneExpiredMempoolTxs();
   const key = (txHash && String(txHash).trim().toUpperCase()) || `MEM_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
 
@@ -1831,12 +1840,15 @@ function registerPendingMempoolTx({ txHash, cleanPayload, pair = null, actionsOv
     if (oldestKey) mempoolTxMap.delete(oldestKey);
   }
   const now = Date.now();
+  const isVerifiedUnconfirmed =
+    verifiedUnconfirmed !== undefined ? Boolean(verifiedUnconfirmed) : Array.isArray(actionsOverride);
   mempoolTxMap.set(key, {
     txHash: key,
     signerPublicKey: signerKey,
     pair: pair ? sanitizePair(pair) : null,
     createdAtMs: now,
     expiresAtMs: now + MEMPOOL_TX_TTL_MS,
+    verifiedUnconfirmed: isVerifiedUnconfirmed,
     actions,
   });
   return { registered: true, txHash: key, actionsCount: actions.length, actions };
@@ -1881,12 +1893,17 @@ function applyMempoolOverlayToDepth(confirmedDepth, pairCfg, nowMs = Date.now())
       touchedMarket = true;
 
       if (act.kind === 'REMOVE') {
+        // Hunt #5 H-1: Only allow self-cancel REMOVE overlays where the tx signer IS the offer owner!
+        if (entry.signerPublicKey && act.ownerPublicKey !== entry.signerPublicKey) continue;
         if (act.catapultType === EXCHANGE_OFFER_TYPE.SELL_OFFER) {
           bids = bids.filter((o) => o.owner !== act.ownerPublicKey);
         } else {
           asks = asks.filter((o) => o.owner !== act.ownerPublicKey);
         }
       } else if (act.kind === 'RESERVE') {
+        // Hunt #5 H-1: Never allow unverified/unfunded announce payloads to subtract another maker's liquidity!
+        // RESERVE overlays apply ONLY once the Sirius node confirms the tx is in /transactionStatus (unconfirmed).
+        if (!entry.verifiedUnconfirmed) continue;
         const list = act.catapultType === EXCHANGE_OFFER_TYPE.SELL_OFFER ? bids : asks;
         const target = list.find((o) => !o.pending && o.owner === act.ownerPublicKey);
         if (target) {
@@ -2681,21 +2698,45 @@ async function announceSignedL1Payload({ payload, hash = null, pair = null }) {
     metrics.totalParallelNodesAccepted += okCount;
   });
 
-  // Immediately decode signed Catapult binary & register Optimistic Mempool Overlay + Anti-Collision Reservation!
+  // Immediately decode signed Catapult binary & register Optimistic Mempool Overlay!
+  // Hunt #5 H-1: verifiedUnconfirmed starts FALSE so unverified/unfunded payloads can NEVER poison
+  // other makers' liquidity via RESERVE; promoted to true only after /transactionStatus reports unconfirmed.
   const overlayStartMs = Date.now();
-  const reg = registerPendingMempoolTx({ txHash: cleanHash, cleanPayload, pair, skipSignatureCheck: true });
+  const reg = registerPendingMempoolTx({
+    txHash: cleanHash,
+    cleanPayload,
+    pair,
+    skipSignatureCheck: true,
+    verifiedUnconfirmed: false,
+  });
   const overlayLatencyMs = Date.now() - overlayStartMs;
 
-  // F-03: Fast-purge guard — Catapult PUT /transactions returns 202 async before balance checks.
-  // Check /transactionStatus/{hash} at +1500ms so unfunded/rejected txs never hide the book for 45s!
+  // F-03 + Hunt #5 H-1: Verify node acceptance at +1500ms; promote to verifiedUnconfirmed on 'unconfirmed',
+  // or immediately purge on 'failed', 'confirmed', or 404 (unknown/dropped)!
   if (reg.registered && cleanHash) {
     const purgeTimer = setTimeout(async () => {
       try {
-        if (!mempoolTxMap.has(cleanHash)) return;
-        const st = await l1Client.withNodeFailover(async (_, nodeUrl) => {
-          return await l1Client.fetchJson(`${nodeUrl}/transactionStatus/${cleanHash}`, 3000);
-        });
-        if (st && (st.group === 'failed' || st.group === 'confirmed')) {
+        const entry = mempoolTxMap.get(cleanHash);
+        if (!entry) return;
+        let st = null;
+        try {
+          st = await l1Client.withNodeFailover(async (_, nodeUrl) => {
+            return await l1Client.fetchJson(`${nodeUrl}/transactionStatus/${cleanHash}`, 3000);
+          });
+        } catch (fetchErr) {
+          if (fetchErr && (fetchErr.status === 404 || String(fetchErr.message || '').includes('404'))) {
+            st = { group: 'not_found' };
+          } else {
+            throw fetchErr;
+          }
+        }
+        if (st && st.group === 'unconfirmed') {
+          entry.verifiedUnconfirmed = true;
+          if (pair) depthCache.delete(sanitizePair(pair));
+          if (typeof onUpdateCallback === 'function') {
+            try { onUpdateCallback(pair ? sanitizePair(pair) : 'xpx_usdt'); } catch (_) {}
+          }
+        } else if (st && (st.group === 'failed' || st.group === 'confirmed' || st.group === 'not_found')) {
           clearPendingMempoolTx(cleanHash);
           if (pair) depthCache.delete(sanitizePair(pair));
           if (typeof onUpdateCallback === 'function') {
@@ -3056,7 +3097,12 @@ async function reconcilePendingMempoolTxsOnBlock() {
           if (st && (st.group === 'confirmed' || st.group === 'failed')) {
             mempoolTxMap.delete(txHash);
           }
-        } catch (_) {}
+        } catch (err) {
+          // Hunt #5 M-4: Purge unknown/dropped hashes (404) instead of retaining them until TTL!
+          if (err && (err.status === 404 || String(err.message || '').includes('404'))) {
+            mempoolTxMap.delete(txHash);
+          }
+        }
       })
     );
   }
