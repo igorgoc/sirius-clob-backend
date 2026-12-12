@@ -442,11 +442,37 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
   let latestBlock = null;
   let checkedWithdrawals = 0;
 
-  // 2. Scan recent BSC Vault & Timelock events (1,200 blocks chunked by 500)
+  // 2. Scan recent BSC Vault & Timelock events (persisted KV cursor + gap alert; fallback 1,200 blocks)
   if (rpcUrls.length > 0 && vaultAddr) {
     const latestHex = await bscRpcCall(rpcUrls, 'eth_blockNumber', [], fetchFn);
     latestBlock = Number(BigInt(latestHex));
-    const fromBlock = Math.max(0, latestBlock - LOOKBACK_BLOCKS);
+    const kv = env.WATCHTOWER_KV || null;
+    const cursorKey = `last_verified_block:${network}:${vaultAddr.toLowerCase()}`;
+    let storedLastBlock = null;
+    if (kv && typeof kv.get === 'function') {
+      try {
+        const raw = await kv.get(cursorKey);
+        if (raw !== null && raw !== undefined && /^\d+$/.test(String(raw).trim())) {
+          storedLastBlock = Number(raw);
+        }
+      } catch (_) {}
+    }
+
+    let fromBlock = Math.max(0, latestBlock - LOOKBACK_BLOCKS);
+    if (storedLastBlock !== null && storedLastBlock < latestBlock) {
+      const missedBlocks = latestBlock - storedLastBlock;
+      if (missedBlocks > LOOKBACK_BLOCKS) {
+        const title = `WARNING: WATCHTOWER SCAN GAP DETECTED (${network})`;
+        const body =
+          `Watchtower missed ${missedBlocks} BSC blocks (lastVerifiedBlock=${storedLastBlock}, latestBlock=${latestBlock}, lookback=${LOOKBACK_BLOCKS}).\n` +
+          `Older blocks beyond lookback may not have been scanned automatically — inspect BscScan manually!`;
+        alerts.push({ type: 'scan_gap', missedBlocks, storedLastBlock, latestBlock, title, body });
+        await sendTelegramAlert(env, title, body, fetchFn);
+        fromBlock = Math.max(0, latestBlock - LOOKBACK_BLOCKS);
+      } else {
+        fromBlock = Math.max(0, storedLastBlock + 1);
+      }
+    }
 
     const govTopics = [
       TOPICS.PAUSED,
@@ -494,6 +520,19 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
             `ACTION: Pause the Vault immediately via /guardian-pause.html!`;
           alerts.push({ type: 'unmatched_withdrawal', title, body });
           await sendTelegramAlert(env, title, body, fetchFn);
+        } else if (verdict.valid !== true) {
+          // Hunt #6 M-1: Never stay silent when Sirius RPC is unreachable / inconclusive!
+          const title = `WARNING: UNVERIFIABLE BSC WITHDRAWAL — DO NOT ASSUME SAFE (${network})`;
+          const body =
+            `BSC Vault released funds, but Watchtower could NOT verify the matching Sirius burn!\n` +
+            `BSC Tx: ${log.transactionHash}\n` +
+            `Sirius Tx: ${siriusTxHash}\n` +
+            `Recipient: ${recipient}\n` +
+            `AmountWei: ${amountWei}\n` +
+            `Reason: ${verdict.reason || 'SIRIUS_INCONCLUSIVE'}\n` +
+            `ACTION: Verify manually on Sirius Explorer immediately; pause Vault if unauthorized!`;
+          alerts.push({ type: 'unverifiable_withdrawal', reason: verdict.reason, title, body });
+          await sendTelegramAlert(env, title, body, fetchFn);
         }
       }
 
@@ -530,6 +569,13 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
           await sendTelegramAlert(env, title, body, fetchFn);
         }
       }
+    }
+
+    // Hunt #6 M-2: Persist lastVerifiedBlock cursor in KV after scan completes
+    if (kv && typeof kv.put === 'function' && Number.isFinite(latestBlock) && latestBlock > 0) {
+      try {
+        await kv.put(cursorKey, String(latestBlock));
+      } catch (_) {}
     }
   }
 

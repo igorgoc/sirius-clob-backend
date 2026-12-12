@@ -1456,7 +1456,16 @@ function listBridgeTransfersByStatus({ direction = null, status, networkEnv = nu
     params.push(String(networkEnv));
   }
   params.push(safeLimit);
-  return db.prepare(`SELECT * FROM bridge_transfers WHERE ${clauses.join(' AND ')} ORDER BY created_at ASC LIMIT ?`).all(...params);
+  // Rotate recovery window by updated_at ASC so stuck rows never permanently starve rows #26+
+  return db.prepare(`SELECT * FROM bridge_transfers WHERE ${clauses.join(' AND ')} ORDER BY updated_at ASC, created_at ASC LIMIT ?`).all(...params);
+}
+
+function touchBridgeTransferUpdatedAt(transferId, customDb = null) {
+  const db = customDb || getDb();
+  const cleanId = String(transferId || '').trim();
+  if (!cleanId) return false;
+  const info = db.prepare('UPDATE bridge_transfers SET updated_at = ? WHERE transfer_id = ?').run(Date.now(), cleanId);
+  return info.changes === 1;
 }
 
 function recordCollectedFee(feeRecord, customDb = null) {
@@ -2237,6 +2246,7 @@ module.exports = {
   getBridgeTransferById,
   listBridgeTransfers,
   listBridgeTransfersByStatus,
+  touchBridgeTransferUpdatedAt,
   recordBridgeReserveSnapshot,
   getLatestBridgeReserveSnapshot,
   getBridgeMeta,

@@ -1067,7 +1067,7 @@ const server = http.createServer((req, res) => {
 
   // SiriusCLOB DEX Endpoint: Circuit Breaker Status & 24h Global Withdrawal Volume Ceilings
   // Public minimal health endpoint for external uptime monitors (UptimeRobot, Cloudflare, etc.)
-  // Intentionally leaks ZERO internal node names, state roots, volumes, paths, or build metadata.
+  // Exposes only safe status, network, read-only build commit, and process start time (ZERO secrets/paths).
   if (pathname === '/api/clob/health' && req.method === 'GET') {
     const clobApi = require('./clob_api');
     if (typeof clobApi.loadCircuitBreakerState === 'function') clobApi.loadCircuitBreakerState();
@@ -1078,6 +1078,8 @@ const server = http.createServer((req, res) => {
         ok,
         status: ok ? 'ok' : 'paused',
         network: testnet2Config.NETWORK_ENV || (testnet2Config.NETWORK_TYPE === 184 ? 'mainnet' : 'testnet2'),
+        commit: BUILD_COMMIT,
+        startedAt: SERVER_STARTED_AT,
       })
     );
     return;
@@ -2439,7 +2441,8 @@ const server = http.createServer((req, res) => {
 
   if (pathname === '/api/l1-exchange/depth' && req.method === 'GET') {
     const pair = parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market') || parsedUrl.searchParams.get('symbol') || 'xpx_usdt';
-    const forceRefresh = parsedUrl.searchParams.get('refresh') === '1' || parsedUrl.searchParams.get('refresh') === 'true';
+    // Hunt #5 M-3: Only authorized telemetry/admin callers may bypass the 4s depth cache
+    const forceRefresh = isTelemetryAllowed(req) && (parsedUrl.searchParams.get('refresh') === '1' || parsedUrl.searchParams.get('refresh') === 'true');
     nativeL1Exchange
       .getL1MarketDepth(pair, { forceRefresh })
       .then((depth) => {
@@ -2475,7 +2478,7 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/l1-exchange/trades' && req.method === 'GET') {
     const pair = parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market') || 'xpx_usdt';
     const limit = Math.min(200, Math.max(1, parseInt(parsedUrl.searchParams.get('limit') || '100', 10) || 100));
-    const forceRefresh = parsedUrl.searchParams.get('refresh') === '1' || parsedUrl.searchParams.get('refresh') === 'true';
+    const forceRefresh = isTelemetryAllowed(req) && (parsedUrl.searchParams.get('refresh') === '1' || parsedUrl.searchParams.get('refresh') === 'true');
     nativeL1Exchange
       .getL1RecentTrades(pair, { limit, forceRefresh })
       .then((trades) => {
@@ -2598,7 +2601,7 @@ const server = http.createServer((req, res) => {
             maxSlippagePct: b.maxSlippagePct,
             replaceExisting: b.replaceExisting,
             durationBlocks: b.durationBlocks,
-            forceRefresh: Boolean(b.forceRefresh),
+            forceRefresh: isTelemetryAllowed(req) && Boolean(b.forceRefresh),
           });
           // Attach Pillar 1 BFT Fat-Finger Guard telemetry when a limit price is provided
           const lp = body && (body.limitPrice ?? body.price);
@@ -2729,7 +2732,7 @@ const server = http.createServer((req, res) => {
   // Pillar 1: 2-of-3 BFT Cryptographically Signed Fair-Price Oracle + Fat-Finger Guard
   if (pathname === '/api/l1-exchange/oracle/verified' && req.method === 'GET') {
     const pair = parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market') || 'xpx_usdt';
-    const forceRefresh = parsedUrl.searchParams.get('refresh') === '1';
+    const forceRefresh = isTelemetryAllowed(req) && parsedUrl.searchParams.get('refresh') === '1';
     const checkSide = parsedUrl.searchParams.get('side');
     const checkLimitPrice = parsedUrl.searchParams.get('limitPrice');
     bftL1Services

@@ -2419,5 +2419,145 @@ function createTempDb() {
     }
   });
 
+  await test('33. rc-2 Hunt #4 H-1 & M-2: QUORUM_SIGNED with dest_tx_hash=NULL recovers after grace window & 25-row window rotates cleanly', async () => {
+    const relayer = require('../dashboard/bridge_relayer');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-rc2-hunt4-'));
+    const dbPath = path.join(tmpDir, 'rc2.db');
+    const db = clobDb.getDb(dbPath);
+    try {
+      const vaultAddr = '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3';
+      const cfg = { ...baseCfg, vaultAddress: vaultAddr };
+      const iface = new ethers.Interface(bridge.BRIDGE_ABI.vaultAbi);
+
+      // (a) H-1: QUORUM_SIGNED row with dest_tx_hash = NULL past grace window & not on Sirius -> releases to CONFIRMING & retries!
+      const bscTx = '0x' + 'e1'.repeat(32);
+      const log = iface.encodeEventLog('Deposited', [
+        201n,
+        ethers.ZeroAddress,
+        SAMPLE_BSC_USER,
+        ethers.parseEther('0.012'),
+        12_000n,
+        VALID_TESTNET_SIRIUS,
+      ]);
+      const prov = {
+        getBlockNumber: async () => 1000,
+        getBlock: async () => ({ number: 980 }),
+        getTransactionReceipt: async (h) =>
+          h.toLowerCase() === bscTx.toLowerCase()
+            ? { status: 1, blockNumber: 950, logs: [{ address: vaultAddr, topics: log.topics, data: log.data }] }
+            : null,
+        getLogs: async () => [
+          {
+            address: vaultAddr,
+            transactionHash: bscTx,
+            blockNumber: 950,
+            blockHash: '0x' + '34'.repeat(32),
+            transactionIndex: 0,
+            index: 0,
+            removed: false,
+            topics: log.topics,
+            data: log.data,
+          },
+        ],
+        call: async () => '0x',
+      };
+      prov.provider = prov;
+
+      // Simulate crash/non-preBroadcast throw leaving QUORUM_SIGNED with dest_tx_hash = NULL
+      await relayer.scanAndSettleBscDeposits({
+        overrideConfig: cfg,
+        overrideProvider: prov,
+        customDb: db,
+        overrideFindExistingDeliveryFn: async () => null,
+        overrideCheckSiriusTxFn: async () => ({ state: 'not_found' }),
+        overrideDeliverSiriusFn: async () => {
+          throw new Error('Sirius node did not return txHash for deposit delivery');
+        },
+      });
+      const stranded = clobDb.getBridgeTransferById('IN:97:1602f94c:201', db);
+      assert.strictEqual(stranded.status, 'QUORUM_SIGNED');
+      assert.strictEqual(stranded.dest_tx_hash, null);
+
+      // Age created_at past the 6-minute grace window
+      const oldTs = Date.now() - 10 * 60 * 1000;
+      db.prepare('UPDATE bridge_transfers SET created_at = ?, updated_at = ? WHERE transfer_id = ?').run(
+        oldTs,
+        oldTs,
+        'IN:97:1602f94c:201'
+      );
+
+      // Next tick MUST release NULL-hash QUORUM_SIGNED -> CONFIRMING
+      await relayer.scanAndSettleBscDeposits({
+        overrideConfig: cfg,
+        overrideProvider: prov,
+        customDb: db,
+        overrideExpiredRetryMs: 6 * 60 * 1000,
+        overrideFindExistingDeliveryFn: async () => null,
+        overrideCheckSiriusTxFn: async () => ({ state: 'not_found' }),
+        overrideDeliverSiriusFn: async () => ({ siriusTxHash: 'C1'.repeat(32), confirmed: true }),
+      });
+      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:1602f94c:201', db).status, 'CONFIRMING');
+
+      // Following tick re-broadcasts and settles to COMPLETED!
+      const recovered = await relayer.scanAndSettleBscDeposits({
+        overrideConfig: cfg,
+        overrideProvider: prov,
+        customDb: db,
+        overrideFindExistingDeliveryFn: async () => null,
+        overrideCheckSiriusTxFn: async () => ({ state: 'confirmed' }),
+        overrideDeliverSiriusFn: async () => ({ siriusTxHash: 'C1'.repeat(32), confirmed: true }),
+      });
+      assert.strictEqual(recovered.settled, 1);
+      assert.strictEqual(clobDb.getBridgeTransferById('IN:97:1602f94c:201', db).status, 'COMPLETED');
+
+      // (b) M-2: 30 QUORUM_SIGNED rows rotate cleanly via ORDER BY updated_at ASC + touchBridgeTransferUpdatedAt!
+      const baseTs = Date.now() - 60_000;
+      for (let i = 1; i <= 30; i += 1) {
+        clobDb.upsertBridgeTransfer(
+          {
+            transferId: `IN:97:1602f94c:${300 + i}`,
+            direction: 'BSC_TO_SIRIUS',
+            networkEnv: 'testnet2',
+            token: 'BNB',
+            amountAtomic: '10000',
+            amountWei: ethers.parseEther('0.01').toString(),
+            feeWei: '0',
+            netPayoutWei: ethers.parseEther('0.01').toString(),
+            sourceTxHash: '0x' + i.toString(16).padStart(64, '0'),
+            sourceBlock: 1000 + i,
+            confirmations: 25,
+            sourceAddress: SAMPLE_BSC_USER,
+            destAddress: VALID_TESTNET_SIRIUS,
+            status: 'QUORUM_SIGNED',
+            createdAt: baseTs + i,
+          },
+          db
+        );
+        db.prepare('UPDATE bridge_transfers SET updated_at = ? WHERE transfer_id = ?').run(
+          baseTs + i,
+          `IN:97:1602f94c:${300 + i}`
+        );
+      }
+      const win1 = clobDb.listBridgeTransfersByStatus(
+        { direction: 'BSC_TO_SIRIUS', status: 'QUORUM_SIGNED', networkEnv: 'testnet2', limit: 25 },
+        db
+      );
+      assert.strictEqual(win1.length, 25);
+      // Touch all 25 rows from window 1 (exactly as bridge_relayer does on skip) -> window 2 MUST include rows 26..30!
+      for (const r of win1) clobDb.touchBridgeTransferUpdatedAt(r.transfer_id, db);
+      const win2 = clobDb.listBridgeTransfersByStatus(
+        { direction: 'BSC_TO_SIRIUS', status: 'QUORUM_SIGNED', networkEnv: 'testnet2', limit: 25 },
+        db
+      );
+      const win2Ids = new Set(win2.map((r) => r.transfer_id));
+      for (let i = 26; i <= 30; i += 1) {
+        assert.ok(win2Ids.has(`IN:97:1602f94c:${300 + i}`), `Row #${i} must rotate into window 2!`);
+      }
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();

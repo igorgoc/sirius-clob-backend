@@ -1502,5 +1502,81 @@ async function testAsync(name, fn) {
     }
   });
 
+  await test('40. rc-2 Hunt #5 H-1, M-2, L-4: unverified RESERVE overlay blocked, UI fee capped at 10 XPX, fallback oracle never overrides live L1 mid', async () => {
+    // (a) Hunt #5 H-1: Unverified RESERVE payload from an attacker key MUST NOT hide Maker A's resting liquidity!
+    l1.clearAllMempoolTxs();
+    const attackerAcc = sdk.Account.generateNewAccount(168);
+    const makerPub = sdk.PublicAccount.createFromPublicKey(MAKER_A, 168);
+    const spoofTx = sdk.ExchangeOfferTransaction.create(
+      sdk.Deadline.create(2),
+      [
+        new sdk.ExchangeOffer(
+          new sdk.MosaicId(pairCfg.quoteMosaicId),
+          sdk.UInt64.fromUint(50_000),
+          sdk.UInt64.fromUint(10_000_000),
+          sdk.ExchangeOfferType.BUY_OFFER,
+          makerPub
+        ),
+      ],
+      168,
+      sdk.UInt64.fromUint(100_000)
+    );
+    const signedSpoof = attackerAcc.sign(spoofTx, config.GENERATION_HASH);
+    l1.registerPendingMempoolTx({
+      txHash: signedSpoof.hash,
+      cleanPayload: signedSpoof.payload,
+      pair: 'xpx_usdt',
+      verifiedUnconfirmed: false,
+    });
+    const afterSpoof = l1.applyMempoolOverlayToDepth(depth, pairCfg);
+    assert.strictEqual(afterSpoof.raw_asks[0].owner, MAKER_A, 'Unverified attacker RESERVE must NOT hide Maker A');
+    assert.strictEqual(afterSpoof.mempool_reserved_offers, 0, 'Unverified RESERVE must not count as reserved');
+    l1.clearAllMempoolTxs();
+
+    // (b) Hunt #5 L-4: Server UI fee capped at 10 XPX (10_000_000 atomic) to match wallet CLIENT_MAX_UI_FEE_ATOMIC
+    const hugeBook = {
+      raw_asks: [
+        {
+          owner: MAKER_A,
+          price_float: 0.005,
+          amountAtomic: '5000000000', // 5000 USDT
+          initialAmountAtomic: '5000000000',
+          initialCostAtomic: '1000000000000', // 1,000,000 XPX
+          remainingXpxAtomic: '1000000000000',
+        },
+      ],
+      raw_bids: [],
+    };
+    const hugePlan = l1.computeSweepPlan({
+      depthSnapshot: hugeBook,
+      pairCfg,
+      side: 'BUY',
+      orderType: 'MARKET',
+      baseAmountAtomic: 500_000_000_000n, // 500,000 XPX (0.1% = 500 XPX without cap!)
+      takerPublicKey: TAKER,
+      uiFeeBps: 10,
+      feeCollectorAddress: 'VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV',
+    });
+    assert.strictEqual(hugePlan.ok, true);
+    const uiFeeTx = hugePlan.txPlan.transactions.find((t) => t.kind === 'TRANSFER_UI_FEE');
+    assert.ok(uiFeeTx, 'Expected TRANSFER_UI_FEE descriptor');
+    assert.strictEqual(BigInt(uiFeeTx.amountAtomic), 10_000_000n, 'UI fee must cap at 10 XPX (10_000_000 atomic)');
+
+    // (c) Hunt #5 M-2: Stale/fallback PancakeSwap static price must NOT override live Sirius L1 midpoint!
+    const bft = require('../dashboard/bft_l1_services');
+    const oracleRes = await bft.getVerifiedBftOraclePrice('xpx_usdt', {
+      forceRefresh: true,
+      overrideSources: {
+        pancake: { priceUsdt: 0.00007597, priceBnb: 0.0000001389, isFallback: true, stale: true },
+        usdtDepth: { best_bid_float: 0.00020, best_ask_float: 0.00022, block_height: 999999 },
+        bnbDepth: { best_bid_float: 0.0000003, best_ask_float: 0.00000032, block_height: 999999 },
+      },
+    });
+    assert.ok(
+      Math.abs(oracleRes.markPrice - 0.00021) < 1e-6,
+      `Expected live L1 midpoint 0.00021 instead of stale static fallback 0.00007597, got ${oracleRes.markPrice}`
+    );
+  });
+
   console.log(`\n🎉 Native Sirius L1 Exchange Suite: ${passed} tests passed.\n`);
 })();

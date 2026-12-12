@@ -379,5 +379,64 @@ function makeSolvencyMockFetch({
   assert.strictEqual(rShadowDef.solvency.assets.BNB.deficitAtomic, '250000');
   assert.strictEqual(tgShadowDef.length, 1);
   assert.ok(tgShadowDef[0].text.includes('SHADOW SOLVENCY DEFICIT (testnet2)'));
-  console.log('  [PASS] 7. Testnet shadow solvency exercises deficit logic excluding faucet-minted baselines\n');
+  console.log('  [PASS] 7. Testnet shadow solvency exercises deficit logic excluding faucet-minted baselines');
+}
+
+// 8. Hunt #6 M-1 & M-2: Alert loudly on Sirius RPC outage (valid === null) AND detect KV scan gap!
+{
+  const tg8 = [];
+  const kvStore = new Map();
+  const mockKv = {
+    get: async (k) => kvStore.get(k) ?? null,
+    put: async (k, v) => { kvStore.set(k, v); },
+  };
+  // Seed lastVerifiedBlock 5000 blocks behind tip (0x10000 = 65536, stored = 60000 -> gap = 5536 > 1200!)
+  kvStore.set(`last_verified_block:testnet2:${env.BSC_VAULT_ADDRESS.toLowerCase()}`, '60000');
+
+  const unverifiedHash = '99'.repeat(32);
+  const wLog = makeWithdrawnLog(unverifiedHash, ethers.parseEther('0.1'), '0x' + 'aa'.repeat(32), 65000);
+
+  const mockFetch8 = async (url, opts) => {
+    const u = String(url);
+    if (u.includes('/api/clob/health')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, network: 'testnet2' }) };
+    }
+    if (u.includes('api.telegram.org')) {
+      tg8.push(JSON.parse(opts.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (u.includes('hc-ping.com')) return { ok: true, status: 200, text: async () => 'OK' };
+    if (u.includes('bsc-rpc.test')) {
+      const body = JSON.parse(opts.body);
+      if (body.method === 'eth_blockNumber') return { ok: true, status: 200, json: async () => ({ result: '0x10000' }) };
+      if (body.method === 'eth_getLogs') {
+        const topics = body.params?.[0]?.topics?.[0];
+        if (topics === TOPICS.WITHDRAWN && Number(BigInt(body.params[0].fromBlock)) <= 65000 && Number(BigInt(body.params[0].toBlock)) >= 65000) {
+          return { ok: true, status: 200, json: async () => ({ result: [wLog] }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ result: [] }) };
+      }
+    }
+    if (u.includes('sirius-rpc.test')) {
+      throw new Error('Sirius RPC unreachable outage');
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const r8 = await runWatchtowerCycle({ ...env, WATCHTOWER_KV: mockKv }, mockFetch8);
+  assert.strictEqual(r8.ok, true);
+  assert.ok(
+    r8.alerts.some((a) => a.type === 'scan_gap' && a.missedBlocks === 5536),
+    'Must alert on scan gap when lastVerifiedBlock lags > LOOKBACK_BLOCKS'
+  );
+  assert.ok(
+    r8.alerts.some((a) => a.type === 'unverifiable_withdrawal'),
+    'Must alert loudly when Sirius RPC outage makes withdrawal verification inconclusive (valid === null)'
+  );
+  assert.strictEqual(
+    kvStore.get(`last_verified_block:testnet2:${env.BSC_VAULT_ADDRESS.toLowerCase()}`),
+    '65536',
+    'Must persist latestBlock to WATCHTOWER_KV after scan'
+  );
+  console.log('  [PASS] 8. Hunt #6 M-1 & M-2: Watchtower alerts on Sirius RPC outage (valid===null) & KV scan gap\n');
 }

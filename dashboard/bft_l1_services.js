@@ -376,8 +376,10 @@ async function getVerifiedBftOraclePrice(rawPair = 'xpx_usdt', options = {}) {
     return null;
   };
 
-  const extXpxUsdt = pancake && Number.isFinite(Number(pancake.priceUsdt)) && Number(pancake.priceUsdt) > 0 ? Number(pancake.priceUsdt) : null;
-  const extXpxBnb = pancake && Number.isFinite(Number(pancake.priceBnb)) && Number(pancake.priceBnb) > 0 ? Number(pancake.priceBnb) : null;
+  // Hunt #5 M-2: Never let a stale/hardcoded fallback external price override a live Sirius L1 midpoint!
+  const pancakeIsLive = Boolean(pancake && !pancake.isFallback && !pancake.stale);
+  const extXpxUsdt = pancakeIsLive && Number.isFinite(Number(pancake.priceUsdt)) && Number(pancake.priceUsdt) > 0 ? Number(pancake.priceUsdt) : null;
+  const extXpxBnb = pancakeIsLive && Number.isFinite(Number(pancake.priceBnb)) && Number(pancake.priceBnb) > 0 ? Number(pancake.priceBnb) : null;
   const extBnbUsdt = extXpxUsdt && extXpxBnb ? extXpxUsdt / extXpxBnb : null;
 
   const l1XpxUsdt = computeDepthMid(usdtDepth);

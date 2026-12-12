@@ -587,6 +587,18 @@ async function scanAndSettleBscDeposits({
             continue;
           }
 
+          // Hunt #4 M-1: Before trusting a negative lookup to reset a QUORUM_SIGNED deposit,
+          // ensure we have a synced Sirius RPC height when running against real nodes.
+          const isSiriusNodeSyncedForReset = async () => {
+            if (overrideCheckSiriusTxFn) return true;
+            try {
+              const sel = await l1Client.selectBestSiriusNode({ force: false });
+              return Number(sel?.maxHeight || 0) > 0;
+            } catch (_) {
+              return false;
+            }
+          };
+
           // If a previously broadcast dest_tx_hash explicitly failed on-chain OR its short Catapult deadline
           // has cryptographically expired while still not_found on the synced node, safely clear dest_tx_hash
           // and revert QUORUM_SIGNED -> CONFIRMING so the next tick re-broadcasts with zero double-mint risk!
@@ -601,7 +613,7 @@ async function scanAndSettleBscDeposits({
             const ageMs = Math.max(0, nowMs - broadcastAt);
             const isDefinitivelyFailed = txCheck.state === 'failed';
             const isExpiredDropped = txCheck.state === 'not_found' && (nowMs >= deadlineAt || ageMs >= expiredRetryMs);
-            if (isDefinitivelyFailed || isExpiredDropped) {
+            if (isDefinitivelyFailed || (isExpiredDropped && (await isSiriusNodeSyncedForReset()))) {
               const reason = isDefinitivelyFailed
                 ? `Sirius tx ${existing.dest_tx_hash} failed (${txCheck.status || 'rejected'})`
                 : `Sirius tx ${existing.dest_tx_hash} unconfirmed/not_found past deadline (${Math.round(ageMs / 1000)}s)`;
@@ -621,9 +633,37 @@ async function scanAndSettleBscDeposits({
               relayerMetrics.lastError = `retrySiriusDelivery(${transferId}): ${reason}`;
               continue;
             }
+          } else if (!existing.dest_tx_hash) {
+            // Hunt #4 H-1: Crash or ambiguous throw between CAS -> QUORUM_SIGNED and persisting dest_tx_hash.
+            // Once past the grace window (expiredRetryMs) with findExistingFn === null on a synced node,
+            // safely release the NULL-hash claim back to CONFIRMING so the deposit is never permanently stranded.
+            const nullHashAgeMs = Math.max(0, Date.now() - Number(existing.created_at || existing.updated_at || 0));
+            if (nullHashAgeMs >= expiredRetryMs && (await isSiriusNodeSyncedForReset())) {
+              const released = clobDb.releaseBridgeTransferClaim(
+                { transferId, revertToStatus: 'CONFIRMING' },
+                customDb
+              );
+              if (released) {
+                console.warn(
+                  `[BridgeRelayer] ⚠️ Released stranded QUORUM_SIGNED (dest_tx_hash=NULL) deposit ${transferId} back to CONFIRMING after ${Math.round(nullHashAgeMs / 1000)}s`
+                );
+                bridgeAlerts
+                  .sendBridgeAlert(
+                    `Recovering Stranded Deposit (${cfg.networkEnv})`,
+                    `Deposit ${transferId} (${existing.token} atomic=${existing.amount_atomic}) was in QUORUM_SIGNED with dest_tx_hash=NULL for ${Math.round(nullHashAgeMs / 1000)}s and not found on Sirius. Released to CONFIRMING for retry.`,
+                    { key: `recover_null:${transferId}`, cooldownMs: 120_000 }
+                  )
+                  .catch(() => {});
+                depositRetryState.delete(transferId);
+                relayerMetrics.lastError = `recoverNullHashDeposit(${transferId}): released after ${Math.round(nullHashAgeMs / 1000)}s`;
+                continue;
+              }
+            }
           }
 
           // Row is already safely indexed in SQLite — do NOT freeze the BSC block cursor for other users.
+          // Touch updated_at so listBridgeTransfersByStatus (ORDER BY updated_at ASC LIMIT 25) rotates across all pending rows!
+          clobDb.touchBridgeTransferUpdatedAt(transferId, customDb);
           // Alert operator if an ambiguous QUORUM_SIGNED row remains unconfirmed past STUCK_DEPOSIT_ALERT_MS.
           const st = depositRetryState.get(transferId) || { attempts: 0, nextRetryAt: 0, firstStuckAt: Date.now() };
           if (!st.firstStuckAt) st.firstStuckAt = Date.now();
