@@ -106,9 +106,9 @@ function checkBridgeLimits(tokenSymbol, amount) {
   const currentRolling = clobDb.getBridgeRolling24hVolume(sym);
   const projected = currentRolling + numAmt;
   if (projected > dailyLimit) {
-    const errorMsg = `24-Hour Bridge Outflow Ceiling Exceeded for ${sym}: Requested ${numAmt} ${sym} would increase 24h total to ${projected.toFixed(2)} ${sym} (Daily Limit: ${dailyLimit.toFixed(2)} ${sym}). Bridge circuit breaker engaged.`;
-    clobApi.tripCircuitBreaker(errorMsg);
-    throw new Error(`Exchange Circuit Breaker TRIPPED: ${errorMsg}`);
+    // Hunt #10 M-3: Reject the legacy swap transfer ONLY — NEVER trip the global persisted DEX circuit breaker!
+    const errorMsg = `24-Hour Legacy Swap Ceiling Exceeded for ${sym}: Requested ${numAmt} ${sym} would increase 24h total to ${projected.toFixed(2)} ${sym} (Daily Limit: ${dailyLimit.toFixed(2)} ${sym}).`;
+    throw new Error(`Legacy Swap Limit Exceeded: ${errorMsg}`);
   }
 }
 

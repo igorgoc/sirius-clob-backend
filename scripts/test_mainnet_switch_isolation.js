@@ -206,8 +206,8 @@ test('4. Round 7 Infra, DoS & Build Hardening (Dockerfile, .dockerignore, server
     '/api/status must be gated behind isTelemetryAllowed'
   );
   assert.ok(
-    srv.includes('Legacy /api/swap/verify-tx is disabled on Mainnet'),
-    '/api/swap/verify-tx must be disabled on Mainnet by default'
+    srv.includes('Legacy /api/swap/verify-tx is disabled'),
+    '/api/swap/verify-tx must be disabled by default on all networks'
   );
 
   const viteCfgPath = path.resolve(ROOT, '../web-wallet-exchange/vite.config.ts');

@@ -39,7 +39,8 @@ const TX_TYPE = {
 
 const MAX_OFFER_DURATION_BLOCKS = 57600; // ~10 days at 15s/block on Mainnet & Testnet 2
 const DEFAULT_OFFER_DURATION_BLOCKS = 57600;
-const MAX_MATCHED_OFFERS_PER_TX = 255; // uint8_t OfferCount in Catapult C++
+// Hunt #10 L-2: Cap matched legs at 50 so maxFee (450k + 50*25k = 1.70 XPX) NEVER exceeds the wallet's 2.00 XPX hard cap!
+const MAX_MATCHED_OFFERS_PER_TX = 50;
 const BASE_DECIMALS = 6; // XPX has 6 decimals (1 XPX = 1,000,000 micro-XPX)
 const ONE_XPX_ATOMIC = 1_000_000n;
 const PRICE_TICK_SCALE = 1e8; // Compatible with existing CLOB depth ladder price_tick (10^8 scale)
@@ -116,7 +117,6 @@ const DIRECT_L1_MARKETS = ['xpx_usdt', 'xpx_bnb'];
 
 function sanitizePair(raw) {
   const s = String(raw || 'xpx_usdt').trim().toLowerCase().replace('/', '_');
-  if (s === 'usdt_bnb') return 'bnb_usdt';
   return SUPPORTED_PAIRS[s] ? s : 'xpx_usdt';
 }
 
@@ -912,6 +912,10 @@ function compute2HopSweepPlan({
   const limitPrice = limitPriceFloat !== null && Number(limitPriceFloat) > 0 && Number.isFinite(Number(limitPriceFloat))
     ? Number(limitPriceFloat)
     : null;
+  // Hunt #10 M-1: Require explicit limitPrice on 2-hop LIMIT orders just like direct pairs!
+  if (normType === 'LIMIT' && limitPrice === null) {
+    throw new Error('limitPrice is required for LIMIT orders');
+  }
   const warnings = [];
   let skippedSelfOffers = 0;
 
@@ -1398,10 +1402,20 @@ function compute2HopSweepPlan({
     ? hop1XpxReceived - hop2XpxSpent - appliedFeeXpxAtomic
     : 0n;
   const remainingBnbAtomic = targetBnbAtomic > totalBnbAtomic ? targetBnbAtomic - totalBnbAtomic : 0n;
+  // Hunt #10 M-1: Compute real priceImpactPct against synthetic 2-hop mid/top instead of hardcoded 0!
+  const synDepth = buildSynthetic2HopDepth(xpxUsdtDepth, xpxBnbDepth);
+  const refMid =
+    synDepth.best_bid_float && synDepth.best_ask_float
+      ? (synDepth.best_bid_float + synDepth.best_ask_float) / 2
+      : (normSide === 'BUY' ? synDepth.best_ask_float : synDepth.best_bid_float);
+  const priceImpactPct =
+    refMid && refMid > 0 && averageFillPrice !== null
+      ? Number((Math.abs((averageFillPrice - refMid) / refMid) * 100).toFixed(4))
+      : 0;
 
   if (remainingBnbAtomic > 0n) {
     warnings.push(
-      `Partial 2-hop fill: ${filledBnbFloat.toFixed(6)} BNB of ${(Number(targetBnbAtomic) / baseScale).toFixed(6)} BNB available across both books.`
+      `Partial 2-hop fill (IOC): ${filledBnbFloat.toFixed(6)} BNB of ${(Number(targetBnbAtomic) / baseScale).toFixed(6)} BNB available across both books.`
     );
   }
 
@@ -1413,7 +1427,8 @@ function compute2HopSweepPlan({
     pair: pairCfg.market,
     symbol: pairCfg.symbol,
     side: normSide,
-    orderType: normType,
+    // 2-hop orders are atomic immediate-or-cancel (cannot rest remainder on L1)
+    orderType: normType === 'LIMIT' ? 'IOC' : normType,
     existingOfferConflict: false,
     existingOfferOnSide: null,
     summary: {
@@ -1436,7 +1451,7 @@ function compute2HopSweepPlan({
       hop2MakerCount: hop2Legs.length,
       averageFillPrice,
       worstFillPrice: averageFillPrice,
-      priceImpactPct: 0,
+      priceImpactPct,
       estimatedMaxFeeAtomic: estimatedMaxFeeAtomic.toString(),
       estimatedMaxFeeXpx: Number(estimatedMaxFeeAtomic) / 1e6,
       estimatedMaxFeeWholeXpx: Math.ceil(Number(estimatedMaxFeeAtomic) / 1e6),
@@ -2434,6 +2449,19 @@ async function buildOrderQuote(params = {}) {
       throw new Error('baseAmountAtomic must be a positive integer string');
     }
     baseAmountAtomic = BigInt(String(params.baseAmountAtomic).trim());
+    if (baseAmountAtomic <= 0n) {
+      throw new Error('baseAmountAtomic must be positive');
+    }
+    // Hunt #10 M-2: Enforce the exact same whole-XPX floor (>= 1 XPX) on baseAmountAtomic so summary
+    // can NEVER diverge from txPlan by 10^6!
+    if (!pairCfg.is2Hop && pairCfg.baseSymbol === 'XPX') {
+      if (baseAmountAtomic < ONE_XPX_ATOMIC) {
+        throw new Error('Minimum order size on XPX pairs is 1 XPX (1000000 atomic units)');
+      }
+      if (baseAmountAtomic % ONE_XPX_ATOMIC !== 0n) {
+        baseAmountAtomic = roundUpWholeXpxAtomic(baseAmountAtomic);
+      }
+    }
   } else {
     const f = Number(params.baseAmount ?? params.amount);
     if (!(f > 0) || !Number.isFinite(f)) {
@@ -3052,20 +3080,30 @@ async function getL1TransactionStatus(txHashRaw, pair = null) {
   const confirmedHeight = statusObj && statusObj.height ? Number(u64DtoToBigInt(statusObj.height)) : null;
 
   if (group === 'confirmed' || group === 'failed') {
-    clearPendingMempoolTx(txHash);
-    if (pair) {
-      const p = sanitizePair(pair);
-      depthCache.delete(p);
-      tradesCache.delete(p);
-    } else {
-      depthCache.clear();
-      tradesCache.clear();
-    }
-    if (typeof onUpdateCallback === 'function') {
-      try {
-        const targetPair = pair ? sanitizePair(pair) : 'xpx_usdt';
-        onUpdateCallback(targetPair);
-      } catch (_) {}
+    // Hunt #10 L-4: Only clear pair-scoped caches & fire WS updates if this hash was ACTUALLY tracked
+    // in mempoolTxMap! Never wipe all caches globally for an arbitrary historical confirmed hash.
+    const trackedEntry = mempoolTxMap.get(txHash) || null;
+    const wasTracked = clearPendingMempoolTx(txHash);
+    if (wasTracked) {
+      const targetPairs = new Set();
+      if (trackedEntry && Array.isArray(trackedEntry.actions)) {
+        for (const act of trackedEntry.actions) {
+          for (const m of DIRECT_L1_MARKETS) {
+            if (act.mosaicId === SUPPORTED_PAIRS[m].quoteMosaicId) targetPairs.add(m);
+          }
+        }
+      }
+      if (targetPairs.size === 0 && pair) {
+        const sp = sanitizePair(pair);
+        if (DIRECT_L1_MARKETS.includes(sp)) targetPairs.add(sp);
+      }
+      for (const p of targetPairs) {
+        depthCache.delete(p);
+        tradesCache.delete(p);
+        if (typeof onUpdateCallback === 'function') {
+          try { onUpdateCallback(p); } catch (_) {}
+        }
+      }
     }
   }
 

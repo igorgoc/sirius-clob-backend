@@ -2917,5 +2917,194 @@ function createTempDb() {
     }
   });
 
+  // =========================================================================
+  // 36. rc-4 Hunt #10 M-6 (2-of-N signer RPC payload agreement & HTTPS-only),
+  //     Hunt #10 L-3 (aggregateHash parity), Hunt #9 L-2 (fail-closed marker),
+  //     and Hunt #9 M-1 (round-robin forwarder sweep & last_seen_at refresh)
+  // =========================================================================
+  await test('36. rc-4 Hunt #9 M-1/L-2 & Hunt #10 M-6/L-3: signer multi-RPC agreement + HTTPS-only, aggregateHash parity, marker fail-closed & forwarder rotation', async () => {
+    const signerDaemon = require('../dashboard/bsc_evm_signer_daemon');
+    const relayer = require('../dashboard/bridge_relayer');
+    const cleanHash = 'AB'.repeat(32);
+    const honestTx = {
+      meta: { hash: cleanHash, height: [1000, 0] },
+      transaction: {
+        type: 16724,
+        signer: '11'.repeat(32),
+        recipient: '98000000000000000000000000000000000000000000000000',
+        mosaics: [{ id: [0x7447b6f9, 0x3cc1d3ce], amount: [10_000, 0] }],
+        message: { type: 0, payload: Buffer.from(`BSC:${SAMPLE_BSC_USER}`, 'utf8').toString('hex') },
+      },
+    };
+    const lyingTx = {
+      ...honestTx,
+      transaction: {
+        ...honestTx.transaction,
+        mosaics: [{ id: [0x7447b6f9, 0x3cc1d3ce], amount: [99_999_999, 0] }], // inflated burn!
+      },
+    };
+
+    // (a) M-6: Plaintext non-loopback HTTP RPC URL MUST be refused!
+    let httpRefused = false;
+    try {
+      await signerDaemon.defaultFetchSiriusTxAndHeight('http://api-2.testnet2.xpxsirius.io:3000', cleanHash);
+    } catch (err) {
+      httpRefused = /Insecure non-HTTPS Sirius signer RPC URL refused/.test(err.message);
+    }
+    assert.strictEqual(httpRefused, true, 'Non-HTTPS external Sirius RPC URL must be rejected');
+
+    // (b) M-6: Conflicting payloads across 2 Sirius RPC endpoints MUST throw SIRIUS_RPC_PAYLOAD_MISMATCH!
+    let mismatchThrew = false;
+    try {
+      await signerDaemon.defaultFetchSiriusTxAndHeight(
+        ['https://node-a.sirius.test', 'https://node-b.sirius.test'],
+        cleanHash,
+        {
+          minAgreement: 2,
+          fetchFn: async (url) => {
+            if (url.includes('/chain/height')) return { ok: true, status: 200, json: async () => ({ height: [1050, 0] }) };
+            if (url.startsWith('https://node-a.sirius.test')) return { ok: true, status: 200, json: async () => honestTx };
+            return { ok: true, status: 200, json: async () => lyingTx };
+          },
+        }
+      );
+    } catch (err) {
+      mismatchThrew = /SIRIUS_RPC_PAYLOAD_MISMATCH/.test(err.message);
+    }
+    assert.strictEqual(mismatchThrew, true, 'Conflicting Sirius RPC burn payloads must fail closed');
+
+    // (c) M-6: Only 1/2 agreeing when minAgreement=2 MUST throw INSUFFICIENT_SIRIUS_RPC_AGREEMENT!
+    let insuffThrew = false;
+    try {
+      await signerDaemon.defaultFetchSiriusTxAndHeight(
+        ['https://node-a.sirius.test', 'https://node-b.sirius.test'],
+        cleanHash,
+        {
+          minAgreement: 2,
+          fetchFn: async (url) => {
+            if (url.startsWith('https://node-b.sirius.test')) return { ok: false, status: 503, json: async () => ({}) };
+            if (url.includes('/chain/height')) return { ok: true, status: 200, json: async () => ({ height: [1050, 0] }) };
+            return { ok: true, status: 200, json: async () => honestTx };
+          },
+        }
+      );
+    } catch (err) {
+      insuffThrew = /INSUFFICIENT_SIRIUS_RPC_AGREEMENT/.test(err.message);
+    }
+    assert.strictEqual(insuffThrew, true, '1/2 RPC agreement when minAgreement=2 must fail closed');
+
+    // (d) M-6: 2/3 identical payloads MUST succeed and return conservative min chainHeight!
+    const agreed = await signerDaemon.defaultFetchSiriusTxAndHeight(
+      ['https://node-a.sirius.test', 'https://node-b.sirius.test', 'https://node-c.sirius.test'],
+      cleanHash,
+      {
+        minAgreement: 2,
+        fetchFn: async (url) => {
+          if (url.startsWith('https://node-c.sirius.test')) return { ok: false, status: 503, json: async () => ({}) };
+          if (url.includes('/chain/height')) {
+            const h = url.startsWith('https://node-a') ? 1080 : 1050;
+            return { ok: true, status: 200, json: async () => ({ height: [h, 0] }) };
+          }
+          return { ok: true, status: 200, json: async () => honestTx };
+        },
+      }
+    );
+    assert.strictEqual(agreed.agreedNodes, 2);
+    assert.strictEqual(agreed.chainHeight, 1050, 'Must use conservative minimum chainHeight across agreeing nodes');
+
+    // (e) Hunt #10 L-3: bsc_bridge_quorum rejects meta.aggregateHash inner txs (parity with daemon!)
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-rc4-h9-'));
+    const db = clobDb.getDb(path.join(tmpDir, 'state.db'));
+    const origRecord = clobDb.recordSiriusDeliveryAttempt;
+    try {
+      const aggReject = await bridge.processSiriusWithdrawalTx(cleanHash, {
+        overrideConfig: baseCfg,
+        overrideSiriusTx: { ...honestTx, meta: { ...honestTx.meta, aggregateHash: 'CC'.repeat(32) } },
+        overrideChainHeight: 1100,
+        customDb: db,
+      });
+      assert.strictEqual(aggReject.ok, false);
+      assert.strictEqual(aggReject.code, 'AGGREGATE_INNER_TX_FORBIDDEN');
+
+      // (f) Hunt #9 L-2: Failed write-ahead marker (recordSiriusDeliveryAttempt returns false) MUST abort pre-broadcast!
+      const vaultAddr = '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3';
+      const cfg = { ...baseCfg, vaultAddress: vaultAddr };
+      const bscTx = '0x' + '88'.repeat(32);
+      const iface = new ethers.Interface(bridge.BRIDGE_ABI.vaultAbi);
+      const log = iface.encodeEventLog('Deposited', [
+        601n,
+        ethers.ZeroAddress,
+        SAMPLE_BSC_USER,
+        ethers.parseEther('0.012'),
+        12_000n,
+        VALID_TESTNET_SIRIUS,
+      ]);
+      const prov = {
+        getBlockNumber: async () => 1000,
+        getBlock: async () => ({ number: 980 }),
+        getTransactionReceipt: async () => ({
+          status: 1,
+          blockNumber: 950,
+          hash: bscTx,
+          logs: [{ address: vaultAddr, topics: log.topics, data: log.data }],
+        }),
+        getLogs: async () => [
+          {
+            address: vaultAddr,
+            transactionHash: bscTx,
+            blockNumber: 950,
+            blockHash: '0x' + '89'.repeat(32),
+            transactionIndex: 0,
+            index: 0,
+            removed: false,
+            topics: log.topics,
+            data: log.data,
+          },
+        ],
+        call: async () => '0x',
+      };
+      prov.provider = prov;
+
+      clobDb.recordSiriusDeliveryAttempt = () => false;
+      let deliverCalled = 0;
+      await relayer.scanAndSettleBscDeposits({
+        overrideConfig: cfg,
+        overrideProvider: prov,
+        customDb: db,
+        overrideFindExistingDeliveryFn: async () => null,
+        overrideDeliverSiriusFn: async () => {
+          deliverCalled += 1;
+          return { siriusTxHash: 'DD'.repeat(32), confirmed: true };
+        },
+      });
+      assert.strictEqual(deliverCalled, 0, 'Hunt #9 L-2: Must NOT call deliverFn when write-ahead marker fails');
+      assert.strictEqual(
+        clobDb.getBridgeTransferById('IN:97:1602f94c:601', db).status,
+        'CONFIRMING',
+        'Pre-broadcast marker failure must release claim cleanly back to CONFIRMING'
+      );
+
+      // (g) Hunt #9 M-1: Round-robin forwarder sweep touches last_checked_at so 500 rows rotate cleanly without starving older rows!
+      for (let i = 0; i < 6; i += 1) {
+        clobDb.registerWatchedBridgeForwarder(
+          { siriusAddress: `VROTATE${String(i).padStart(33, '0')}`, forwarderAddress: `0x${(i + 1).toString(16).padStart(40, '3')}`, networkEnv: 'testnet2' },
+          db
+        );
+      }
+      const batch1 = clobDb.listWatchedBridgeForwarders('testnet2', 3, db);
+      assert.strictEqual(batch1.length, 3);
+      clobDb.touchWatchedForwardersChecked(batch1.map((r) => r.sirius_address), db);
+      const batch2 = clobDb.listWatchedBridgeForwarders('testnet2', 3, db);
+      const b1Set = new Set(batch1.map((r) => r.sirius_address));
+      for (const r of batch2) {
+        assert.ok(!b1Set.has(r.sirius_address), `Batch 2 must cover remaining unchecked forwarders (${r.sirius_address})`);
+      }
+    } finally {
+      clobDb.recordSiriusDeliveryAttempt = origRecord;
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();

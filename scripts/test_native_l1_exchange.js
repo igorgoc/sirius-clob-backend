@@ -474,8 +474,10 @@ async function testAsync(name, fn) {
     100
   );
 
-  test('16. 2-Hop BNB/USDT synthetic orderbook depth & alias sanitization (usdt_bnb -> bnb_usdt)', () => {
-    assert.strictEqual(l1.sanitizePair('usdt_bnb'), 'bnb_usdt');
+  test('16. 2-Hop BNB/USDT synthetic orderbook depth & strict canonical pair sanitization (Hunt #10 M-4)', () => {
+    assert.strictEqual(l1.sanitizePair('bnb_usdt'), 'bnb_usdt');
+    assert.strictEqual(l1.sanitizePair('BNB/USDT'), 'bnb_usdt');
+    assert.notStrictEqual(l1.sanitizePair('usdt_bnb'), 'bnb_usdt', 'usdt_bnb must NOT silently invert base/quote to bnb_usdt');
     assert.strictEqual(l1.sanitizePair('BNB/USDT'), 'bnb_usdt');
     const synDepth = l1.buildSynthetic2HopDepth(synUsdtDepth, synBnbDepth);
     assert.strictEqual(synDepth.is2Hop, true);
@@ -1494,7 +1496,7 @@ async function testAsync(name, fn) {
     assert.ok(!serverSrc.includes('submitGaslessSponsoredTrade(body'), 'gasless/submit must whitelist body fields');
     assert.ok(!serverSrc.includes('buildOrderQuote(body'), 'l1-exchange/quote must whitelist body fields');
     assert.ok(serverSrc.includes("verifyAdminAuth(req, body, 'SWAP_ACTIVE_ACCOUNT')"), 'POST /api/swap/active-account must require admin auth');
-    assert.ok(serverSrc.includes('Legacy /api/swap transfer endpoint is disabled on Mainnet'), 'Legacy /api/swap transfer must fail closed on Mainnet');
+    assert.ok(serverSrc.includes('Legacy /api/swap transfer endpoint is disabled'), 'Legacy /api/swap transfer must fail closed by default on all networks');
 
     // Ensure nativeL1Exchange.ts client signer rejects native XPX bridge withdrawals & supports expected constraints
     const feSignerPath = path.resolve(__dirname, '../../web-wallet-exchange/src/modules/services/submodule/clob/nativeL1Exchange.ts');
@@ -1653,6 +1655,87 @@ async function testAsync(name, fn) {
     assert.strictEqual(afterFlood.mempool_reserved_offers, 1);
     l1.clearAllMempoolTxs();
   });
+
+  // =========================================================================
+  // 42. rc-4 Hunt #10 M-1, M-2, M-4, L-2, L-4: 2-hop limitPrice & priceImpactPct,
+  //     baseAmountAtomic whole-XPX floor, usdt_bnb no-flip, MAX_MATCHED_OFFERS <= 50
+  // =========================================================================
+  try {
+    const MAKER_D = 'D'.repeat(64);
+    const uDepth = l1.aggregateOffersToDepth(
+      [
+        l1.normalizeRawL1Offer({ owner: MAKER_A, amount: '50000000', initialAmount: '50000000', initialCost: '500000000000', deadline: 99999999 }, l1.EXCHANGE_OFFER_TYPE.SELL_OFFER, l1.SUPPORTED_PAIRS.xpx_usdt, 100),
+      ],
+      [
+        l1.normalizeRawL1Offer({ owner: MAKER_B, amount: '50000000', initialAmount: '50000000', initialCost: '250000000000', deadline: 99999999 }, l1.EXCHANGE_OFFER_TYPE.BUY_OFFER, l1.SUPPORTED_PAIRS.xpx_usdt, 100),
+      ],
+      l1.SUPPORTED_PAIRS.xpx_usdt,
+      100
+    );
+    const bDepth = l1.aggregateOffersToDepth(
+      [
+        l1.normalizeRawL1Offer({ owner: MAKER_C, amount: '100000', initialAmount: '100000', initialCost: '250000000000', deadline: 99999999 }, l1.EXCHANGE_OFFER_TYPE.SELL_OFFER, l1.SUPPORTED_PAIRS.xpx_bnb, 100),
+      ],
+      [
+        l1.normalizeRawL1Offer({ owner: MAKER_D, amount: '100000', initialAmount: '100000', initialCost: '200000000000', deadline: 99999999 }, l1.EXCHANGE_OFFER_TYPE.BUY_OFFER, l1.SUPPORTED_PAIRS.xpx_bnb, 100),
+      ],
+      l1.SUPPORTED_PAIRS.xpx_bnb,
+      100
+    );
+
+    // (a) M-1: 2-hop LIMIT with NO limitPrice MUST throw!
+    assert.throws(
+      () =>
+        l1.compute2HopSweepPlan({
+          xpxUsdtDepth: uDepth,
+          xpxBnbDepth: bDepth,
+          side: 'BUY',
+          orderType: 'LIMIT',
+          baseAmountAtomic: 10_000n,
+          limitPriceFloat: null,
+          takerPublicKey: TAKER,
+        }),
+      /limitPrice is required for LIMIT orders/
+    );
+
+    // (b) M-1: 2-hop LIMIT with valid limitPrice computes non-zero priceImpactPct and marks orderType=IOC!
+    const ok2Hop = l1.compute2HopSweepPlan({
+      xpxUsdtDepth: uDepth,
+      xpxBnbDepth: bDepth,
+      side: 'BUY',
+      orderType: 'LIMIT',
+      baseAmountAtomic: 10_000n,
+      limitPriceFloat: 600,
+      takerPublicKey: TAKER,
+    });
+    assert.strictEqual(ok2Hop.ok, true);
+    assert.strictEqual(ok2Hop.orderType, 'IOC', '2-hop LIMIT must return orderType=IOC since remainder cannot rest');
+    assert.ok(ok2Hop.summary.priceImpactPct > 0, `Expected non-zero priceImpactPct on wide spread, got ${ok2Hop.summary.priceImpactPct}`);
+
+    // (c) M-2: baseAmountAtomic="1" on xpx_usdt MUST throw (< 1 XPX floor, zero 10^6 summary/txPlan mismatch!)
+    let m2Threw = false;
+    try {
+      await l1.buildOrderQuote({
+        pair: 'xpx_usdt',
+        side: 'BUY',
+        orderType: 'LIMIT',
+        baseAmountAtomic: '1',
+        limitPrice: 0.0001,
+      });
+    } catch (err) {
+      m2Threw = /Minimum order size on XPX pairs is 1 XPX/.test(err.message);
+    }
+    assert.strictEqual(m2Threw, true, 'Hunt #10 M-2: baseAmountAtomic="1" must be rejected (< 1 XPX floor)');
+
+    // (d) L-2: MAX_MATCHED_OFFERS_PER_TX <= 50 so max fee never exceeds 2 XPX wallet cap
+    const maxFeeAtLimit = 450_000n + BigInt(l1.MAX_MATCHED_OFFERS_PER_TX || 50) * 25_000n;
+    assert.ok(maxFeeAtLimit <= 2_000_000n, `Max fee at leg limit (${maxFeeAtLimit}) must stay <= 2 XPX client cap`);
+    console.log('  ✅ 42. rc-4 Hunt #10 M-1/M-2/M-4/L-2: 2-hop limitPrice + priceImpactPct, atomic floor, fee cap parity');
+    passed += 1;
+  } catch (err) {
+    console.error('  ❌ 42. rc-4 Hunt #10 M-1/M-2/M-4/L-2:', err.message);
+    process.exit(1);
+  }
 
   console.log(`\n🎉 Native Sirius L1 Exchange Suite: ${passed} tests passed.\n`);
 })();

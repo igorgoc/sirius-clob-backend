@@ -1375,6 +1375,10 @@ async function _processSiriusWithdrawalTxInner(
   if (!tx || !meta) {
     return { ok: false, code: 'TX_NOT_FOUND', error: 'Sirius transaction not found on-chain' };
   }
+  // Hunt #10 L-3: Parity with bsc_evm_signer_daemon — reject embedded aggregate inner txs!
+  if (meta.aggregateHash) {
+    return { ok: false, code: 'AGGREGATE_INNER_TX_FORBIDDEN', error: 'Embedded aggregate inner transactions are not valid standalone bridge burns' };
+  }
   const metaHash = String(meta.hash || '').trim().toUpperCase();
   if (metaHash && metaHash !== cleanHash) {
     return { ok: false, code: 'TX_HASH_MISMATCH', error: `Transaction hash mismatch: expected ${cleanHash}, got ${metaHash}` };
