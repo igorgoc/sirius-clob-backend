@@ -557,7 +557,7 @@ async function broadcastVaultTransfer(
   mosaicIdHex,
   amountAtomic,
   messageStr = 'CLOB Withdrawal',
-  { deadlineMinutes = null } = {}
+  { deadlineMinutes = null, onBeforeBroadcast = null } = {}
 ) {
   // Always select the highest-height synced Sirius node right before broadcasting a bridge/vault transfer!
   if (CANDIDATE_NODE_URLS.length > 1) {
@@ -611,6 +611,12 @@ async function broadcastVaultTransfer(
     ? vaultAccount.preV2Sign(transferTx, config.GENERATION_HASH)
     : vaultAccount.sign(transferTx, config.GENERATION_HASH);
 
+  const broadcastAt = Date.now();
+  const deadlineMs = broadcastAt + (useMinutes ? Math.round(Number(deadlineMinutes)) * 60_000 : 2 * 60 * 60_000);
+  if (typeof onBeforeBroadcast === 'function') {
+    await onBeforeBroadcast({ txHash: signedTx.hash, broadcastAt, deadlineMs });
+  }
+
   const { response: res, nodeUrl } = await announceSignedTransaction(signedTx);
 
   const accepted = await verifyTransactionAccepted(signedTx.hash);
@@ -621,7 +627,7 @@ async function broadcastVaultTransfer(
     status: res.message,
     endpoint: nodeUrl,
     acceptedGroup: accepted && accepted.group ? accepted.group : 'announced',
-    deadlineMs: Date.now() + (useMinutes ? Math.round(Number(deadlineMinutes)) * 60_000 : 2 * 60 * 60_000),
+    deadlineMs,
   };
 }
 

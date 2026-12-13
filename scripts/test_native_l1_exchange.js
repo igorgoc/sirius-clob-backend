@@ -329,6 +329,7 @@ async function testAsync(name, fn) {
     l1.registerPendingMempoolTx({
       txHash: '1'.repeat(64),
       pair: 'xpx_usdt',
+      verifiedUnconfirmed: true,
       actionsOverride: [
         {
           kind: 'RESERVE',
@@ -368,6 +369,7 @@ async function testAsync(name, fn) {
     l1.registerPendingMempoolTx({
       txHash: '2'.repeat(64),
       pair: 'xpx_usdt',
+      verifiedUnconfirmed: true,
       actionsOverride: [
         {
           kind: 'ADD',
@@ -932,6 +934,7 @@ async function testAsync(name, fn) {
     l1.registerPendingMempoolTx({
       txHash: 'A'.repeat(64),
       pair: 'xpx_usdt',
+      verifiedUnconfirmed: true,
       actionsOverride: [{
         kind: 'RESERVE',
         ownerPublicKey: MAKER_A,
@@ -1576,6 +1579,79 @@ async function testAsync(name, fn) {
       Math.abs(oracleRes.markPrice - 0.00021) < 1e-6,
       `Expected live L1 midpoint 0.00021 instead of stale static fallback 0.00007597, got ${oracleRes.markPrice}`
     );
+  });
+
+  // =========================================================================
+  // 41. rc-3 Hunt #7 M-1, M-2, L-1: Unverified ADD blocked, verified RESERVE
+  //     immune to 400-entry unverified flood, verifiedUnconfirmed defaults false
+  // =========================================================================
+  test('41. rc-3 Hunt #7 M-1/M-2/L-1: ungated ADD blocked, unverified flood never evicts verified RESERVE, default false', () => {
+    l1.clearAllMempoolTxs();
+    const SPOOF_MAKER = 'F'.repeat(64);
+    const baseDepth = l1.aggregateOffersToDepth([], [
+      l1.normalizeRawL1Offer({
+        owner: MAKER_A,
+        amount: '50000',
+        initialAmount: '50000',
+        initialCost: '10000000',
+        deadline: 99999999,
+      }, l1.EXCHANGE_OFFER_TYPE.BUY_OFFER, pairCfg, 100),
+    ], pairCfg, 100);
+
+    // (a) M-1 + L-1: Registering ADD with actionsOverride and NO verifiedUnconfirmed MUST default to false & inject ZERO phantom depth!
+    l1.registerPendingMempoolTx({
+      txHash: '9'.repeat(64),
+      pair: 'xpx_usdt',
+      actionsOverride: [{
+        kind: 'ADD',
+        ownerPublicKey: SPOOF_MAKER,
+        mosaicId: pairCfg.quoteMosaicId,
+        catapultType: l1.EXCHANGE_OFFER_TYPE.BUY_OFFER,
+        mosaicAmountAtomic: '500000000000',
+        costXpxAtomic: '1000000000000',
+        durationBlocks: 500,
+      }],
+    });
+    const afterSpoofAdd = l1.applyMempoolOverlayToDepth(baseDepth, pairCfg);
+    assert.strictEqual(afterSpoofAdd.asks.length, 1, 'Unverified ADD must NOT paint phantom depth levels on public book');
+    assert.strictEqual(afterSpoofAdd.asks[0].pending_count, 0, 'Confirmed ask level must remain clean');
+
+    // (b) M-2: Register 1 legitimate verified RESERVE, then flood 400 distinct unverified entries -> legit RESERVE MUST survive!
+    l1.clearAllMempoolTxs();
+    l1.registerPendingMempoolTx({
+      txHash: '7'.repeat(64),
+      pair: 'xpx_usdt',
+      verifiedUnconfirmed: true,
+      actionsOverride: [{
+        kind: 'RESERVE',
+        ownerPublicKey: MAKER_A,
+        mosaicId: pairCfg.quoteMosaicId,
+        catapultType: l1.EXCHANGE_OFFER_TYPE.BUY_OFFER,
+        mosaicAmountAtomic: '50000',
+        costXpxAtomic: '10000000',
+      }],
+    });
+    for (let i = 0; i < 400; i += 1) {
+      const h = (i + 1).toString(16).padStart(64, 'a');
+      const k = (i + 1).toString(16).padStart(64, 'b');
+      l1.registerPendingMempoolTx({
+        txHash: h,
+        pair: 'xpx_usdt',
+        verifiedUnconfirmed: false,
+        actionsOverride: [{
+          kind: 'ADD',
+          ownerPublicKey: k,
+          mosaicId: pairCfg.quoteMosaicId,
+          catapultType: l1.EXCHANGE_OFFER_TYPE.BUY_OFFER,
+          mosaicAmountAtomic: '10000',
+          costXpxAtomic: '1000000',
+        }],
+      });
+    }
+    const afterFlood = l1.applyMempoolOverlayToDepth(baseDepth, pairCfg);
+    assert.strictEqual(afterFlood.raw_asks.length, 0, 'Legitimate verified RESERVE must survive 400-entry unverified junk flood!');
+    assert.strictEqual(afterFlood.mempool_reserved_offers, 1);
+    l1.clearAllMempoolTxs();
   });
 
   console.log(`\n🎉 Native Sirius L1 Exchange Suite: ${passed} tests passed.\n`);

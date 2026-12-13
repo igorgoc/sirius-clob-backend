@@ -276,7 +276,23 @@ async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn 
     tok.siriusMosaicId,
     amountAtomic,
     memo,
-    { deadlineMinutes: SIRIUS_DEPOSIT_DEADLINE_MINUTES }
+    {
+      deadlineMinutes: SIRIUS_DEPOSIT_DEADLINE_MINUTES,
+      // Hunt #7 H-1: Write deterministically pre-signed txHash & deadline to SQLite BEFORE PUT /transactions!
+      onBeforeBroadcast: ({ txHash, broadcastAt, deadlineMs }) => {
+        if (typeof clobDb.recordSiriusDeliveryAttempt === 'function') {
+          clobDb.recordSiriusDeliveryAttempt(
+            {
+              transferId: transfer.transfer_id,
+              destTxHash: txHash,
+              broadcastAttemptedAt: broadcastAt,
+              deadlineAt: deadlineMs,
+            },
+            customDb
+          );
+        }
+      },
+    }
   );
   if (!res || !res.txHash) {
     throw new Error('Sirius node did not return txHash for deposit delivery');
@@ -293,7 +309,8 @@ async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn 
  * `BRIDGE:IN:<transferId>` was already delivered to `destAddress` by our bridge delivery account
  * with the exact mosaicId and >= expectedAmountAtomic (blocks 0-mosaic memo-spoofing griefing).
  */
-async function findExistingSiriusDepositDelivery(
+async function findSiriusDepositInGroup(
+  group,
   destAddress,
   transferId,
   { expectedSenderPubKey = null, expectedMosaicId = null, expectedAmountAtomic = null } = {}
@@ -307,7 +324,7 @@ async function findExistingSiriusDepositDelivery(
   try {
     const resp = await l1Client.withNodeFailover(async (_, nodeUrl) => {
       return await l1Client.fetchJson(
-        `${nodeUrl}/transactions/confirmed?recipientAddress=${cleanAddr}&type[]=16724&pageSize=50&order=desc`,
+        `${nodeUrl}/transactions/${group}?recipientAddress=${cleanAddr}&type[]=16724&pageSize=50&order=desc`,
         5000
       );
     });
@@ -349,6 +366,14 @@ async function findExistingSiriusDepositDelivery(
   return null;
 }
 
+async function findExistingSiriusDepositDelivery(destAddress, transferId, opts = {}) {
+  return await findSiriusDepositInGroup('confirmed', destAddress, transferId, opts);
+}
+
+async function findUnconfirmedSiriusDepositDelivery(destAddress, transferId, opts = {}) {
+  return await findSiriusDepositInGroup('unconfirmed', destAddress, transferId, opts);
+}
+
 /**
  * Compute the highest BSC block safe to settle:
  *   min(latestBlock - minConfirmations + 1, finalizedBlockNumber)
@@ -382,6 +407,7 @@ async function scanAndSettleBscDeposits({
   overrideProvider = null,
   overrideDeliverSiriusFn = null,
   overrideFindExistingDeliveryFn = null,
+  overrideFindUnconfirmedDeliveryFn = null,
   overrideCheckSiriusTxFn = null,
   overrideVerifySiriusTipFreshnessFn = null,
   overrideExpiredRetryMs = null,
@@ -469,6 +495,9 @@ async function scanAndSettleBscDeposits({
 
   const deliverFn = overrideDeliverSiriusFn || defaultDeliverSiriusDeposit;
   const findExistingFn = overrideFindExistingDeliveryFn || findExistingSiriusDepositDelivery;
+  const findUnconfirmedFn =
+    overrideFindUnconfirmedDeliveryFn ||
+    (overrideFindExistingDeliveryFn ? async () => null : findUnconfirmedSiriusDepositDelivery);
   const checkSiriusTxFn = overrideCheckSiriusTxFn || l1Client.checkSiriusTxStatus;
   const expiredRetryMs =
     overrideExpiredRetryMs !== null && overrideExpiredRetryMs !== undefined
@@ -645,36 +674,54 @@ async function scanAndSettleBscDeposits({
               continue;
             }
           } else if (!existing.dest_tx_hash) {
-            // Hunt #4 H-1: Crash or ambiguous throw between CAS -> QUORUM_SIGNED and persisting dest_tx_hash.
-            // Once past the grace window (expiredRetryMs) with findExistingFn === null on a synced node,
-            // safely release the NULL-hash claim back to CONFIRMING so the deposit is never permanently stranded.
-            const nullHashAgeMs = Math.max(0, Date.now() - Number(existing.created_at || existing.updated_at || 0));
-            if (nullHashAgeMs >= expiredRetryMs && (await isSiriusNodeSyncedForReset())) {
-              const released = clobDb.releaseBridgeTransferClaim(
-                { transferId, revertToStatus: 'CONFIRMING' },
-                customDb
-              );
-              if (released) {
-                console.warn(
-                  `[BridgeRelayer] ⚠️ Released stranded QUORUM_SIGNED (dest_tx_hash=NULL) deposit ${transferId} back to CONFIRMING after ${Math.round(nullHashAgeMs / 1000)}s`
+            // Hunt #7 H-1 (strict zero-double-delivery): Measure release strictly from the write-ahead
+            // siriusDeadlineAt / siriusBroadcastAttemptedAt (or updated_at for legacy rows — NEVER created_at!),
+            // verify the transfer is NOT pending in /transactions/unconfirmed, AND confirm fresh Sirius tip!
+            let attemptMeta = null;
+            if (existing.proof_json) {
+              try { attemptMeta = JSON.parse(existing.proof_json); } catch (_) {}
+            }
+            const attemptAt = Number(
+              attemptMeta?.siriusBroadcastAttemptedAt ||
+              attemptMeta?.siriusBroadcastAt ||
+              Math.max(Number(existing.updated_at || 0), Number(existing.created_at || 0))
+            );
+            const safeDeadlineAt = Number(attemptMeta?.siriusDeadlineAt || (attemptAt + expiredRetryMs));
+            const nowMs = Date.now();
+            const elapsedFromAttemptMs = Math.max(0, nowMs - attemptAt);
+            if (nowMs >= safeDeadlineAt && elapsedFromAttemptMs >= expiredRetryMs) {
+              const pendingUnconfirmed = await findUnconfirmedFn(existing.dest_address, existing.transfer_id, {
+                expectedSenderPubKey,
+                expectedMosaicId: tokMeta ? tokMeta.siriusMosaicId : null,
+                expectedAmountAtomic: existing.amount_atomic,
+              });
+              if (!pendingUnconfirmed && (await isSiriusNodeSyncedForReset())) {
+                const released = clobDb.releaseBridgeTransferClaim(
+                  { transferId, revertToStatus: 'CONFIRMING' },
+                  customDb
                 );
-                bridgeAlerts
-                  .sendBridgeAlert(
-                    `Recovering Stranded Deposit (${cfg.networkEnv})`,
-                    `Deposit ${transferId} (${existing.token} atomic=${existing.amount_atomic}) was in QUORUM_SIGNED with dest_tx_hash=NULL for ${Math.round(nullHashAgeMs / 1000)}s and not found on Sirius. Released to CONFIRMING for retry.`,
-                    { key: `recover_null:${transferId}`, cooldownMs: 120_000 }
-                  )
-                  .catch(() => {});
-                depositRetryState.delete(transferId);
-                relayerMetrics.lastError = `recoverNullHashDeposit(${transferId}): released after ${Math.round(nullHashAgeMs / 1000)}s`;
-                continue;
+                if (released) {
+                  console.warn(
+                    `[BridgeRelayer] ⚠️ Released stranded QUORUM_SIGNED (dest_tx_hash=NULL) deposit ${transferId} back to CONFIRMING after ${Math.round(elapsedFromAttemptMs / 1000)}s post-attempt`
+                  );
+                  bridgeAlerts
+                    .sendBridgeAlert(
+                      `Recovering Stranded Deposit (${cfg.networkEnv})`,
+                      `Deposit ${transferId} (${existing.token} atomic=${existing.amount_atomic}) was in QUORUM_SIGNED with dest_tx_hash=NULL past deadline (${Math.round(elapsedFromAttemptMs / 1000)}s post-attempt) and not found in Sirius confirmed/unconfirmed. Released to CONFIRMING for retry.`,
+                      { key: `recover_null:${transferId}`, cooldownMs: 120_000 }
+                    )
+                    .catch(() => {});
+                  depositRetryState.delete(transferId);
+                  relayerMetrics.lastError = `recoverNullHashDeposit(${transferId}): released after ${Math.round(elapsedFromAttemptMs / 1000)}s`;
+                  continue;
+                }
               }
             }
           }
 
           // Row is already safely indexed in SQLite — do NOT freeze the BSC block cursor for other users.
-          // Touch updated_at so listBridgeTransfersByStatus (ORDER BY updated_at ASC LIMIT 25) rotates across all pending rows!
-          clobDb.touchBridgeTransferUpdatedAt(transferId, customDb);
+          // Hunt #7 M-5: Touch dedicated last_examined_at so queue rotates without clobbering updated_at!
+          clobDb.touchBridgeTransferExaminedAt(transferId, customDb);
           // Alert operator if an ambiguous QUORUM_SIGNED row remains unconfirmed past STUCK_DEPOSIT_ALERT_MS.
           const st = depositRetryState.get(transferId) || { attempts: 0, nextRetryAt: 0, firstStuckAt: Date.now() };
           if (!st.firstStuckAt) st.firstStuckAt = Date.now();
@@ -706,6 +753,19 @@ async function scanAndSettleBscDeposits({
         if (!claimed) {
           continue;
         }
+
+        // Phase 1b (Hunt #7 H-1 write-ahead marker BEFORE broadcast): persist siriusBroadcastAttemptedAt &
+        // siriusDeadlineAt BEFORE calling deliverFn so an ambiguous timeout/crash/SQLITE_BUSY can NEVER
+        // release the claim before the original Catapult tx deadline cryptographically expires!
+        const attemptStartMs = Date.now();
+        clobDb.recordSiriusDeliveryAttempt(
+          {
+            transferId,
+            broadcastAttemptedAt: attemptStartMs,
+            deadlineAt: attemptStartMs + expiredRetryMs,
+          },
+          customDb
+        );
 
         // Phase 2: Deliver exact 6-decimal atomic units on Sirius L1
         const delivery = await deliverFn({ cfg, transfer: existing, customDb });

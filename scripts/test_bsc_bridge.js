@@ -2478,11 +2478,18 @@ function createTempDb() {
       assert.strictEqual(stranded.status, 'QUORUM_SIGNED');
       assert.strictEqual(stranded.dest_tx_hash, null);
 
-      // Age created_at past the 6-minute grace window
+      // Age broadcast attempt & deadline past the 6-minute grace window
       const oldTs = Date.now() - 10 * 60 * 1000;
-      db.prepare('UPDATE bridge_transfers SET created_at = ?, updated_at = ? WHERE transfer_id = ?').run(
+      const expiredProof = JSON.stringify({
+        siriusBroadcastAt: oldTs,
+        siriusBroadcastAttemptedAt: oldTs,
+        siriusDeadlineAt: oldTs + 6 * 60 * 1000,
+        preBroadcastWritten: true,
+      });
+      db.prepare('UPDATE bridge_transfers SET created_at = ?, updated_at = ?, proof_json = ? WHERE transfer_id = ?').run(
         oldTs,
         oldTs,
+        expiredProof,
         'IN:97:1602f94c:201'
       );
 
@@ -2738,6 +2745,175 @@ function createTempDb() {
       assert.strictEqual(fs.existsSync(path.join(emptyCluster, 'missing_vault.json')), false, 'No vault_account.json file should be created');
     } finally {
       fs.rmSync(emptyCluster, { recursive: true, force: true });
+    }
+  });
+
+  // =========================================================================
+  // 35. rc-3 Hunt #7 H-1 (zero double-delivery on NULL-hash + write-ahead
+  //     marker + unconfirmed check), Hunt #7 M-5 (updated_at preserved),
+  //     and Hunt #8 M-2 (bounded bridge_watched_forwarders cap)
+  // =========================================================================
+  await test('35. rc-3 Hunt #7 H-1/M-5 & Hunt #8 M-2: write-ahead broadcast guard prevents NULL-hash double-delivery, updated_at preserved, forwarders capped', async () => {
+    const relayer = require('../dashboard/bridge_relayer');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-rc3-h7h8-'));
+    const db = clobDb.getDb(path.join(tmpDir, 'state.db'));
+    try {
+      const vaultAddr = '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3';
+      const cfg = { ...baseCfg, vaultAddress: vaultAddr };
+      const bscTx = '0x' + '77'.repeat(32);
+      const iface = new ethers.Interface(bridge.BRIDGE_ABI.vaultAbi);
+      const log = iface.encodeEventLog('Deposited', [
+        501n,
+        ethers.ZeroAddress,
+        SAMPLE_BSC_USER,
+        ethers.parseEther('0.012'),
+        12_000n,
+        VALID_TESTNET_SIRIUS,
+      ]);
+      const prov = {
+        getBlockNumber: async () => 1000,
+        getBlock: async () => ({ number: 980 }),
+        getTransactionReceipt: async () => ({
+          status: 1,
+          blockNumber: 950,
+          hash: bscTx,
+          logs: [{ address: vaultAddr, topics: log.topics, data: log.data }],
+        }),
+        getLogs: async () => [
+          {
+            address: vaultAddr,
+            transactionHash: bscTx,
+            blockNumber: 950,
+            blockHash: '0x' + '78'.repeat(32),
+            transactionIndex: 0,
+            index: 0,
+            removed: false,
+            topics: log.topics,
+            data: log.data,
+          },
+        ],
+        call: async () => '0x',
+      };
+      prov.provider = prov;
+
+      // Seed CONFIRMING deposit with created_at backdated 10 minutes (simulating BSC finality wait)
+      const tenMinAgo = Date.now() - 10 * 60 * 1000;
+      clobDb.upsertBridgeTransfer(
+        {
+          transferId: 'IN:97:1602f94c:501',
+          direction: 'BSC_TO_SIRIUS',
+          networkEnv: 'testnet2',
+          token: 'BNB',
+          amountAtomic: '12000',
+          amountWei: ethers.parseEther('0.012').toString(),
+          feeWei: '0',
+          netPayoutWei: ethers.parseEther('0.012').toString(),
+          sourceTxHash: bscTx,
+          sourceBlock: 950,
+          confirmations: 50,
+          sourceAddress: SAMPLE_BSC_USER,
+          destAddress: VALID_TESTNET_SIRIUS,
+          status: 'CONFIRMING',
+          createdAt: tenMinAgo,
+        },
+        db
+      );
+      db.prepare('UPDATE bridge_transfers SET created_at = ?, updated_at = ? WHERE transfer_id = ?').run(
+        tenMinAgo,
+        tenMinAgo,
+        'IN:97:1602f94c:501'
+      );
+
+      // Tick 1: deliverFn broadcasts to Sirius L1, then HTTP response drops -> throws non-preBroadcast error!
+      let broadcasts = 0;
+      await relayer.scanAndSettleBscDeposits({
+        overrideConfig: cfg,
+        overrideProvider: prov,
+        customDb: db,
+        overrideExpiredRetryMs: 360_000,
+        overrideFindExistingDeliveryFn: async () => null,
+        overrideFindUnconfirmedDeliveryFn: async () => null,
+        overrideVerifySiriusTipFreshnessFn: async () => ({ ok: true, height: 9650000, ageMs: 5000 }),
+        overrideDeliverSiriusFn: async () => {
+          broadcasts += 1;
+          throw new Error('socket hang up after 202 Accepted');
+        },
+      });
+      assert.strictEqual(broadcasts, 1);
+      const afterTick1 = clobDb.getBridgeTransferById('IN:97:1602f94c:501', db);
+      assert.strictEqual(afterTick1.status, 'QUORUM_SIGNED');
+      assert.strictEqual(afterTick1.dest_tx_hash, null);
+      const proof1 = JSON.parse(afterTick1.proof_json);
+      assert.ok(proof1.siriusBroadcastAttemptedAt > tenMinAgo, 'Write-ahead broadcastAttemptedAt must be persisted BEFORE deliverFn');
+      assert.ok(proof1.siriusDeadlineAt > Date.now(), 'Write-ahead siriusDeadlineAt must be in the future');
+
+      // Tick 2 (immediately after): created_at is 10min old, BUT write-ahead deadline has NOT expired -> MUST NOT release!
+      const updatedBeforeTick2 = afterTick1.updated_at;
+      await relayer.scanAndSettleBscDeposits({
+        overrideConfig: cfg,
+        overrideProvider: prov,
+        customDb: db,
+        overrideExpiredRetryMs: 360_000,
+        overrideFindExistingDeliveryFn: async () => null,
+        overrideFindUnconfirmedDeliveryFn: async () => null,
+        overrideVerifySiriusTipFreshnessFn: async () => ({ ok: true, height: 9650000, ageMs: 5000 }),
+        overrideDeliverSiriusFn: async () => {
+          broadcasts += 1;
+          return { siriusTxHash: 'EE'.repeat(32), confirmed: true };
+        },
+      });
+      const afterTick2 = clobDb.getBridgeTransferById('IN:97:1602f94c:501', db);
+      assert.strictEqual(afterTick2.status, 'QUORUM_SIGNED', 'Hunt #7 H-1: MUST NOT release before write-ahead deadline expires!');
+      assert.strictEqual(broadcasts, 1, 'Hunt #7 H-1: ZERO double-delivery!');
+      // Hunt #7 M-5: touching last_examined_at MUST NOT clobber updated_at!
+      assert.strictEqual(afterTick2.updated_at, updatedBeforeTick2, 'Hunt #7 M-5: updated_at must stay unchanged when row is merely examined');
+      assert.ok(afterTick2.last_examined_at > 0, 'Hunt #7 M-5: last_examined_at must advance for queue rotation');
+
+      // Tick 3: even after write-ahead deadline passes, if tx is STILL in /transactions/unconfirmed -> MUST NOT release!
+      const pastProof = JSON.stringify({
+        siriusBroadcastAt: tenMinAgo,
+        siriusBroadcastAttemptedAt: tenMinAgo,
+        siriusDeadlineAt: tenMinAgo + 360_000,
+        preBroadcastWritten: true,
+      });
+      db.prepare('UPDATE bridge_transfers SET proof_json = ? WHERE transfer_id = ?').run(pastProof, 'IN:97:1602f94c:501');
+      await relayer.scanAndSettleBscDeposits({
+        overrideConfig: cfg,
+        overrideProvider: prov,
+        customDb: db,
+        overrideExpiredRetryMs: 360_000,
+        overrideFindExistingDeliveryFn: async () => null,
+        overrideFindUnconfirmedDeliveryFn: async () => 'AA'.repeat(32),
+        overrideVerifySiriusTipFreshnessFn: async () => ({ ok: true, height: 9650000, ageMs: 5000 }),
+        overrideDeliverSiriusFn: async () => {
+          broadcasts += 1;
+          return { siriusTxHash: 'EE'.repeat(32), confirmed: true };
+        },
+      });
+      assert.strictEqual(
+        clobDb.getBridgeTransferById('IN:97:1602f94c:501', db).status,
+        'QUORUM_SIGNED',
+        'MUST NOT release when original transfer is visible in /transactions/unconfirmed'
+      );
+      assert.strictEqual(broadcasts, 1);
+
+      // (c) Hunt #8 M-2: bridge_watched_forwarders is strictly bounded and never evicts active swept forwarders!
+      for (let i = 0; i < 5; i += 1) {
+        const sir = `VACTIVE0000000000000000000000000000000${i}A`;
+        clobDb.registerWatchedBridgeForwarder({ siriusAddress: sir, forwarderAddress: `0x${i.toString(16).padStart(40, '1')}`, networkEnv: 'testnet2' }, db);
+        clobDb.markForwarderSwept(sir, db);
+      }
+      for (let i = 0; i < 550; i += 1) {
+        const sir = `VSPAM${i.toString().padStart(35, '0')}`;
+        clobDb.registerWatchedBridgeForwarder({ siriusAddress: sir, forwarderAddress: `0x${i.toString(16).padStart(40, '2')}`, networkEnv: 'testnet2' }, db);
+      }
+      const totalFwd = db.prepare("SELECT COUNT(*) AS cnt FROM bridge_watched_forwarders WHERE network_env = 'testnet2'").get().cnt;
+      assert.ok(totalFwd <= 500, `bridge_watched_forwarders must stay capped <= 500 (got ${totalFwd})`);
+      const sweptKept = db.prepare("SELECT COUNT(*) AS cnt FROM bridge_watched_forwarders WHERE last_swept_at IS NOT NULL").get().cnt;
+      assert.strictEqual(sweptKept, 5, 'All 5 active swept forwarders must survive unswept spam flood');
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 

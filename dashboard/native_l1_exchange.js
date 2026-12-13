@@ -1835,13 +1835,29 @@ function registerPendingMempoolTx({
     }
   }
 
+  // Hunt #7 L-1: Default verifiedUnconfirmed strictly to false (even when actionsOverride is passed!).
+  const isVerifiedUnconfirmed = Boolean(verifiedUnconfirmed);
+
+  // Hunt #7 M-2: Evict oldest UNVERIFIED entry first when at capacity; NEVER let an unverified
+  // junk flood evict legitimate node-verified in-flight reservations!
   if (mempoolTxMap.size >= MAX_MEMPOOL_ENTRIES) {
-    const oldestKey = mempoolTxMap.keys().next().value;
-    if (oldestKey) mempoolTxMap.delete(oldestKey);
+    let evictKey = null;
+    for (const [k, v] of mempoolTxMap.entries()) {
+      if (!v.verifiedUnconfirmed) {
+        evictKey = k;
+        break;
+      }
+    }
+    if (evictKey) {
+      mempoolTxMap.delete(evictKey);
+    } else if (!isVerifiedUnconfirmed) {
+      return { registered: false, poolFull: true, actionsCount: 0, actions: [] };
+    } else {
+      const oldestKey = mempoolTxMap.keys().next().value;
+      if (oldestKey) mempoolTxMap.delete(oldestKey);
+    }
   }
   const now = Date.now();
-  const isVerifiedUnconfirmed =
-    verifiedUnconfirmed !== undefined ? Boolean(verifiedUnconfirmed) : Array.isArray(actionsOverride);
   mempoolTxMap.set(key, {
     txHash: key,
     signerPublicKey: signerKey,
@@ -1939,6 +1955,9 @@ function applyMempoolOverlayToDepth(confirmedDepth, pairCfg, nowMs = Date.now())
           }
         }
       } else if (act.kind === 'ADD') {
+        // Hunt #7 M-1: Gate optimistic ADD overlays on verifiedUnconfirmed just like RESERVE so
+        // unfunded/unmined zero-cost announces cannot paint phantom depth onto the public book!
+        if (!entry.verifiedUnconfirmed) continue;
         const fakeDto = {
           owner: act.ownerPublicKey,
           amount: act.mosaicAmountAtomic,
@@ -2748,17 +2767,13 @@ async function announceSignedL1Payload({ payload, hash = null, pair = null }) {
     if (purgeTimer.unref) purgeTimer.unref();
   }
 
-  // Push instant optimistic depth update (<50ms) to all connected /ws/clob?mode=l1 clients!
+  // Hunt #8 L-3: Derive affected markets strictly from decoded transaction mosaicId (ignore untrusted client pair)
   if (reg.registered && typeof onUpdateCallback === 'function') {
     const affectedMarkets = new Set();
     for (const act of reg.actions) {
       for (const m of DIRECT_L1_MARKETS) {
         if (act.mosaicId === SUPPORTED_PAIRS[m].quoteMosaicId) affectedMarkets.add(m);
       }
-    }
-    if (affectedMarkets.size === 0 && pair) {
-      const sp = sanitizePair(pair);
-      if (DIRECT_L1_MARKETS.includes(sp)) affectedMarkets.add(sp);
     }
     for (const m of affectedMarkets) {
       const cached = depthCache.get(m);
