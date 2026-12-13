@@ -19,6 +19,9 @@ RUN npm install --omit=dev
 # Copy application source
 COPY . .
 
+ARG GIT_COMMIT=unknown
+ENV GIT_COMMIT=$GIT_COMMIT
+
 RUN groupadd -r app && useradd -r -g app -d /app app \
     && mkdir -p /app/cluster \
     && chmod +x /app/start.sh \

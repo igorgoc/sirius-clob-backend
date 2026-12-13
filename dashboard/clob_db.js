@@ -129,7 +129,8 @@ function getDb(customPath = null) {
       status TEXT NOT NULL,
       error_message TEXT,
       created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
+      updated_at INTEGER NOT NULL,
+      last_examined_at INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS idx_bridge_transfers_source_tx ON bridge_transfers(source_tx_hash);
     CREATE INDEX IF NOT EXISTS idx_bridge_transfers_dest ON bridge_transfers(dest_address);
@@ -349,6 +350,15 @@ function getDb(customPath = null) {
       `);
     })();
   }
+
+  // Automated schema migration (Hunt #7 M-5): separate last_examined_at for round-robin queue rotation
+  // so updated_at preserves true last-state-change semantics for stuck-transfer monitoring.
+  try {
+    const btCols = db.prepare("PRAGMA table_info(bridge_transfers)").all().map((c) => c.name);
+    if (btCols.length > 0 && !btCols.includes('last_examined_at')) {
+      db.exec('ALTER TABLE bridge_transfers ADD COLUMN last_examined_at INTEGER NOT NULL DEFAULT 0');
+    }
+  } catch (_) {}
 
   // Automated schema migration for trade persistence & on-chain delta tracking
   try {
@@ -950,7 +960,13 @@ function upsertBridgeTransfer(record, customDb = null) {
         proof_json = COALESCE(excluded.proof_json, bridge_transfers.proof_json),
         status = excluded.status,
         error_message = COALESCE(excluded.error_message, bridge_transfers.error_message),
-        updated_at = excluded.updated_at
+        updated_at = CASE
+          WHEN bridge_transfers.status != excluded.status
+            OR (excluded.dest_tx_hash IS NOT NULL AND COALESCE(bridge_transfers.dest_tx_hash, '') != excluded.dest_tx_hash)
+            OR (excluded.proof_json IS NOT NULL AND COALESCE(bridge_transfers.proof_json, '') != excluded.proof_json)
+          THEN excluded.updated_at
+          ELSE bridge_transfers.updated_at
+        END
     `).run(
       transferId,
       direction,
@@ -1023,6 +1039,39 @@ function claimBridgeTransferTransition(
        WHERE ${whereCol} = ? AND status IN (${placeholders}) AND dest_tx_hash IS NULL`
     )
     .run(normNext, confVal, confVal, now, whereVal, ...allowed);
+  return info.changes === 1;
+}
+
+/**
+ * Hunt #7 H-1: Write-ahead persistence of Sirius delivery broadcast attempt metadata
+ * (and deterministically pre-signed dest_tx_hash when available) BEFORE PUT /transactions.
+ * Guarantees that an HTTP timeout / crash / SQLITE_BUSY after broadcast NEVER leaves an
+ * un-marked NULL-hash row that could be prematurely released before Catapult deadline expiry.
+ */
+function recordSiriusDeliveryAttempt(
+  { transferId, destTxHash = null, broadcastAttemptedAt = Date.now(), deadlineAt = null },
+  customDb = null
+) {
+  const db = customDb || getDb();
+  const cleanId = String(transferId || '').trim();
+  if (!cleanId) return false;
+  const cleanDest = destTxHash ? String(destTxHash).trim().toUpperCase() : null;
+  const attemptTs = Number(broadcastAttemptedAt) || Date.now();
+  const proofPayload = JSON.stringify({
+    siriusBroadcastAt: attemptTs,
+    siriusBroadcastAttemptedAt: attemptTs,
+    siriusDeadlineAt: Number(deadlineAt) || null,
+    preBroadcastWritten: true,
+  });
+  const info = db
+    .prepare(
+      `UPDATE bridge_transfers
+         SET dest_tx_hash = COALESCE(?, dest_tx_hash),
+             proof_json = ?,
+             updated_at = ?
+       WHERE transfer_id = ? AND status = 'QUORUM_SIGNED'`
+    )
+    .run(cleanDest, proofPayload, Date.now(), cleanId);
   return info.changes === 1;
 }
 
@@ -1411,19 +1460,51 @@ function setBridgeCursor(cursorKey, blockHeight, customDb = null) {
   `).run(String(cursorKey), Math.floor(h), Date.now());
 }
 
+const MAX_WATCHED_FORWARDERS = Math.max(50, Number(process.env.BRIDGE_MAX_WATCHED_FORWARDERS) || 500);
+const WATCHED_FORWARDER_STALE_TTL_MS = 24 * 60 * 60 * 1000;
+
 function registerWatchedBridgeForwarder({ siriusAddress, forwarderAddress, networkEnv }, customDb = null) {
   const db = customDb || getDb();
   const sir = String(siriusAddress || '').replace(/[- ]/g, '').trim().toUpperCase();
   const fwd = String(forwarderAddress || '').trim();
   if (!sir || !fwd) return null;
+  const envName = String(networkEnv || defaultNetworkEnv());
   const now = Date.now();
+
+  // Hunt #8 M-2: Keep bridge_watched_forwarders strictly bounded so unauthenticated GET floods
+  // cannot grow the relayer scan table unboundedly; never evict forwarders that have seen sweeps.
+  const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM bridge_watched_forwarders WHERE network_env = ?').get(envName);
+  const existing = db.prepare('SELECT sirius_address FROM bridge_watched_forwarders WHERE sirius_address = ?').get(sir);
+  if (!existing && Number(countRow?.cnt || 0) >= MAX_WATCHED_FORWARDERS) {
+    db.prepare(
+      'DELETE FROM bridge_watched_forwarders WHERE network_env = ? AND last_swept_at IS NULL AND created_at < ?'
+    ).run(envName, now - WATCHED_FORWARDER_STALE_TTL_MS);
+    const afterPrune = db.prepare('SELECT COUNT(*) AS cnt FROM bridge_watched_forwarders WHERE network_env = ?').get(envName);
+    const excess = Number(afterPrune?.cnt || 0) - MAX_WATCHED_FORWARDERS + 1;
+    if (excess > 0) {
+      db.prepare(`
+        DELETE FROM bridge_watched_forwarders
+        WHERE sirius_address IN (
+          SELECT sirius_address FROM bridge_watched_forwarders
+          WHERE network_env = ? AND last_swept_at IS NULL
+          ORDER BY created_at ASC
+          LIMIT ?
+        )
+      `).run(envName, excess);
+    }
+    const finalCount = db.prepare('SELECT COUNT(*) AS cnt FROM bridge_watched_forwarders WHERE network_env = ?').get(envName);
+    if (Number(finalCount?.cnt || 0) >= MAX_WATCHED_FORWARDERS) {
+      return null;
+    }
+  }
+
   db.prepare(`
     INSERT INTO bridge_watched_forwarders (sirius_address, forwarder_address, network_env, created_at)
     VALUES (?, ?, ?, ?)
     ON CONFLICT(sirius_address) DO UPDATE SET
       forwarder_address = excluded.forwarder_address,
       network_env = excluded.network_env
-  `).run(sir, fwd, String(networkEnv || defaultNetworkEnv()), now);
+  `).run(sir, fwd, envName, now);
   return db.prepare('SELECT * FROM bridge_watched_forwarders WHERE sirius_address = ?').get(sir);
 }
 
@@ -1456,16 +1537,26 @@ function listBridgeTransfersByStatus({ direction = null, status, networkEnv = nu
     params.push(String(networkEnv));
   }
   params.push(safeLimit);
-  // Rotate recovery window by updated_at ASC so stuck rows never permanently starve rows #26+
-  return db.prepare(`SELECT * FROM bridge_transfers WHERE ${clauses.join(' AND ')} ORDER BY updated_at ASC, created_at ASC LIMIT ?`).all(...params);
+  // Hunt #7 M-5: Rotate recovery window by dedicated last_examined_at ASC so stuck rows never
+  // permanently starve rows #26+ while keeping updated_at accurate for last state transition time!
+  return db
+    .prepare(
+      `SELECT * FROM bridge_transfers WHERE ${clauses.join(' AND ')} ORDER BY COALESCE(last_examined_at, 0) ASC, created_at ASC LIMIT ?`
+    )
+    .all(...params);
 }
 
-function touchBridgeTransferUpdatedAt(transferId, customDb = null) {
+function touchBridgeTransferExaminedAt(transferId, customDb = null) {
   const db = customDb || getDb();
   const cleanId = String(transferId || '').trim();
   if (!cleanId) return false;
-  const info = db.prepare('UPDATE bridge_transfers SET updated_at = ? WHERE transfer_id = ?').run(Date.now(), cleanId);
+  const info = db.prepare('UPDATE bridge_transfers SET last_examined_at = ? WHERE transfer_id = ?').run(Date.now(), cleanId);
   return info.changes === 1;
+}
+
+// Backwards-compatible alias delegating to last_examined_at (never clobbers updated_at!)
+function touchBridgeTransferUpdatedAt(transferId, customDb = null) {
+  return touchBridgeTransferExaminedAt(transferId, customDb);
 }
 
 function recordCollectedFee(feeRecord, customDb = null) {
@@ -2235,6 +2326,7 @@ module.exports = {
   BRIDGE_TRANSFER_RANK,
   upsertBridgeTransfer,
   claimBridgeTransferTransition,
+  recordSiriusDeliveryAttempt,
   releaseBridgeTransferClaim,
   resetFailedOrExpiredSiriusDelivery,
   sumCompletedBridgeTransferAtomic,
@@ -2246,6 +2338,7 @@ module.exports = {
   getBridgeTransferById,
   listBridgeTransfers,
   listBridgeTransfersByStatus,
+  touchBridgeTransferExaminedAt,
   touchBridgeTransferUpdatedAt,
   recordBridgeReserveSnapshot,
   getLatestBridgeReserveSnapshot,

@@ -47,7 +47,7 @@ const forgedHash = 'FF'.repeat(32);
 const bnbMosaic = '3CC1D3CE7447B6F9';
 const recipient = '0xC2be0F77ff7688437e276Ab52F91d830185E5B83';
 const vaultAddr = '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3';
-const timelockAddr = '0x8D06449F624903eC8d4F6C42C363C9B2190269a0';
+const timelockAddr = '0x8D06a6D31B625FD143deE45179e21B7E324EB9a0';
 
 const makeWithdrawnLog = (siriusHash, amountWei, bscTx, blk) => {
   const enc = vIface.encodeEventLog('Withdrawn', [

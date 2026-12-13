@@ -54,14 +54,78 @@ let activeNodeUrl = CANDIDATE_NODE_URLS[0] || config.NODE_URL;
 // Height-aware Sirius RPC health & staleness guard (prevents staying pinned to a frozen/lagging node)
 const NODE_HEIGHT_CACHE_TTL_MS = Math.max(5_000, Number(process.env.SIRIUS_NODE_HEIGHT_TTL_MS) || 30_000);
 const MAX_NODE_HEIGHT_LAG = Math.max(1, Number(process.env.SIRIUS_MAX_NODE_HEIGHT_LAG) || 10);
+const MAX_TIP_BLOCK_AGE_MS = Math.max(60_000, Number(process.env.SIRIUS_MAX_TIP_BLOCK_AGE_MS) || 10 * 60 * 1000);
 let cachedNodeHeights = { checkedAt: 0, rankedUrls: null, heightsByUrl: {}, maxHeight: 0 };
+let lastKnownGoodSiriusHeight = 0;
+
+function parseSiriusU64(val) {
+  if (Array.isArray(val)) {
+    return Number((BigInt(val[1] >>> 0) << 32n) | BigInt(val[0] >>> 0));
+  }
+  return Number(val) || 0;
+}
 
 function parseSiriusHeight(resp) {
   if (!resp || !resp.height) return 0;
-  if (Array.isArray(resp.height)) {
-    return Number(resp.height[1] || 0) * 4294967296 + Number(resp.height[0] || 0);
+  return parseSiriusU64(resp.height);
+}
+
+/**
+ * Hunt #4 M-1 (rc-3 strict): Verify that the selected Sirius node tip is ACTUALLY fresh and non-regressing
+ * (not a single lagging node answering while synced peers are unreachable):
+ *   1. Height > 0 and >= lastKnownGoodSiriusHeight (monotonic high-water mark)
+ *   2. /block/<height> Catapult timestamp + nemesis epoch is within maxAgeMs of wall clock
+ */
+async function verifySiriusTipFreshness({
+  maxAgeMs = MAX_TIP_BLOCK_AGE_MS,
+  force = false,
+  candidateUrls = null,
+  fetchFn = null,
+  nowMs = Date.now(),
+} = {}) {
+  const sel = await selectBestSiriusNode({ force, candidateUrls, fetchFn });
+  const height = Number(sel?.maxHeight || 0);
+  const bestUrl = sel?.bestUrl || activeNodeUrl;
+  if (!Number.isFinite(height) || height <= 0 || !bestUrl) {
+    return { ok: false, reason: 'NO_SIRIUS_HEIGHT', height: 0, ageMs: null, bestUrl };
   }
-  return Number(resp.height) || 0;
+  if (lastKnownGoodSiriusHeight > 0 && height < lastKnownGoodSiriusHeight) {
+    return {
+      ok: false,
+      reason: `SIRIUS_HEIGHT_REGRESSION(${height}<${lastKnownGoodSiriusHeight})`,
+      height,
+      ageMs: null,
+      bestUrl,
+    };
+  }
+  const doFetch = fetchFn || fetchJson;
+  let blockResp = null;
+  try {
+    blockResp = await doFetch(`${bestUrl}/block/${height}`, 3500);
+  } catch (err) {
+    return { ok: false, reason: `BLOCK_FETCH_FAILED:${err.message}`, height, ageMs: null, bestUrl };
+  }
+  const rawTs = blockResp?.block?.timestamp;
+  const blockRelMs = parseSiriusU64(rawTs);
+  if (!Number.isFinite(blockRelMs) || blockRelMs <= 0) {
+    return { ok: false, reason: 'INVALID_BLOCK_TIMESTAMP', height, ageMs: null, bestUrl };
+  }
+  const nemesisEpochMs = Number(Deadline.timestampNemesisBlock || 1459468800) * 1000;
+  const blockWallMs = nemesisEpochMs + blockRelMs;
+  const ageMs = nowMs - blockWallMs;
+  if (!Number.isFinite(ageMs) || ageMs > maxAgeMs || ageMs < -120_000) {
+    return {
+      ok: false,
+      reason: `SIRIUS_TIP_STALE(ageSec=${Math.round(ageMs / 1000)},maxSec=${Math.round(maxAgeMs / 1000)})`,
+      height,
+      ageMs,
+      bestUrl,
+    };
+  }
+  if (!candidateUrls && !fetchFn && height > lastKnownGoodSiriusHeight) {
+    lastKnownGoodSiriusHeight = height;
+  }
+  return { ok: true, reason: null, height, ageMs, bestUrl };
 }
 
 function resetNodeHeightCacheForTests() {
@@ -493,7 +557,7 @@ async function broadcastVaultTransfer(
   mosaicIdHex,
   amountAtomic,
   messageStr = 'CLOB Withdrawal',
-  { deadlineMinutes = null } = {}
+  { deadlineMinutes = null, onBeforeBroadcast = null } = {}
 ) {
   // Always select the highest-height synced Sirius node right before broadcasting a bridge/vault transfer!
   if (CANDIDATE_NODE_URLS.length > 1) {
@@ -547,6 +611,12 @@ async function broadcastVaultTransfer(
     ? vaultAccount.preV2Sign(transferTx, config.GENERATION_HASH)
     : vaultAccount.sign(transferTx, config.GENERATION_HASH);
 
+  const broadcastAt = Date.now();
+  const deadlineMs = broadcastAt + (useMinutes ? Math.round(Number(deadlineMinutes)) * 60_000 : 2 * 60 * 60_000);
+  if (typeof onBeforeBroadcast === 'function') {
+    await onBeforeBroadcast({ txHash: signedTx.hash, broadcastAt, deadlineMs });
+  }
+
   const { response: res, nodeUrl } = await announceSignedTransaction(signedTx);
 
   const accepted = await verifyTransactionAccepted(signedTx.hash);
@@ -557,7 +627,7 @@ async function broadcastVaultTransfer(
     status: res.message,
     endpoint: nodeUrl,
     acceptedGroup: accepted && accepted.group ? accepted.group : 'announced',
-    deadlineMs: Date.now() + (useMinutes ? Math.round(Number(deadlineMinutes)) * 60_000 : 2 * 60 * 60_000),
+    deadlineMs,
   };
 }
 
@@ -582,7 +652,15 @@ function getOrInitVaultAccount() {
     throw new Error('CRITICAL: SIRIUS_VAULT_PRIVATE_KEY env var is required on Sirius Mainnet (184); refusing to load or generate local cluster keyfiles.');
   }
 
-  // Generate fresh vault account ONLY if no vault_account.json exists and not configured via env
+  // Hunt #6 M-3: Fail closed instead of silently minting a brand-new random vault key on missing vault_account.json!
+  if (process.env.SIRIUS_ALLOW_EPHEMERAL_VAULT_INIT !== 'true') {
+    throw new Error(
+      `CRITICAL: Missing ${config.VAULT_KEY_FILE} and SIRIUS_VAULT_PRIVATE_KEY; refusing to silently generate a new vault key. ` +
+      'Set SIRIUS_ALLOW_EPHEMERAL_VAULT_INIT=true ONLY for explicit first-time local dev bootstrap.'
+    );
+  }
+
+  // Generate fresh vault account ONLY when explicitly opted in for local dev bootstrap
   const newVault = Account.generateNewAccount(config.NETWORK_TYPE);
   const payload = {
     address: newVault.address.plain(),
@@ -647,6 +725,7 @@ module.exports = {
   withNodeFailover,
   getActiveNodeUrl,
   selectBestSiriusNode,
+  verifySiriusTipFreshness,
   checkSiriusTxStatus,
   resetNodeHeightCacheForTests,
   announceSignedTransaction,

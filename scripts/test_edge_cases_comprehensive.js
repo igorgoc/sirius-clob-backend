@@ -50,6 +50,7 @@ async function runTests() {
   const userB = Account.generateNewAccount(config.NETWORK_TYPE);
   const tradeA = Account.generateNewAccount(config.NETWORK_TYPE);
   const tradeB = Account.generateNewAccount(config.NETWORK_TYPE);
+  process.env.SIRIUS_ALLOW_EPHEMERAL_VAULT_INIT = 'true';
   const vault = testnetClient.getOrInitVaultAccount();
 
   clobDb.saveTradingAccount({

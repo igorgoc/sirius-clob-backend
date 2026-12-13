@@ -585,6 +585,10 @@ async function autoCreditTx(tx, blockNumber) {
 
 async function startAutoRelayer() {
   if (watcherInterval) return;
+  if (process.env.ENABLE_LEGACY_SWAP_RELAYER !== 'true') {
+    console.log('[Bridge Relayer] Legacy swap_api auto-relayer disabled by default (canonical bridge_relayer handles Vault v4).');
+    return;
+  }
   if (IS_SIRIUS_MAINNET && !BSC_MAINNET_BRIDGE_READY) {
     console.warn('[Bridge Relayer] Disabled on Sirius Mainnet (BSC_MAINNET_BRIDGE_ENABLED/sink/contract/RPC not configured).');
     return;

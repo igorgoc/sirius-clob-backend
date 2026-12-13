@@ -300,8 +300,8 @@ if docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
   echo "[OK] Saved rollback image $ROLLBACK_IMAGE"
 fi
 
-echo "=== 3. Building $IMAGE_NAME ==="
-docker build -t "$IMAGE_NAME" "$REPO_DIR"
+echo "=== 3. Building $IMAGE_NAME (GIT_COMMIT=$NEW_SHA) ==="
+docker build --build-arg "GIT_COMMIT=$NEW_SHA" -t "$IMAGE_NAME" "$REPO_DIR"
 
 echo "=== 4. Pre-restart transfer check, SQLite snapshot & Recreating Compose stack ($COMPOSE_FILE) ==="
 check_in_flight_transfers_before_restart

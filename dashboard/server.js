@@ -35,7 +35,7 @@ const CLUSTER_DIR = path.join(ROOT_DIR, 'cluster');
 const SERVER_STARTED_AT = new Date().toISOString();
 const BUILD_COMMIT = (() => {
   const envCommit = (process.env.RENDER_GIT_COMMIT || process.env.GIT_COMMIT || '').trim();
-  if (envCommit) return envCommit.slice(0, 12);
+  if (envCommit && envCommit.toLowerCase() !== 'unknown') return envCommit.slice(0, 12);
   try {
     return execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: ROOT_DIR, encoding: 'utf8', timeout: 2000 }).trim() || 'unknown';
   } catch (_) {
@@ -2772,6 +2772,12 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === '/api/l1-exchange/gasless/quote' && req.method === 'POST') {
+    // Hunt #8 M-1: Gasless sponsor is OFF at launch unless explicitly enabled via ENABLE_GASLESS_SPONSOR=true
+    if (process.env.ENABLE_GASLESS_SPONSOR !== 'true') {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, code: 'GASLESS_DISABLED', error: 'Gasless sponsorship is disabled on this server' }));
+      return;
+    }
     parseJsonBody(req)
       .then(async (body) => {
         try {
@@ -2805,6 +2811,11 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === '/api/l1-exchange/gasless/submit' && req.method === 'POST') {
+    if (process.env.ENABLE_GASLESS_SPONSOR !== 'true') {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, code: 'GASLESS_DISABLED', error: 'Gasless sponsorship is disabled on this server' }));
+      return;
+    }
     parseJsonBody(req)
       .then(async (body) => {
         try {
@@ -2830,7 +2841,13 @@ const server = http.createServer((req, res) => {
   }
 
   // Pillar 2: Collar-Guarded 2-of-3 Autonomous Native L1 Market Maker Status & Admin Trigger
+  // Hunt #8 L-1: Gate internal MM inventory & collar telemetry behind isTelemetryAllowed(req)
   if (pathname === '/api/l1-exchange/mm/status' && req.method === 'GET') {
+    if (!isTelemetryAllowed(req)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Forbidden: x-admin-key or local telemetry access required for MM status' }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
     res.end(JSON.stringify(nativeL1MarketMaker.getMarketMakerStatus()));
     return;
@@ -3055,14 +3072,18 @@ const server = http.createServer((req, res) => {
     const siriusAddress = parsedUrl.searchParams.get('siriusAddress') || parsedUrl.searchParams.get('address') || '';
     try {
       const info = bscBridgeQuorum.computePersonalDepositAddress(siriusAddress);
-      // Automatically persist keyless CREATE2 forwarder so the autonomous relayer auto-sweeps deposits
+      // Hunt #8 M-2: Rate-limit new forwarder DB registrations per IP (15/hr) + bounded table cap in clob_db
+      // so anonymous GET floods cannot bloat bridge_watched_forwarders while legitimate users still work seamlessly.
       if (info.depositAddress) {
-        const cfg = bscBridgeQuorum.getActiveBridgeConfig();
-        clobDb.registerWatchedBridgeForwarder({
-          siriusAddress: info.siriusAddress,
-          forwarderAddress: info.depositAddress,
-          networkEnv: cfg.networkEnv,
-        });
+        const fwdRegRate = apiRateLimiter.check(`bridge_fwd_reg:${clientIp}`, 15, 3600_000);
+        if (fwdRegRate.allowed) {
+          const cfg = bscBridgeQuorum.getActiveBridgeConfig();
+          clobDb.registerWatchedBridgeForwarder({
+            siriusAddress: info.siriusAddress,
+            forwarderAddress: info.depositAddress,
+            networkEnv: cfg.networkEnv,
+          });
+        }
       }
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
       res.end(JSON.stringify({ ok: true, ...info }));
@@ -4467,8 +4488,11 @@ async function startServerWithPreflightGuards() {
     console.warn('[Native L1 Exchange] Poller init notice:', l1Err.message);
   }
 
-  // Start autonomous BSC <-> Sirius Cross-Chain Swap Relayer, Bridge Relayer & Proof-of-Reserves Watchtower
-  swapApi.startAutoRelayer();
+  // Start canonical BSC <-> Sirius Bridge Relayer & Proof-of-Reserves Watchtower.
+  // Hunt #5 H-2: Legacy swap_api relayer (obsolete sink 0x71c83638...) is OFF by default!
+  if (process.env.ENABLE_LEGACY_SWAP_RELAYER === 'true') {
+    swapApi.startAutoRelayer();
+  }
   bridgeWatchtower.startWatchtower();
   if (bscBridgeQuorum.getRemoteBscSignerEndpoints().length > 0) {
     bscBridgeQuorum.refreshRemoteSignerMetadata().catch(() => {});
