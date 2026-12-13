@@ -171,7 +171,9 @@ function getDb(customPath = null) {
       forwarder_address TEXT NOT NULL,
       network_env TEXT NOT NULL,
       created_at INTEGER NOT NULL,
-      last_swept_at INTEGER
+      last_swept_at INTEGER,
+      last_seen_at INTEGER NOT NULL DEFAULT 0,
+      last_checked_at INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS idx_bridge_forwarders_env ON bridge_watched_forwarders(network_env);
 
@@ -357,6 +359,18 @@ function getDb(customPath = null) {
     const btCols = db.prepare("PRAGMA table_info(bridge_transfers)").all().map((c) => c.name);
     if (btCols.length > 0 && !btCols.includes('last_examined_at')) {
       db.exec('ALTER TABLE bridge_transfers ADD COLUMN last_examined_at INTEGER NOT NULL DEFAULT 0');
+    }
+  } catch (_) {}
+
+  // Automated schema migration (Hunt #9 M-1): track last_seen_at & last_checked_at on bridge_watched_forwarders
+  // for least-recently-seen eviction and round-robin zero-starvation sweeping.
+  try {
+    const fwCols = db.prepare("PRAGMA table_info(bridge_watched_forwarders)").all().map((c) => c.name);
+    if (fwCols.length > 0 && !fwCols.includes('last_seen_at')) {
+      db.exec('ALTER TABLE bridge_watched_forwarders ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0');
+    }
+    if (fwCols.length > 0 && !fwCols.includes('last_checked_at')) {
+      db.exec('ALTER TABLE bridge_watched_forwarders ADD COLUMN last_checked_at INTEGER NOT NULL DEFAULT 0');
     }
   } catch (_) {}
 
@@ -1463,6 +1477,13 @@ function setBridgeCursor(cursorKey, blockHeight, customDb = null) {
 const MAX_WATCHED_FORWARDERS = Math.max(50, Number(process.env.BRIDGE_MAX_WATCHED_FORWARDERS) || 500);
 const WATCHED_FORWARDER_STALE_TTL_MS = 24 * 60 * 60 * 1000;
 
+function hasWatchedBridgeForwarder(siriusAddress, customDb = null) {
+  const db = customDb || getDb();
+  const sir = String(siriusAddress || '').replace(/[- ]/g, '').trim().toUpperCase();
+  if (!sir) return false;
+  return Boolean(db.prepare('SELECT 1 FROM bridge_watched_forwarders WHERE sirius_address = ?').get(sir));
+}
+
 function registerWatchedBridgeForwarder({ siriusAddress, forwarderAddress, networkEnv }, customDb = null) {
   const db = customDb || getDb();
   const sir = String(siriusAddress || '').replace(/[- ]/g, '').trim().toUpperCase();
@@ -1471,13 +1492,13 @@ function registerWatchedBridgeForwarder({ siriusAddress, forwarderAddress, netwo
   const envName = String(networkEnv || defaultNetworkEnv());
   const now = Date.now();
 
-  // Hunt #8 M-2: Keep bridge_watched_forwarders strictly bounded so unauthenticated GET floods
-  // cannot grow the relayer scan table unboundedly; never evict forwarders that have seen sweeps.
+  // Hunt #8 M-2 + Hunt #9 M-1: Keep bridge_watched_forwarders strictly bounded; never evict swept
+  // forwarders, and evict least-recently-seen unswept entries when at capacity.
   const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM bridge_watched_forwarders WHERE network_env = ?').get(envName);
   const existing = db.prepare('SELECT sirius_address FROM bridge_watched_forwarders WHERE sirius_address = ?').get(sir);
   if (!existing && Number(countRow?.cnt || 0) >= MAX_WATCHED_FORWARDERS) {
     db.prepare(
-      'DELETE FROM bridge_watched_forwarders WHERE network_env = ? AND last_swept_at IS NULL AND created_at < ?'
+      'DELETE FROM bridge_watched_forwarders WHERE network_env = ? AND last_swept_at IS NULL AND COALESCE(NULLIF(last_seen_at, 0), created_at) < ?'
     ).run(envName, now - WATCHED_FORWARDER_STALE_TTL_MS);
     const afterPrune = db.prepare('SELECT COUNT(*) AS cnt FROM bridge_watched_forwarders WHERE network_env = ?').get(envName);
     const excess = Number(afterPrune?.cnt || 0) - MAX_WATCHED_FORWARDERS + 1;
@@ -1487,7 +1508,7 @@ function registerWatchedBridgeForwarder({ siriusAddress, forwarderAddress, netwo
         WHERE sirius_address IN (
           SELECT sirius_address FROM bridge_watched_forwarders
           WHERE network_env = ? AND last_swept_at IS NULL
-          ORDER BY created_at ASC
+          ORDER BY COALESCE(NULLIF(last_seen_at, 0), created_at) ASC
           LIMIT ?
         )
       `).run(envName, excess);
@@ -1499,12 +1520,13 @@ function registerWatchedBridgeForwarder({ siriusAddress, forwarderAddress, netwo
   }
 
   db.prepare(`
-    INSERT INTO bridge_watched_forwarders (sirius_address, forwarder_address, network_env, created_at)
-    VALUES (?, ?, ?, ?)
+    INSERT INTO bridge_watched_forwarders (sirius_address, forwarder_address, network_env, created_at, last_seen_at, last_checked_at)
+    VALUES (?, ?, ?, ?, ?, 0)
     ON CONFLICT(sirius_address) DO UPDATE SET
       forwarder_address = excluded.forwarder_address,
-      network_env = excluded.network_env
-  `).run(sir, fwd, envName, now);
+      network_env = excluded.network_env,
+      last_seen_at = excluded.last_seen_at
+  `).run(sir, fwd, envName, now, now);
   return db.prepare('SELECT * FROM bridge_watched_forwarders WHERE sirius_address = ?').get(sir);
 }
 
@@ -1512,9 +1534,34 @@ function listWatchedBridgeForwarders(networkEnv = null, limit = 500, customDb = 
   const db = customDb || getDb();
   const safeLimit = Math.min(2000, Math.max(1, Number(limit) || 500));
   if (networkEnv) {
-    return db.prepare('SELECT * FROM bridge_watched_forwarders WHERE network_env = ? ORDER BY created_at DESC LIMIT ?').all(String(networkEnv), safeLimit);
+    return db
+      .prepare(
+        'SELECT * FROM bridge_watched_forwarders WHERE network_env = ? ORDER BY COALESCE(last_checked_at, 0) ASC, COALESCE(NULLIF(last_seen_at, 0), created_at) DESC LIMIT ?'
+      )
+      .all(String(networkEnv), safeLimit);
   }
-  return db.prepare('SELECT * FROM bridge_watched_forwarders ORDER BY created_at DESC LIMIT ?').all(safeLimit);
+  return db
+    .prepare(
+      'SELECT * FROM bridge_watched_forwarders ORDER BY COALESCE(last_checked_at, 0) ASC, COALESCE(NULLIF(last_seen_at, 0), created_at) DESC LIMIT ?'
+    )
+    .all(safeLimit);
+}
+
+function touchWatchedForwardersChecked(siriusAddresses, customDb = null) {
+  if (!Array.isArray(siriusAddresses) || siriusAddresses.length === 0) return 0;
+  const db = customDb || getDb();
+  const now = Date.now();
+  const stmt = db.prepare('UPDATE bridge_watched_forwarders SET last_checked_at = ? WHERE sirius_address = ?');
+  const tx = db.transaction((addrs) => {
+    let changed = 0;
+    for (const raw of addrs) {
+      const sir = String(raw || '').replace(/[- ]/g, '').trim().toUpperCase();
+      if (!sir) continue;
+      changed += stmt.run(now, sir).changes;
+    }
+    return changed;
+  });
+  return tx(siriusAddresses);
 }
 
 function markForwarderSwept(siriusAddress, customDb = null) {
@@ -2349,8 +2396,10 @@ module.exports = {
   archiveAndSwitchBridgeVault,
   getBridgeCursor,
   setBridgeCursor,
+  hasWatchedBridgeForwarder,
   registerWatchedBridgeForwarder,
   listWatchedBridgeForwarders,
+  touchWatchedForwardersChecked,
   markForwarderSwept,
   recordCollectedFee,
   getCollectedFeesSummary,

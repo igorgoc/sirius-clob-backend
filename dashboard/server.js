@@ -789,23 +789,27 @@ const server = http.createServer((req, res) => {
     }
   }
 
-  // Disconnect legacy off-chain CLOB & Smart Trading mutation endpoints by default (Native L1 DEX only)
+  // Disconnect legacy off-chain CLOB & Smart Trading mutation/state-mutating endpoints by default (Native L1 DEX only)
+  // Hunt #10 M-5: Also disconnect GET /api/clob/trading-account/pending-settlements (mutates legacy rebuild state)
   if (
     !ENABLE_LEGACY_CLOB &&
-    req.method === 'POST' &&
     (
-      pathname === '/api/clob/order' ||
-      pathname === '/api/clob/cancel' ||
-      pathname === '/api/clob/cancel/batch' ||
-      pathname === '/api/clob/cancel/all' ||
-      pathname === '/api/clob/deposit' ||
-      pathname === '/api/clob/withdraw' ||
-      pathname === '/api/clob/emergency-unlock' ||
-      pathname === '/api/clob/account/activate-trading-account' ||
-      pathname === '/api/clob/trading-account/cosign-withdrawal' ||
-      pathname === '/api/clob/trading-account/cosign-settlement' ||
-      pathname === '/api/clob/mm/start' ||
-      pathname === '/api/clob/mm/step'
+      (req.method === 'GET' && pathname === '/api/clob/trading-account/pending-settlements') ||
+      (req.method === 'POST' &&
+        (
+          pathname === '/api/clob/order' ||
+          pathname === '/api/clob/cancel' ||
+          pathname === '/api/clob/cancel/batch' ||
+          pathname === '/api/clob/cancel/all' ||
+          pathname === '/api/clob/deposit' ||
+          pathname === '/api/clob/withdraw' ||
+          pathname === '/api/clob/emergency-unlock' ||
+          pathname === '/api/clob/account/activate-trading-account' ||
+          pathname === '/api/clob/trading-account/cosign-withdrawal' ||
+          pathname === '/api/clob/trading-account/cosign-settlement' ||
+          pathname === '/api/clob/mm/start' ||
+          pathname === '/api/clob/mm/step'
+        ))
     )
   ) {
     res.writeHead(410, { 'Content-Type': 'application/json' });
@@ -2577,8 +2581,19 @@ const server = http.createServer((req, res) => {
           const rawPair = b.pair || b.market || b.symbol;
           if (rawPair !== undefined && rawPair !== null && String(rawPair).trim() !== '') {
             const normPair = String(rawPair).trim().toLowerCase().replace('/', '_');
-            const canonical = normPair === 'usdt_bnb' ? 'bnb_usdt' : normPair;
-            if (!nativeL1Exchange.SUPPORTED_PAIRS || !nativeL1Exchange.SUPPORTED_PAIRS[canonical]) {
+            // Hunt #10 M-4: Never silently flip usdt_bnb -> bnb_usdt (reinterprets USDT amount as BNB!)
+            if (normPair === 'usdt_bnb') {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(
+                JSON.stringify({
+                  ok: false,
+                  code: 'UNSUPPORTED_PAIR',
+                  error: "Unsupported pair 'usdt_bnb': use canonical pair 'bnb_usdt' (base=BNB, quote=USDT) to avoid base/quote inversion.",
+                })
+              );
+              return;
+            }
+            if (!nativeL1Exchange.SUPPORTED_PAIRS || !nativeL1Exchange.SUPPORTED_PAIRS[normPair]) {
               res.writeHead(400, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ ok: false, code: 'UNSUPPORTED_PAIR', error: `Unsupported trading pair: ${rawPair}` }));
               return;
@@ -2603,9 +2618,15 @@ const server = http.createServer((req, res) => {
             durationBlocks: b.durationBlocks,
             forceRefresh: isTelemetryAllowed(req) && Boolean(b.forceRefresh),
           });
-          // Attach Pillar 1 BFT Fat-Finger Guard telemetry when a limit price is provided
-          const lp = body && (body.limitPrice ?? body.price);
-          if (lp !== undefined && lp !== null && String(lp).trim() !== '' && result && result.pair && result.side) {
+          // Attach Pillar 1 BFT Fat-Finger Guard telemetry on direct AND 2-hop quotes (Hunt #10 M-1)!
+          const lpRaw = body && (body.limitPrice ?? body.price);
+          const checkPrice =
+            lpRaw !== undefined && lpRaw !== null && String(lpRaw).trim() !== ''
+              ? Number(lpRaw)
+              : (result && result.is2Hop && Number.isFinite(Number(result.summary?.averageFillPrice))
+                ? Number(result.summary.averageFillPrice)
+                : null);
+          if (checkPrice !== null && Number.isFinite(checkPrice) && checkPrice > 0 && result && result.ok && result.pair && result.side) {
             try {
               const oracle = await bftL1Services.getVerifiedBftOraclePrice(result.pair);
               result.bftOracle = {
@@ -2617,7 +2638,7 @@ const server = http.createServer((req, res) => {
               result.fatFinger = bftL1Services.checkFatFingerDeviation({
                 pair: result.pair,
                 side: result.side,
-                limitPrice: Number(lp),
+                limitPrice: checkPrice,
                 bftOracle: oracle,
               });
               if (result.fatFinger && result.fatFinger.severity === 'block' && !b.confirmFatFinger) {
@@ -2626,7 +2647,7 @@ const server = http.createServer((req, res) => {
                   JSON.stringify({
                     ok: false,
                     code: 'FAT_FINGER_BLOCKED',
-                    error: result.fatFinger.message || 'Limit price exceeds fat-finger safety ceiling',
+                    error: result.fatFinger.message || 'Quote price exceeds fat-finger safety ceiling',
                     fatFinger: result.fatFinger,
                     bftOracle: result.bftOracle,
                   })
@@ -2903,11 +2924,11 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // SiriusCLOB DEX Endpoint: Set or Get Active Wallet Account for Auto-Bridge Routing (Admin Protected; disabled on Mainnet)
+  // SiriusCLOB DEX Endpoint: Set Active Wallet Account (Hunt #10 M-3: Legacy /api/swap mutations OFF by default on ALL networks)
   if (pathname === '/api/swap/active-account' && req.method === 'POST') {
-    if (testnet2Config.NETWORK_TYPE === 184 && process.env.ENABLE_LEGACY_SWAP_API !== 'true') {
+    if (process.env.ENABLE_LEGACY_SWAP_API !== 'true') {
       res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'Legacy swap API is disabled on Mainnet. Use /api/bridge/* instead.' }));
+      res.end(JSON.stringify({ ok: false, code: 'LEGACY_SWAP_DISABLED', error: 'Legacy swap API is disabled. Use /api/bridge/* instead.' }));
       return;
     }
     parseJsonBody(req)
@@ -2970,9 +2991,10 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname.startsWith('/api/swap/sirius/') && pathname.endsWith('/transfer') && req.method === 'POST') {
-    if (testnet2Config.NETWORK_TYPE === 184 && process.env.ENABLE_LEGACY_SWAP_API !== 'true') {
+    // Hunt #10 M-3: Legacy /api/swap transfer endpoint disabled by default on BOTH Testnet and Mainnet!
+    if (process.env.ENABLE_LEGACY_SWAP_API !== 'true') {
       res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'Legacy /api/swap transfer endpoint is disabled on Mainnet. Use /api/bridge/* instead.' }));
+      res.end(JSON.stringify({ ok: false, code: 'LEGACY_SWAP_DISABLED', error: 'Legacy /api/swap transfer endpoint is disabled. Use /api/bridge/* instead.' }));
       return;
     }
     parseJsonBody(req)
@@ -2989,9 +3011,9 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname.startsWith('/api/swap/verify-tx/')) {
-    if (testnet2Config.NETWORK_TYPE === 184 && process.env.ENABLE_LEGACY_SWAP_API !== 'true') {
+    if (process.env.ENABLE_LEGACY_SWAP_API !== 'true') {
       res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'Legacy /api/swap/verify-tx is disabled on Mainnet. Use /api/bridge/deposit/verify instead.' }));
+      res.end(JSON.stringify({ ok: false, code: 'LEGACY_SWAP_DISABLED', error: 'Legacy /api/swap/verify-tx is disabled. Use /api/bridge/deposit/verify instead.' }));
       return;
     }
     const parts = pathname.split('/');
@@ -3072,12 +3094,13 @@ const server = http.createServer((req, res) => {
     const siriusAddress = parsedUrl.searchParams.get('siriusAddress') || parsedUrl.searchParams.get('address') || '';
     try {
       const info = bscBridgeQuorum.computePersonalDepositAddress(siriusAddress);
-      // Hunt #8 M-2: Rate-limit new forwarder DB registrations per IP (15/hr) + bounded table cap in clob_db
-      // so anonymous GET floods cannot bloat bridge_watched_forwarders while legitimate users still work seamlessly.
+      // Hunt #8 M-2 + Hunt #9 M-1: Share 15/hr per-IP limiter for NEW forwarder registrations across
+      // BOTH GET /deposit-address and POST /forwarders/register; existing addresses refresh last_seen_at free.
       if (info.depositAddress) {
-        const fwdRegRate = apiRateLimiter.check(`bridge_fwd_reg:${clientIp}`, 15, 3600_000);
-        if (fwdRegRate.allowed) {
-          const cfg = bscBridgeQuorum.getActiveBridgeConfig();
+        const cfg = bscBridgeQuorum.getActiveBridgeConfig();
+        const alreadyWatched = clobDb.hasWatchedBridgeForwarder(info.siriusAddress);
+        const canRegister = alreadyWatched || apiRateLimiter.check(`bridge_fwd_reg:${clientIp}`, 15, 3600_000).allowed;
+        if (canRegister) {
           clobDb.registerWatchedBridgeForwarder({
             siriusAddress: info.siriusAddress,
             forwarderAddress: info.depositAddress,
@@ -3106,6 +3129,19 @@ const server = http.createServer((req, res) => {
         const info = bscBridgeQuorum.computePersonalDepositAddress(body.siriusAddress || body.address || '');
         const cfg = bscBridgeQuorum.getActiveBridgeConfig();
         if (info.depositAddress) {
+          // Hunt #9 M-1: Enforce the SAME shared 15/hr per-IP rate limiter for NEW forwarder registrations!
+          const alreadyWatched = clobDb.hasWatchedBridgeForwarder(info.siriusAddress);
+          if (!alreadyWatched) {
+            const fwdRegRate = apiRateLimiter.check(`bridge_fwd_reg:${clientIp}`, 15, 3600_000);
+            if (!fwdRegRate.allowed) {
+              res.writeHead(429, {
+                'Content-Type': 'application/json',
+                'Retry-After': String(fwdRegRate.retryAfter || 60),
+              });
+              res.end(JSON.stringify({ ok: false, code: 'RATE_LIMITED', error: 'Too many new forwarder registrations from this IP; please retry later.' }));
+              return;
+            }
+          }
           clobDb.registerWatchedBridgeForwarder({
             siriusAddress: info.siriusAddress,
             forwarderAddress: info.depositAddress,

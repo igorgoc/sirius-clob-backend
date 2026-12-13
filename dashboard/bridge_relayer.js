@@ -112,13 +112,17 @@ async function sweepWatchedForwarders({
   const minBnbWei = cfg.tokens.BNB.minDepositAtomic * bridgeQuorum.BSC_TO_SIRIUS_SCALE;
   const minUsdtWei = cfg.tokens.USDT.minDepositAtomic * bridgeQuorum.BSC_TO_SIRIUS_SCALE;
 
-  const watched = clobDb.listWatchedBridgeForwarders(cfg.networkEnv, 200, customDb);
+  // Hunt #9 M-1: Sweep up to the full 500-row forwarder cap in round-robin order (last_checked_at ASC)
+  // so older legitimate watched forwarders NEVER starve!
+  const watched = clobDb.listWatchedBridgeForwarders(cfg.networkEnv, 500, customDb);
   let swept = 0;
+  const checkedAddrs = [];
 
   for (const row of watched) {
     const siriusAddr = row.sirius_address;
     const fwdAddr = row.forwarder_address;
     if (!ethers.isAddress(fwdAddr)) continue;
+    checkedAddrs.push(siriusAddr);
 
     // 1. Check Native BNB balance on forwarder
     try {
@@ -159,6 +163,9 @@ async function sweepWatchedForwarders({
     }
   }
 
+  if (checkedAddrs.length > 0 && typeof clobDb.touchWatchedForwardersChecked === 'function') {
+    clobDb.touchWatchedForwardersChecked(checkedAddrs, customDb);
+  }
   return { swept, checked: watched.length, skipped: false };
 }
 
@@ -754,11 +761,11 @@ async function scanAndSettleBscDeposits({
           continue;
         }
 
-        // Phase 1b (Hunt #7 H-1 write-ahead marker BEFORE broadcast): persist siriusBroadcastAttemptedAt &
-        // siriusDeadlineAt BEFORE calling deliverFn so an ambiguous timeout/crash/SQLITE_BUSY can NEVER
-        // release the claim before the original Catapult tx deadline cryptographically expires!
+        // Phase 1b (Hunt #7 H-1 + Hunt #9 L-2 write-ahead marker BEFORE broadcast): persist
+        // siriusBroadcastAttemptedAt & siriusDeadlineAt BEFORE calling deliverFn, and FAIL CLOSED
+        // (preBroadcast = true) if the SQLite marker write returns false so we NEVER broadcast unmarked!
         const attemptStartMs = Date.now();
-        clobDb.recordSiriusDeliveryAttempt(
+        const attemptRecorded = clobDb.recordSiriusDeliveryAttempt(
           {
             transferId,
             broadcastAttemptedAt: attemptStartMs,
@@ -766,6 +773,9 @@ async function scanAndSettleBscDeposits({
           },
           customDb
         );
+        if (!attemptRecorded) {
+          throw makePreBroadcastError(`Failed to persist write-ahead Sirius delivery marker for ${transferId}`);
+        }
 
         // Phase 2: Deliver exact 6-decimal atomic units on Sirius L1
         const delivery = await deliverFn({ cfg, transfer: existing, customDb });

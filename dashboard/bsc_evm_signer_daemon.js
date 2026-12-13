@@ -84,46 +84,122 @@ function initSignerDb(dbPath) {
   return db;
 }
 
-async function defaultFetchSiriusTxAndHeight(rpcUrlsInput, cleanHash) {
-  const urls = (Array.isArray(rpcUrlsInput) ? rpcUrlsInput : String(rpcUrlsInput || '').split(','))
+function isAllowedSignerRpcUrl(url) {
+  const s = String(url || '').trim();
+  if (/^https:\/\//i.test(s)) return true;
+  if (/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(s)) return true;
+  return false;
+}
+
+/**
+ * Hunt #10 M-6: Compute canonical burn payload fingerprint so >= 2 independent Sirius RPC endpoints
+ * must agree bit-for-bit on hash, non-aggregate identity, type, signer, recipient, mosaics, and memo
+ * before an isolated signer authorizes a BSC withdrawal!
+ */
+function canonicalBurnFingerprint(txJson, cleanHash) {
+  const tx = txJson && txJson.transaction;
+  const meta = txJson && txJson.meta;
+  if (!tx || !meta) return null;
+  if (meta.aggregateHash) return null;
+  const returnedHash = String(meta.hash || '').trim().toUpperCase();
+  if (returnedHash !== cleanHash) return null;
+  const mosaics = Array.isArray(tx.mosaics)
+    ? tx.mosaics
+        .map((m) => ({
+          id: uint64PairToBigInt(m?.id).toString(16).toUpperCase().padStart(16, '0'),
+          amount: uint64PairToBigInt(m?.amount).toString(),
+        }))
+        .sort((a, b) => (a.id === b.id ? a.amount.localeCompare(b.amount) : a.id.localeCompare(b.id)))
+    : [];
+  return JSON.stringify({
+    hash: returnedHash,
+    type: Number(tx.type),
+    signer: String(tx.signer || '').trim().toUpperCase(),
+    recipient: String(tx.recipient || '').trim().toUpperCase(),
+    mosaics,
+    messageType: Number(tx.message?.type ?? 0),
+    messagePayload: String(tx.message?.payload || '').trim().toUpperCase(),
+  });
+}
+
+async function defaultFetchSiriusTxAndHeight(rpcUrlsInput, cleanHash, { minAgreement = 1, fetchFn = fetch } = {}) {
+  const rawUrls = (Array.isArray(rpcUrlsInput) ? rpcUrlsInput : String(rpcUrlsInput || '').split(','))
     .map((u) => String(u || '').trim().replace(/\/$/, ''))
     .filter(Boolean);
+  const urls = Array.from(new Set(rawUrls));
   if (urls.length === 0) throw new Error('SIRIUS_SIGNER_RPC_URL(S) is not configured');
-
-  let lastErr = null;
-  let saw404 = false;
-  for (const base of urls) {
-    try {
-      const [txRes, heightRes] = await Promise.all([
-        fetch(`${base}/transactions/confirmed/${cleanHash}`, { signal: AbortSignal.timeout(8000) }),
-        fetch(`${base}/chain/height`, { signal: AbortSignal.timeout(8000) }),
-      ]);
-
-      if (txRes.status === 404) {
-        saw404 = true;
-        continue;
-      }
-      if (!txRes.ok) {
-        throw new Error(`Sirius RPC /transactions/confirmed HTTP ${txRes.status}`);
-      }
-      if (!heightRes.ok) {
-        throw new Error(`Sirius RPC /chain/height HTTP ${heightRes.status}`);
-      }
-      const txJson = await txRes.json();
-      const heightJson = await heightRes.json();
-      const chainHeight = Number(uint64PairToBigInt(heightJson?.height));
-      return { tx: txJson, chainHeight };
-    } catch (err) {
-      lastErr = err;
+  for (const u of urls) {
+    if (!isAllowedSignerRpcUrl(u)) {
+      throw new Error(`Insecure non-HTTPS Sirius signer RPC URL refused: ${u}`);
     }
   }
-  if (saw404 && !lastErr) {
-    return { tx: null, chainHeight: 0 };
+
+  const requiredAgreement = Math.max(1, Math.min(urls.length, Math.floor(Number(minAgreement) || 1)));
+  const results = await Promise.all(
+    urls.map(async (base) => {
+      try {
+        const [txRes, heightRes] = await Promise.all([
+          fetchFn(`${base}/transactions/confirmed/${cleanHash}`, { signal: AbortSignal.timeout(8000) }),
+          fetchFn(`${base}/chain/height`, { signal: AbortSignal.timeout(8000) }),
+        ]);
+        if (txRes.status === 404) {
+          return { base, status: 'not_found' };
+        }
+        if (!txRes.ok) {
+          return { base, status: 'error', error: new Error(`Sirius RPC /transactions/confirmed HTTP ${txRes.status}`) };
+        }
+        if (!heightRes.ok) {
+          return { base, status: 'error', error: new Error(`Sirius RPC /chain/height HTTP ${heightRes.status}`) };
+        }
+        const txJson = await txRes.json();
+        const heightJson = await heightRes.json();
+        const chainHeight = Number(uint64PairToBigInt(heightJson?.height));
+        const fingerprint = canonicalBurnFingerprint(txJson, cleanHash);
+        if (!fingerprint) {
+          return { base, status: 'error', error: new Error(`Invalid or aggregate-inner Sirius tx payload from ${base}`) };
+        }
+        return { base, status: 'ok', tx: txJson, chainHeight, fingerprint };
+      } catch (err) {
+        return { base, status: 'error', error: err };
+      }
+    })
+  );
+
+  // Cross-validate distinct RPC results (Hunt #10 M-6): detect conflicting payloads immediately!
+  const okByFingerprint = new Map();
+  let notFoundCount = 0;
+  let lastErr = null;
+  for (const r of results) {
+    if (r.status === 'ok') {
+      if (!okByFingerprint.has(r.fingerprint)) okByFingerprint.set(r.fingerprint, []);
+      okByFingerprint.get(r.fingerprint).push(r);
+    } else if (r.status === 'not_found') {
+      notFoundCount += 1;
+    } else if (r.error) {
+      lastErr = r.error;
+    }
   }
-  if (saw404 && lastErr) {
-    // At least one node confirmed 404 while another errored; fail closed with RPC error if ambiguous,
-    // or return not-found when single URL returned 404.
-    throw lastErr;
+
+  if (okByFingerprint.size > 1) {
+    throw new Error(
+      `SIRIUS_RPC_PAYLOAD_MISMATCH: Independent Sirius RPC nodes returned conflicting confirmed tx payloads for ${cleanHash}`
+    );
+  }
+
+  if (okByFingerprint.size === 1) {
+    const agreed = Array.from(okByFingerprint.values())[0];
+    if (agreed.length >= requiredAgreement) {
+      // Conservative confirmation height: take the minimum chainHeight among agreeing nodes
+      const conservativeHeight = agreed.reduce((min, r) => Math.min(min, r.chainHeight), agreed[0].chainHeight);
+      return { tx: agreed[0].tx, chainHeight: conservativeHeight, agreedNodes: agreed.length };
+    }
+    throw new Error(
+      `INSUFFICIENT_SIRIUS_RPC_AGREEMENT: Only ${agreed.length}/${requiredAgreement} Sirius RPC endpoint(s) confirmed identical burn payload for ${cleanHash}`
+    );
+  }
+
+  if (notFoundCount > 0 && !lastErr) {
+    return { tx: null, chainHeight: 0, agreedNodes: 0 };
   }
   throw lastErr || new Error('All Sirius signer RPC URLs failed');
 }
@@ -153,11 +229,29 @@ function createBscEvmSignerServer(options = {}) {
     process.env.SIRIUS_SIGNER_RPC_URLS ||
     process.env.SIRIUS_SIGNER_RPC_URL ||
     (cfg.isMainnet
-      ? 'https://arcturus.xpxsirius.io,https://aldebaran.xpxsirius.io'
-      : 'https://api-2.testnet2.xpxsirius.io,http://api-2.testnet2.xpxsirius.io:3000');
+      ? 'https://arcturus.xpxsirius.io,https://aldebaran.xpxsirius.io,https://betelgeuse.xpxsirius.io'
+      : 'https://api-2.testnet2.xpxsirius.io');
+
+  const parsedRpcUrls = (Array.isArray(siriusRpcUrls) ? siriusRpcUrls : String(siriusRpcUrls || '').split(','))
+    .map((u) => String(u || '').trim().replace(/\/$/, ''))
+    .filter(Boolean);
+  if (!options.fetchSiriusTxAndHeight) {
+    for (const u of parsedRpcUrls) {
+      if (!isAllowedSignerRpcUrl(u)) {
+        throw new Error(`[${nodeName}] FAIL-CLOSED: Non-HTTPS Sirius signer RPC URL refused: ${u}`);
+      }
+    }
+  }
+  const minRpcAgreement =
+    options.minRpcAgreement !== undefined
+      ? Math.max(1, Number(options.minRpcAgreement))
+      : process.env.SIRIUS_SIGNER_MIN_RPC_AGREEMENT
+        ? Math.max(1, Number(process.env.SIRIUS_SIGNER_MIN_RPC_AGREEMENT))
+        : (cfg.isMainnet && parsedRpcUrls.length >= 2 ? 2 : 1);
 
   const fetchSiriusTxAndHeight =
-    options.fetchSiriusTxAndHeight || ((cleanHash) => defaultFetchSiriusTxAndHeight(siriusRpcUrls, cleanHash));
+    options.fetchSiriusTxAndHeight ||
+    ((cleanHash) => defaultFetchSiriusTxAndHeight(siriusRpcUrls, cleanHash, { minAgreement: minRpcAgreement }));
 
   // Forbidden burn sender addresses (prevents compromised clob-api self-transfer / hot-float / cold-issuer drain!)
   // Fail closed at startup on BOTH Mainnet AND Testnet soak unless ALL THREE public addresses
@@ -647,4 +741,6 @@ if (require.main === module) {
 
 module.exports = {
   createBscEvmSignerServer,
+  defaultFetchSiriusTxAndHeight,
+  canonicalBurnFingerprint,
 };
