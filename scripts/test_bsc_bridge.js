@@ -3099,6 +3099,20 @@ function createTempDb() {
       for (const r of batch2) {
         assert.ok(!b1Set.has(r.sirius_address), `Batch 2 must cover remaining unchecked forwarders (${r.sirius_address})`);
       }
+
+      // (h) Hunt #10 M-6 compose alignment: all SIRIUS_SIGNER_RPC_URLS in prod + soak compose files MUST be HTTPS-only
+      for (const composeFile of ['docker-compose.prod.yml', 'docker-compose.testnet-2of3-soak.yml']) {
+        const composeSrc = fs.readFileSync(path.join(__dirname, '..', composeFile), 'utf8');
+        const matches = [...composeSrc.matchAll(/SIRIUS_SIGNER_RPC_URLS:\s*(.+)/g)];
+        assert.ok(matches.length >= 3, `${composeFile} must configure SIRIUS_SIGNER_RPC_URLS for all 3 signers`);
+        for (const m of matches) {
+          const urls = m[1].trim().split(',').map((u) => u.trim()).filter(Boolean);
+          assert.ok(urls.length >= 1, `${composeFile} SIRIUS_SIGNER_RPC_URLS must be non-empty`);
+          for (const u of urls) {
+            assert.ok(u.startsWith('https://'), `${composeFile} has non-HTTPS signer RPC URL: ${u}`);
+          }
+        }
+      }
     } finally {
       clobDb.recordSiriusDeliveryAttempt = origRecord;
       db.close();
