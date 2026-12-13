@@ -2559,5 +2559,187 @@ function createTempDb() {
     }
   });
 
+  // =========================================================================
+  // 34. rc-3 Hunt #4 M-1 (strict tip freshness), Hunt #5 H-2 (legacy swap
+  //     relayer disabled by default), and Hunt #6 M-3 (fail-closed vault init)
+  // =========================================================================
+  await test('34. rc-3: Stale single Sirius node refused for NULL-hash reset, legacy swap relayer OFF by default, missing vault_account.json fails closed', async () => {
+    const l1Client = require('../dashboard/testnet2_client');
+    const relayer = require('../dashboard/bridge_relayer');
+    const swapApi = require('../dashboard/swap_api');
+    const { Deadline } = require('tsjs-xpx-chain-sdk');
+    const nemesisMs = Number(Deadline.timestampNemesisBlock || 1459468800) * 1000;
+    const nowMs = Date.now();
+
+    // (a) Hunt #4 M-1: Single lagging/stale node (height=9609284 > 0, but block timestamp is 7 days old!) MUST fail freshness!
+    const staleRelMs = BigInt(Math.max(1000, nowMs - 7 * 24 * 3600 * 1000 - nemesisMs));
+    const staleRes = await l1Client.verifySiriusTipFreshness({
+      force: true,
+      nowMs,
+      candidateUrls: ['https://stale-only.sirius.test'],
+      fetchFn: async (url) => {
+        if (url.endsWith('/chain/height')) return { height: [9609284, 0] };
+        if (url.endsWith('/block/9609284')) {
+          return { block: { timestamp: [Number(staleRelMs & 0xffffffffn), Number((staleRelMs >> 32n) & 0xffffffffn)] } };
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      },
+    });
+    assert.strictEqual(staleRes.ok, false, 'Single lagging Sirius node (7d old block) must fail tip freshness check');
+    assert.ok(String(staleRes.reason).startsWith('SIRIUS_TIP_STALE'), `Expected SIRIUS_TIP_STALE, got ${staleRes.reason}`);
+
+    // Fresh tip (15s old) MUST pass!
+    const freshRelMs = BigInt(Math.max(1000, nowMs - 15_000 - nemesisMs));
+    const freshRes = await l1Client.verifySiriusTipFreshness({
+      force: true,
+      nowMs,
+      candidateUrls: ['https://fresh.sirius.test'],
+      fetchFn: async (url) => {
+        if (url.endsWith('/chain/height')) return { height: [9650000, 0] };
+        if (url.endsWith('/block/9650000')) {
+          return { block: { timestamp: [Number(freshRelMs & 0xffffffffn), Number((freshRelMs >> 32n) & 0xffffffffn)] } };
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      },
+    });
+    assert.strictEqual(freshRes.ok, true, 'Fresh 15s-old Sirius tip must pass freshness check');
+
+    // Verify NULL-hash QUORUM_SIGNED claim is NOT released when overrideVerifySiriusTipFreshnessFn returns stale!
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-rc3-stale-'));
+    const db = clobDb.getDb(path.join(tmpDir, 'state.db'));
+    try {
+      const vaultAddr = '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3';
+      const cfg = { ...baseCfg, vaultAddress: vaultAddr };
+      const bscTx = '0x' + '61'.repeat(32);
+      const iface = new ethers.Interface(bridge.BRIDGE_ABI.vaultAbi);
+      const log = iface.encodeEventLog('Deposited', [
+        202n,
+        ethers.ZeroAddress,
+        SAMPLE_BSC_USER,
+        ethers.parseEther('0.01'),
+        10_000n,
+        VALID_TESTNET_SIRIUS,
+      ]);
+      const prov = {
+        getBlockNumber: async () => 1000,
+        getBlock: async () => ({ number: 980 }),
+        getTransactionReceipt: async () => ({
+          status: 1,
+          blockNumber: 950,
+          hash: bscTx,
+          logs: [{ address: vaultAddr, topics: log.topics, data: log.data }],
+        }),
+        getLogs: async () => [
+          {
+            address: vaultAddr,
+            transactionHash: bscTx,
+            blockNumber: 950,
+            blockHash: '0x' + '62'.repeat(32),
+            transactionIndex: 0,
+            index: 0,
+            removed: false,
+            topics: log.topics,
+            data: log.data,
+          },
+        ],
+        call: async () => '0x',
+      };
+      prov.provider = prov;
+
+      const oldTs = Date.now() - 10 * 60 * 1000;
+      clobDb.upsertBridgeTransfer(
+        {
+          transferId: 'IN:97:1602f94c:202',
+          direction: 'BSC_TO_SIRIUS',
+          networkEnv: 'testnet2',
+          token: 'BNB',
+          amountAtomic: '10000',
+          amountWei: ethers.parseEther('0.01').toString(),
+          feeWei: '0',
+          netPayoutWei: ethers.parseEther('0.01').toString(),
+          sourceTxHash: bscTx,
+          sourceBlock: 950,
+          confirmations: 50,
+          sourceAddress: SAMPLE_BSC_USER,
+          destAddress: VALID_TESTNET_SIRIUS,
+          status: 'QUORUM_SIGNED',
+          destTxHash: null,
+        },
+        db
+      );
+      db.prepare('UPDATE bridge_transfers SET created_at = ?, updated_at = ? WHERE transfer_id = ?').run(
+        oldTs,
+        oldTs,
+        'IN:97:1602f94c:202'
+      );
+
+      await relayer.scanAndSettleBscDeposits({
+        overrideConfig: cfg,
+        overrideProvider: prov,
+        customDb: db,
+        overrideExpiredRetryMs: 6 * 60 * 1000,
+        overrideFindExistingDeliveryFn: async () => null,
+        overrideVerifySiriusTipFreshnessFn: async () => ({ ok: false, reason: 'SIRIUS_TIP_STALE(ageSec=600000)' }),
+        overrideDeliverSiriusFn: async () => {
+          throw new Error('MUST NOT re-broadcast when Sirius tip is stale!');
+        },
+      });
+      assert.strictEqual(
+        clobDb.getBridgeTransferById('IN:97:1602f94c:202', db).status,
+        'QUORUM_SIGNED',
+        'NULL-hash QUORUM_SIGNED must stay locked when Sirius tip is stale'
+      );
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // (b) Hunt #5 H-2: Legacy swap_api relayer MUST stay disabled by default
+    const prevLegacySwap = process.env.ENABLE_LEGACY_SWAP_RELAYER;
+    delete process.env.ENABLE_LEGACY_SWAP_RELAYER;
+    try {
+      await swapApi.startAutoRelayer();
+      const st = swapApi.getRelayerStatus();
+      assert.strictEqual(st.active, false, 'Legacy swap_api relayer must stay inactive when ENABLE_LEGACY_SWAP_RELAYER is unset');
+    } finally {
+      if (prevLegacySwap !== undefined) process.env.ENABLE_LEGACY_SWAP_RELAYER = prevLegacySwap;
+    }
+
+    // (c) Hunt #6 M-3: Missing vault_account.json MUST fail closed (never silently mint a new key!)
+    const { execFileSync } = require('child_process');
+    const emptyCluster = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-rc3-vault-'));
+    try {
+      let threw = false;
+      try {
+        execFileSync(
+          process.execPath,
+          [
+            '-e',
+            'const cfg=require("./dashboard/testnet2_config"); cfg.VAULT_KEY_FILE=process.env.TEST_VAULT_FILE; require("./dashboard/testnet2_client").getOrInitVaultAccount();',
+          ],
+          {
+            cwd: path.resolve(__dirname, '..'),
+            env: {
+              ...process.env,
+              SIRIUS_NETWORK: 'testnet2',
+              SIRIUS_VAULT_PRIVATE_KEY: '',
+              SIRIUS_ALLOW_EPHEMERAL_VAULT_INIT: '',
+              TEST_VAULT_FILE: path.join(emptyCluster, 'missing_vault.json'),
+            },
+            stdio: 'pipe',
+          }
+        );
+      } catch (err) {
+        threw = true;
+        const msg = String(err.stderr || err.message || '');
+        assert.ok(msg.includes('refusing to silently generate a new vault key'), `Expected fail-closed vault refusal, got: ${msg}`);
+      }
+      assert.strictEqual(threw, true, 'Missing vault_account.json must throw instead of silently generating a key');
+      assert.strictEqual(fs.existsSync(path.join(emptyCluster, 'missing_vault.json')), false, 'No vault_account.json file should be created');
+    } finally {
+      fs.rmSync(emptyCluster, { recursive: true, force: true });
+    }
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();

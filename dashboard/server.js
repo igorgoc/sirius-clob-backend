@@ -35,7 +35,7 @@ const CLUSTER_DIR = path.join(ROOT_DIR, 'cluster');
 const SERVER_STARTED_AT = new Date().toISOString();
 const BUILD_COMMIT = (() => {
   const envCommit = (process.env.RENDER_GIT_COMMIT || process.env.GIT_COMMIT || '').trim();
-  if (envCommit) return envCommit.slice(0, 12);
+  if (envCommit && envCommit.toLowerCase() !== 'unknown') return envCommit.slice(0, 12);
   try {
     return execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: ROOT_DIR, encoding: 'utf8', timeout: 2000 }).trim() || 'unknown';
   } catch (_) {
@@ -4467,8 +4467,11 @@ async function startServerWithPreflightGuards() {
     console.warn('[Native L1 Exchange] Poller init notice:', l1Err.message);
   }
 
-  // Start autonomous BSC <-> Sirius Cross-Chain Swap Relayer, Bridge Relayer & Proof-of-Reserves Watchtower
-  swapApi.startAutoRelayer();
+  // Start canonical BSC <-> Sirius Bridge Relayer & Proof-of-Reserves Watchtower.
+  // Hunt #5 H-2: Legacy swap_api relayer (obsolete sink 0x71c83638...) is OFF by default!
+  if (process.env.ENABLE_LEGACY_SWAP_RELAYER === 'true') {
+    swapApi.startAutoRelayer();
+  }
   bridgeWatchtower.startWatchtower();
   if (bscBridgeQuorum.getRemoteBscSignerEndpoints().length > 0) {
     bscBridgeQuorum.refreshRemoteSignerMetadata().catch(() => {});

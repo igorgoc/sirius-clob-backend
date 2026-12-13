@@ -121,6 +121,7 @@ async function runChaosSuite() {
       owner: Account.generateNewAccount(config.NETWORK_TYPE),
       trade: Account.generateNewAccount(config.NETWORK_TYPE),
     }));
+    process.env.SIRIUS_ALLOW_EPHEMERAL_VAULT_INIT = 'true';
     const vault = testnetClient.getOrInitVaultAccount();
 
     const saveAcc = (o, t) => clobDb.saveTradingAccount({

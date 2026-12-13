@@ -397,7 +397,11 @@ async function main() {
   await test('Live10Acc P0-1: buildSettlementAggregateTx attaches 1-micro-XPX Vault anchor on pure P2P swaps', () => {
     const { Account, TransactionMapping } = require('tsjs-xpx-chain-sdk');
     const testnetClient = require('../dashboard/testnet2_client');
+    const prevEphemeral = process.env.SIRIUS_ALLOW_EPHEMERAL_VAULT_INIT;
+    process.env.SIRIUS_ALLOW_EPHEMERAL_VAULT_INIT = 'true';
     const vaultPub = testnetClient.getOrInitVaultAccount().publicKey.toUpperCase();
+    if (prevEphemeral === undefined) delete process.env.SIRIUS_ALLOW_EPHEMERAL_VAULT_INIT;
+    else process.env.SIRIUS_ALLOW_EPHEMERAL_VAULT_INIT = prevEphemeral;
     const ta1 = Account.generateNewAccount(168);
     const ta2 = Account.generateNewAccount(168);
     const o1 = Account.generateNewAccount(168);

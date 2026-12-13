@@ -383,6 +383,7 @@ async function scanAndSettleBscDeposits({
   overrideDeliverSiriusFn = null,
   overrideFindExistingDeliveryFn = null,
   overrideCheckSiriusTxFn = null,
+  overrideVerifySiriusTipFreshnessFn = null,
   overrideExpiredRetryMs = null,
   customDb = null,
 } = {}) {
@@ -587,13 +588,23 @@ async function scanAndSettleBscDeposits({
             continue;
           }
 
-          // Hunt #4 M-1: Before trusting a negative lookup to reset a QUORUM_SIGNED deposit,
-          // ensure we have a synced Sirius RPC height when running against real nodes.
+          // Hunt #4 M-1 (rc-3 strict): Before trusting a negative lookup to reset a QUORUM_SIGNED deposit
+          // (especially a NULL-hash claim with no cryptographic deadline), verify the Sirius node tip is
+          // ACTUALLY fresh (block timestamp within 10 min of wall clock) and non-regressing — NOT a single
+          // stale/lagging node answering while synced peers are unreachable!
           const isSiriusNodeSyncedForReset = async () => {
+            if (typeof overrideVerifySiriusTipFreshnessFn === 'function') {
+              const res = await overrideVerifySiriusTipFreshnessFn();
+              return Boolean(res && res.ok === true);
+            }
             if (overrideCheckSiriusTxFn) return true;
             try {
-              const sel = await l1Client.selectBestSiriusNode({ force: false });
-              return Number(sel?.maxHeight || 0) > 0;
+              const res = await l1Client.verifySiriusTipFreshness({ force: false });
+              if (!res || !res.ok) {
+                console.warn(`[BridgeRelayer] ⚠️ Refusing negative-lookup reset for ${transferId}: Sirius tip not fresh (${res?.reason || 'unknown'})`);
+                return false;
+              }
+              return true;
             } catch (_) {
               return false;
             }
