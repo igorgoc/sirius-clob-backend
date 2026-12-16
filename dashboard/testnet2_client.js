@@ -71,13 +71,18 @@ function parseSiriusHeight(resp) {
 }
 
 /**
- * Hunt #4 M-1 (rc-3 strict): Verify that the selected Sirius node tip is ACTUALLY fresh and non-regressing
- * (not a single lagging node answering while synced peers are unreachable):
- *   1. Height > 0 and >= lastKnownGoodSiriusHeight (monotonic high-water mark)
+ * Hunt #4 M-1 + Hunt #11 H-2 (rc-5 strict): Verify that the selected Sirius node tip is ACTUALLY fresh,
+ * non-regressing against persisted high-water height, AND (when resetting an unconfirmed/expired tx)
+ * has finalized a block timestamp strictly at/past `minBlockWallMs` (the tx's Catapult deadline + skew buffer):
+ *   1. Height > 0 and >= max(lastKnownGoodSiriusHeight, persistedHighWater)
  *   2. /block/<height> Catapult timestamp + nemesis epoch is within maxAgeMs of wall clock
+ *   3. If minBlockWallMs > 0, blockWallMs >= minBlockWallMs (cryptographic proof tx deadline passed on-chain!)
  */
 async function verifySiriusTipFreshness({
   maxAgeMs = MAX_TIP_BLOCK_AGE_MS,
+  minBlockWallMs = 0,
+  readHighWaterFn = null,
+  persistHighWaterFn = null,
   force = false,
   candidateUrls = null,
   fetchFn = null,
@@ -89,10 +94,20 @@ async function verifySiriusTipFreshness({
   if (!Number.isFinite(height) || height <= 0 || !bestUrl) {
     return { ok: false, reason: 'NO_SIRIUS_HEIGHT', height: 0, ageMs: null, bestUrl };
   }
-  if (lastKnownGoodSiriusHeight > 0 && height < lastKnownGoodSiriusHeight) {
+  let persistedHighWater = 0;
+  if (typeof readHighWaterFn === 'function') {
+    try {
+      persistedHighWater = Number(readHighWaterFn()) || 0;
+    } catch (_) {}
+  }
+  const effectiveHighWater = Math.max(
+    !candidateUrls && !fetchFn ? lastKnownGoodSiriusHeight : 0,
+    persistedHighWater
+  );
+  if (effectiveHighWater > 0 && height < effectiveHighWater) {
     return {
       ok: false,
-      reason: `SIRIUS_HEIGHT_REGRESSION(${height}<${lastKnownGoodSiriusHeight})`,
+      reason: `SIRIUS_HEIGHT_REGRESSION(${height}<${effectiveHighWater})`,
       height,
       ageMs: null,
       bestUrl,
@@ -119,13 +134,30 @@ async function verifySiriusTipFreshness({
       reason: `SIRIUS_TIP_STALE(ageSec=${Math.round(ageMs / 1000)},maxSec=${Math.round(maxAgeMs / 1000)})`,
       height,
       ageMs,
+      blockWallMs,
+      bestUrl,
+    };
+  }
+  const reqMinWall = Number(minBlockWallMs) || 0;
+  if (reqMinWall > 0 && blockWallMs < reqMinWall) {
+    return {
+      ok: false,
+      reason: `SIRIUS_TIP_BEFORE_DEADLINE(blockWallMs=${blockWallMs}<required=${reqMinWall})`,
+      height,
+      ageMs,
+      blockWallMs,
       bestUrl,
     };
   }
   if (!candidateUrls && !fetchFn && height > lastKnownGoodSiriusHeight) {
     lastKnownGoodSiriusHeight = height;
   }
-  return { ok: true, reason: null, height, ageMs, bestUrl };
+  if (typeof persistHighWaterFn === 'function' && height > persistedHighWater) {
+    try {
+      persistHighWaterFn(height);
+    } catch (_) {}
+  }
+  return { ok: true, reason: null, height, ageMs, blockWallMs, bestUrl };
 }
 
 function resetNodeHeightCacheForTests() {

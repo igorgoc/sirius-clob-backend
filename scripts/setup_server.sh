@@ -141,8 +141,8 @@ systemctl enable --now docker fail2ban unattended-upgrades
 # -----------------------------------------------------------------------------
 # Step 2: Create unprivileged users & directory layout
 # -----------------------------------------------------------------------------
-echo "Creating unprivileged service users (UIDs 1001-1004)..."
-for pair in "sirius-signer1:1001" "sirius-signer2:1002" "sirius-signer3:1003" "sirius-api:1004"; do
+echo "Creating unprivileged service users (UIDs 1001-1004, 1011-1013)..."
+for pair in "sirius-signer1:1001" "sirius-signer2:1002" "sirius-signer3:1003" "sirius-api:1004" "sirius-bsc-signer1:1011" "sirius-bsc-signer2:1012" "sirius-bsc-signer3:1013"; do
   uname="${pair%%:*}"
   uid="${pair##*:}"
   if ! id "$uname" >/dev/null 2>&1; then
@@ -152,13 +152,18 @@ for pair in "sirius-signer1:1001" "sirius-signer2:1002" "sirius-signer3:1003" "s
 done
 
 mkdir -p "$APP_DIR/data/sqlite" "$APP_DIR/data/node1" "$APP_DIR/data/node2" "$APP_DIR/data/node3" \
+         "$APP_DIR/data/bsc-signer-1" "$APP_DIR/data/bsc-signer-2" "$APP_DIR/data/bsc-signer-3" \
          "$APP_DIR/secrets/node1" "$APP_DIR/secrets/node2" "$APP_DIR/secrets/node3" \
          "$ETC_DIR/secrets" "$BACKUP_DIR"
-chmod 700 "$ETC_DIR" "$ETC_DIR/secrets" "$APP_DIR/secrets" "$BACKUP_DIR"
+chmod 700 "$ETC_DIR" "$ETC_DIR/secrets" "$APP_DIR/secrets" "$BACKUP_DIR" \
+          "$APP_DIR/data/bsc-signer-1" "$APP_DIR/data/bsc-signer-2" "$APP_DIR/data/bsc-signer-3"
 chown 1001:1001 "$APP_DIR/data/node1" "$APP_DIR/secrets/node1"
 chown 1002:1002 "$APP_DIR/data/node2" "$APP_DIR/secrets/node2"
 chown 1003:1003 "$APP_DIR/data/node3" "$APP_DIR/secrets/node3"
 chown 1004:1004 "$APP_DIR/data/sqlite"
+chown 1011:1011 "$APP_DIR/data/bsc-signer-1"
+chown 1012:1012 "$APP_DIR/data/bsc-signer-2"
+chown 1013:1013 "$APP_DIR/data/bsc-signer-3"
 
 # Sync repo into /opt/sirius-clob if running from elsewhere
 if [ "$REPO_DIR" != "$APP_DIR" ]; then
@@ -227,6 +232,12 @@ HOST=0.0.0.0
 SIRIUS_NETWORK=mainnet
 SIRIUS_NODE_URL=https://betelgeuse.xpxsirius.io
 BRIDGE_MODE=single_host_capped
+TRUST_CLOUDFLARE_PROXY=true
+
+# Required Sirius Mainnet public addresses for isolated signer forbiddenBurnSenders (FILL IN before boot!)
+SIRIUS_MAINNET_BRIDGE_ADDRESS=
+SIRIUS_MAINNET_HOT_FLOAT_ADDRESS=
+SIRIUS_MAINNET_COLD_ISSUER_ADDRESS=
 
 BSC_MAINNET_BNB_MAX_SINGLE=${CAP_BNB_SINGLE}
 BSC_MAINNET_BNB_MAX_DAILY=${CAP_BNB_DAILY}
@@ -237,16 +248,19 @@ BSC_MAINNET_USDT_MAX_SINGLE=${CAP_USDT_SINGLE}
 BSC_MAINNET_USDT_MAX_DAILY=${CAP_USDT_DAILY}
 BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT=${CAP_USDT_TOTAL}
 SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT=${CAP_USDT_FLOAT}
+EOF
+chmod 600 "$ETC_DIR/api.env"
 
+cat >"$ETC_DIR/telegram.env" <<EOF
 BRIDGE_TELEGRAM_BOT_TOKEN=${TG_TOKEN}
 BRIDGE_TELEGRAM_CHAT_ID=${TG_CHAT_ID}
 EOF
-chmod 600 "$ETC_DIR/api.env"
+chmod 600 "$ETC_DIR/telegram.env"
 
 cat >/etc/cron.d/sirius-backup <<EOF
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
-30 2 * * * root AGE_RECIPIENTS_FILE=$ETC_DIR/backup_age_recipients.txt BACKUP_REMOTE="$BACKUP_REMOTE" SQLITE_DB=$APP_DIR/data/sqlite/clob.db SECRETS_DIR=$APP_DIR/secrets $APP_DIR/scripts/backup_encrypted.sh >> /var/log/sirius-backup.log 2>&1
+30 2 * * * root AGE_RECIPIENTS_FILE=$ETC_DIR/backup_age_recipients.txt BACKUP_REMOTE="$BACKUP_REMOTE" SQLITE_DB=$APP_DIR/data/sqlite/clob_state.db SECRETS_DIR=$APP_DIR/secrets $APP_DIR/scripts/backup_encrypted.sh >> /var/log/sirius-backup.log 2>&1
 EOF
 chmod 644 /etc/cron.d/sirius-backup
 

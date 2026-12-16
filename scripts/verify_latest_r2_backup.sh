@@ -87,32 +87,56 @@ if find "$WORK/extracted" -name 'validator_key.json' -print -quit | grep -q .; t
 fi
 echo "  [OK] Zero plaintext validator_key.json files found"
 
-# Verify SQLite DB if present in this backup
-if [ -f "$WORK/extracted/clob.db" ]; then
+# Verify SQLite DB (Hunt #11 H-1: FAIL CLOSED if clob_state.db/clob.db is missing unless ALLOW_EMPTY_DB=true!)
+RESTORED_DB=""
+if [ -f "$WORK/extracted/clob_state.db" ]; then
+  RESTORED_DB="$WORK/extracted/clob_state.db"
+elif [ -f "$WORK/extracted/clob.db" ]; then
+  RESTORED_DB="$WORK/extracted/clob.db"
+fi
+
+if [ -n "$RESTORED_DB" ]; then
   if command -v sqlite3 >/dev/null 2>&1; then
-    INTEGRITY="$(sqlite3 "$WORK/extracted/clob.db" 'PRAGMA integrity_check;')"
+    INTEGRITY="$(sqlite3 "$RESTORED_DB" 'PRAGMA integrity_check;')"
     if [ "$INTEGRITY" != "ok" ]; then
       echo "  [FAIL] SQLite PRAGMA integrity_check failed: $INTEGRITY" >&2
       exit 1
     fi
-    echo "  [OK] SQLite PRAGMA integrity_check: ok"
+    echo "  [OK] SQLite PRAGMA integrity_check ($(basename "$RESTORED_DB")): ok"
 
     if [ -f "$WORK/extracted/row_counts.txt" ]; then
-      sqlite3 "$WORK/extracted/clob.db" \
+      sqlite3 "$RESTORED_DB" \
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;" | \
         while IFS= read -r tbl; do
           [ -z "$tbl" ] && continue
-          cnt="$(sqlite3 "$WORK/extracted/clob.db" "SELECT COUNT(*) FROM \"$tbl\";")"
+          cnt="$(sqlite3 "$RESTORED_DB" "SELECT COUNT(*) FROM \"$tbl\";")"
           printf '%s=%s\n' "$tbl" "$cnt"
         done > "$WORK/restored_counts.txt"
       diff -u "$WORK/extracted/row_counts.txt" "$WORK/restored_counts.txt"
       echo "  [OK] SQLite per-table row counts match 100%"
     fi
+
+    # Verify any backed-up isolated BSC signer anti-equivocation journals
+    if [ -d "$WORK/extracted/signer-journals" ]; then
+      find "$WORK/extracted/signer-journals" -type f -name '*.db' | while IFS= read -r jdb; do
+        j_int="$(sqlite3 "$jdb" 'PRAGMA integrity_check;')"
+        if [ "$j_int" != "ok" ]; then
+          echo "  [FAIL] Signer journal integrity_check failed ($jdb): $j_int" >&2
+          exit 1
+        fi
+        echo "  [OK] Signer journal integrity_check ($(basename "$jdb")): ok"
+      done
+    fi
   else
-    echo "  [WARN] sqlite3 not installed locally — skipped PRAGMA check (clob.db present)"
+    echo "  [WARN] sqlite3 not installed locally — skipped PRAGMA check ($(basename "$RESTORED_DB") present)"
   fi
 else
-  echo "  [INFO] No clob.db in this backup yet (pre-Mainnet archive — deployments & templates verified)"
+  if [ "${ALLOW_EMPTY_DB:-false}" = "true" ]; then
+    echo "  [WARN] No clob_state.db/clob.db in this backup (allowed because ALLOW_EMPTY_DB=true)"
+  else
+    echo "  [FAIL] Missing clob_state.db inside encrypted backup archive! Backup is incomplete." >&2
+    exit 1
+  fi
 fi
 
 echo ""

@@ -223,6 +223,21 @@ backup_sqlite_before_restart() {
   fi
 }
 
+ensure_signer_data_dirs() {
+  # Hunt #11 M-8: Ensure isolated bsc-signer-1..3 bind dirs exist with UIDs 1011..1013 so SQLite never hits SQLITE_CANTOPEN
+  local data_root="$REPO_DIR/data"
+  if [[ "$COMPOSE_FILE" == *soak* ]]; then
+    data_root="$REPO_DIR/soak-data"
+  fi
+  for idx in 1 2 3; do
+    local uid=$((1010 + idx))
+    local dir="$data_root/bsc-signer-$idx"
+    mkdir -p "$dir"
+    chown "$uid:$uid" "$dir" 2>/dev/null || true
+    chmod 700 "$dir" 2>/dev/null || true
+  done
+}
+
 verify_post_start() {
   echo "=== Verifying health ($HEALTH_URL) ==="
   local ok=false
@@ -241,6 +256,35 @@ verify_post_start() {
   fi
   echo "[OK] Health check passed: $(curl -sf "$HEALTH_URL")"
 
+  # Hunt #11 M-8: Also verify isolated BSC EVM signers (bsc-signer-1..3) are alive and healthy (>= 2-of-3 quorum)!
+  echo "=== Verifying isolated BSC EVM signers (bsc-signer-1..3) ==="
+  local healthy_signers=0
+  for idx in 1 2 3; do
+    local port=$((7000 + idx))
+    local s_ok=false
+    for _ in 1 2 3; do
+      local s_health=""
+      s_health="$(SIRIUS_SECRETS_DIR="$RAM_DIR" docker compose -f "$COMPOSE_FILE" exec -T clob-api node -e "fetch('http://bsc-signer-${idx}:${port}/health',{signal:AbortSignal.timeout(4000)}).then(r=>r.text()).then(t=>console.log(t)).catch(()=>process.exit(1))" 2>/dev/null || true)"
+      if echo "$s_health" | grep -q '"ok":true'; then
+        s_ok=true
+        break
+      fi
+      sleep 2
+    done
+    if [ "$s_ok" = true ]; then
+      echo "  [OK] bsc-signer-${idx} healthy"
+      healthy_signers=$((healthy_signers + 1))
+    else
+      echo "  [WARN] bsc-signer-${idx} NOT healthy on port ${port}" >&2
+    fi
+  done
+  if [ "$healthy_signers" -lt 2 ]; then
+    echo "[FAIL] Only ${healthy_signers}/3 isolated BSC signers are healthy (need >= 2 for quorum)!" >&2
+    echo "       Inspect logs: sudo docker compose -f $COMPOSE_FILE logs bsc-signer-1 bsc-signer-2 bsc-signer-3" >&2
+    exit 1
+  fi
+  echo "[OK] Isolated BSC signer quorum verified (${healthy_signers}/3 UP)."
+
   echo "=== Running Zero-Keys-On-Disk Audit ==="
   bash "$REPO_DIR/scripts/check_no_keys_on_disk.sh"
 }
@@ -253,6 +297,7 @@ if [ "$MODE" = "rollback" ]; then
   fi
   echo "=== Rolling back $IMAGE_NAME -> $ROLLBACK_IMAGE ==="
   backup_sqlite_before_restart
+  ensure_signer_data_dirs
   docker tag "$ROLLBACK_IMAGE" "$IMAGE_NAME"
   SIRIUS_SECRETS_DIR="$RAM_DIR" docker compose -f "$COMPOSE_FILE" up -d --force-recreate
   verify_post_start
@@ -306,6 +351,7 @@ docker build --build-arg "GIT_COMMIT=$NEW_SHA" -t "$IMAGE_NAME" "$REPO_DIR"
 echo "=== 4. Pre-restart transfer check, SQLite snapshot & Recreating Compose stack ($COMPOSE_FILE) ==="
 check_in_flight_transfers_before_restart
 backup_sqlite_before_restart
+ensure_signer_data_dirs
 SIRIUS_SECRETS_DIR="$RAM_DIR" docker compose -f "$COMPOSE_FILE" up -d --force-recreate
 
 verify_post_start

@@ -31,6 +31,7 @@ const { ethers } = require('ethers');
 const bridgeQuorum = require('../dashboard/bsc_bridge_quorum');
 const bridgeWatchtower = require('../dashboard/bridge_watchtower');
 const bridgeAlerts = require('../dashboard/bridge_alerts');
+const clobDb = require('../dashboard/clob_db');
 
 const FORBIDDEN_KEY_PATTERN = /(?:_PK$|PRIVATE_KEY|PASSPHRASE|MNEMONIC)/i;
 
@@ -126,14 +127,27 @@ async function runExternalWatchtowerCycle({
     );
   }
 
-  // 3. Poll Timelock & Vault governance/security events (uses optional stateFile cursor)
+  // 3. Poll Timelock & Vault governance/security events (seeds SQLite cursor from optional stateFile)
   let savedBlock = null;
+  let savedWithdrawnBlock = null;
   try {
-    if (fs.existsSync(stateFile)) {
+    if (stateFile && fs.existsSync(stateFile)) {
       const st = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
       if (Number.isInteger(st.lastBlock)) savedBlock = st.lastBlock;
+      if (Number.isInteger(st.lastWithdrawnBlock)) savedWithdrawnBlock = st.lastWithdrawnBlock;
     }
   } catch (_) {}
+
+  if (savedBlock !== null) {
+    try {
+      clobDb.setBridgeCursor(`watchtower_gov_block_${cfg.networkEnv}`, String(savedBlock));
+    } catch (_) {}
+  }
+  if (savedWithdrawnBlock !== null && cfg.vaultAddress) {
+    try {
+      clobDb.setBridgeCursor(`wt_withdrawn:${cfg.networkEnv}:${cfg.vaultAddress.toLowerCase()}`, String(savedWithdrawnBlock));
+    } catch (_) {}
+  }
 
   const gov = await bridgeWatchtower.pollGovernanceEvents({
     overrideConfig: cfg,
@@ -148,14 +162,28 @@ async function runExternalWatchtowerCycle({
     alertFn,
   });
 
-  if (gov.ok && Number.isInteger(gov.toBlock)) {
+  if ((gov.ok && Number.isInteger(gov.toBlock)) || (withdrawalAudit.ok && Number.isInteger(withdrawalAudit.toBlock))) {
     try {
-      fs.writeFileSync(stateFile, JSON.stringify({ lastBlock: gov.toBlock, updatedAt: new Date().toISOString() }));
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({
+          lastBlock: Number.isInteger(gov.toBlock) ? gov.toBlock : savedBlock,
+          lastWithdrawnBlock: Number.isInteger(withdrawalAudit.toBlock) ? withdrawalAudit.toBlock : savedWithdrawnBlock,
+          updatedAt: new Date().toISOString(),
+        })
+      );
     } catch (_) {}
   }
 
-  // 4. Ping dead-man's-switch heartbeat ONLY after cycle completes cleanly
-  const heartbeat = await pingDeadMansSwitch(heartbeatUrl, fetchFn);
+  // 4. Hunt #11 M-4: Ping dead-man's-switch heartbeat ONLY when health, reserves, gov, and withdrawal checks succeeded!
+  const cycleHealthy =
+    Boolean(health && health.ok) &&
+    Boolean(reserves && reserves.bscVaultReachable !== false) &&
+    Boolean(gov && gov.ok) &&
+    Boolean(withdrawalAudit && withdrawalAudit.ok);
+  const heartbeat = cycleHealthy
+    ? await pingDeadMansSwitch(heartbeatUrl, fetchFn)
+    : { pinged: false, reason: 'watchtower_check_failed' };
 
   return { ok: true, health, reserves, gov, withdrawalAudit, heartbeat, previousBlock: savedBlock };
 }

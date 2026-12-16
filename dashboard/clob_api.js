@@ -3038,7 +3038,16 @@ function registerHeartbeat(req) {
   checkAndRecordNonce(callerKey, req.nonce, req.expiry);
 
   const rawMarkets = req.markets || req.pair || req.market || ['XPX/USDT'];
-  const markets = Array.isArray(rawMarkets) ? rawMarkets : [String(rawMarkets)];
+  const ALLOWED_COD_MARKETS = new Set(['XPX/USDT', 'XPX/BNB']);
+  const markets = Array.from(
+    new Set(
+      (Array.isArray(rawMarkets) ? rawMarkets : [String(rawMarkets)])
+        .slice(0, 10)
+        .map((m) => String(m || '').trim().toUpperCase().replace('_', '/'))
+        .filter((m) => ALLOWED_COD_MARKETS.has(m))
+    )
+  );
+  if (markets.length === 0) markets.push('XPX/USDT');
 
   const now = Date.now();
   const entry = clobDb.upsertCodRegistrationAtomic(callerKey, { timeoutMs, markets, now });

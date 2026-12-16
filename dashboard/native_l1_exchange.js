@@ -39,8 +39,10 @@ const TX_TYPE = {
 
 const MAX_OFFER_DURATION_BLOCKS = 57600; // ~10 days at 15s/block on Mainnet & Testnet 2
 const DEFAULT_OFFER_DURATION_BLOCKS = 57600;
-// Hunt #10 L-2: Cap matched legs at 50 so maxFee (450k + 50*25k = 1.70 XPX) NEVER exceeds the wallet's 2.00 XPX hard cap!
+// Hunt #10 L-2 + Hunt #11 H-8: Cap matched legs at 50 total (25 per hop on 2-hop swaps) so
+// maxFee (450k + 50*25k = 1.70 XPX) NEVER exceeds the wallet's 2.00 XPX hard cap!
 const MAX_MATCHED_OFFERS_PER_TX = 50;
+const MAX_2HOP_LEGS_PER_HOP = Math.floor(MAX_MATCHED_OFFERS_PER_TX / 2);
 const BASE_DECIMALS = 6; // XPX has 6 decimals (1 XPX = 1,000,000 micro-XPX)
 const ONE_XPX_ATOMIC = 1_000_000n;
 const PRICE_TICK_SCALE = 1e8; // Compatible with existing CLOB depth ladder price_tick (10^8 scale)
@@ -949,10 +951,10 @@ function compute2HopSweepPlan({
     // BUY BNB paying USDT => Hop 1: USDT -> XPX (xpx_usdt raw_asks), Hop 2: XPX -> BNB (xpx_bnb raw_bids)
     hop1Pair = 'xpx_usdt';
     hop2Pair = 'xpx_bnb';
-    const hop1Book = filterEligible(xpxUsdtDepth?.raw_asks);
-    const hop2Book = filterEligible(xpxBnbDepth?.raw_bids);
+    const hop1Book = filterEligible(xpxUsdtDepth?.raw_asks).slice(0, MAX_2HOP_LEGS_PER_HOP);
+    const hop2Book = filterEligible(xpxBnbDepth?.raw_bids).slice(0, MAX_2HOP_LEGS_PER_HOP);
 
-    // Maximum XPX Hop 1 can produce
+    // Maximum XPX Hop 1 can produce (strictly within the reachable MAX_2HOP_LEGS_PER_HOP cap!)
     let maxHop1Xpx = 0n;
     for (const o of hop1Book) {
       maxHop1Xpx += BigInt(o.remainingXpxAtomic || 0);
@@ -973,7 +975,7 @@ function compute2HopSweepPlan({
       let gotBnb = 0n;
       let spentXpx = 0n;
       for (const o of hop2Book) {
-        if (remBnb <= 0n || remXpx <= 0n || legs.length >= MAX_MATCHED_OFFERS_PER_TX) break;
+        if (remBnb <= 0n || remXpx <= 0n || legs.length >= MAX_2HOP_LEGS_PER_HOP) break;
         const availBnb = BigInt(o.amountAtomic);
         let matchBnb = remBnb < availBnb ? remBnb : availBnb;
         let costXpx = computeSellOfferCost(BigInt(o.initialCostAtomic), BigInt(o.initialAmountAtomic), matchBnb);
@@ -1019,7 +1021,7 @@ function compute2HopSweepPlan({
       let gotXpx = 0n;
       let spentUsdt = 0n;
       for (const o of hop1Book) {
-        if (gotXpx >= neededXpx || legs.length >= MAX_MATCHED_OFFERS_PER_TX) break;
+        if (gotXpx >= neededXpx || legs.length >= MAX_2HOP_LEGS_PER_HOP) break;
         const needMore = neededXpx - gotXpx;
         const res = solveMinMosaicForAtLeastXpx(o, needMore);
         if (res.mosaicAmount <= 0n || res.costXpx <= 0n) continue;
@@ -1064,9 +1066,10 @@ function compute2HopSweepPlan({
     // SELL BNB for USDT => Hop 1: BNB -> XPX (xpx_bnb raw_asks), Hop 2: XPX -> USDT (xpx_usdt raw_bids)
     hop1Pair = 'xpx_bnb';
     hop2Pair = 'xpx_usdt';
-    const hop1Book = filterEligible(xpxBnbDepth?.raw_asks);
-    const hop2Book = filterEligible(xpxUsdtDepth?.raw_bids);
+    const hop1Book = filterEligible(xpxBnbDepth?.raw_asks).slice(0, MAX_2HOP_LEGS_PER_HOP);
+    const hop2Book = filterEligible(xpxUsdtDepth?.raw_bids).slice(0, MAX_2HOP_LEGS_PER_HOP);
 
+    // Sum strictly over the reachable top MAX_2HOP_LEGS_PER_HOP offers (Hunt #11 H-8)
     let maxHop2Xpx = 0n;
     for (const o of hop2Book) {
       maxHop2Xpx += BigInt(o.remainingXpxAtomic || 0);
@@ -1080,42 +1083,71 @@ function compute2HopSweepPlan({
       };
     }
 
-    // Solve Hop 1: sell up to targetBnbAtomic BNB for XPX, capped so produced XPX <= maxHop2Xpx
-    let remBnb = targetBnbAtomic;
-    let remXpxCap = maxHop2Xpx;
-    let spentBnb = 0n;
-    let gotXpx = 0n;
-    for (const o of hop1Book) {
-      if (remBnb <= 0n || remXpxCap <= 0n || hop1Legs.length >= MAX_MATCHED_OFFERS_PER_TX) break;
-      const availBnb = BigInt(o.amountAtomic);
-      let matchBnb = remBnb < availBnb ? remBnb : availBnb;
-      let recvXpx = computeBuyOfferCost(BigInt(o.initialCostAtomic), BigInt(o.initialAmountAtomic), matchBnb);
-      const maxOfferXpx = o.residualCostAtomic !== null && o.residualCostAtomic !== undefined
-        ? BigInt(o.residualCostAtomic)
-        : recvXpx;
-      const effectiveCap = maxOfferXpx < remXpxCap ? maxOfferXpx : remXpxCap;
-      if (recvXpx > effectiveCap) {
-        const capped = solveMatchMosaicForTargetXpx(o, effectiveCap);
-        matchBnb = capped.mosaicAmount;
-        recvXpx = capped.costXpx;
+    const solveSellHop1 = (xpxCap) => {
+      const legs = [];
+      let remBnb = targetBnbAtomic;
+      let remXpxCap = xpxCap;
+      let spentBnb = 0n;
+      let gotXpx = 0n;
+      for (const o of hop1Book) {
+        if (remBnb <= 0n || remXpxCap <= 0n || legs.length >= MAX_2HOP_LEGS_PER_HOP) break;
+        const availBnb = BigInt(o.amountAtomic);
+        let matchBnb = remBnb < availBnb ? remBnb : availBnb;
+        let recvXpx = computeBuyOfferCost(BigInt(o.initialCostAtomic), BigInt(o.initialAmountAtomic), matchBnb);
+        const maxOfferXpx = o.residualCostAtomic !== null && o.residualCostAtomic !== undefined
+          ? BigInt(o.residualCostAtomic)
+          : recvXpx;
+        const effectiveCap = maxOfferXpx < remXpxCap ? maxOfferXpx : remXpxCap;
+        if (recvXpx > effectiveCap) {
+          const capped = solveMatchMosaicForTargetXpx(o, effectiveCap);
+          matchBnb = capped.mosaicAmount;
+          recvXpx = capped.costXpx;
+        }
+        if (matchBnb <= 0n || recvXpx <= 0n) continue;
+        legs.push({
+          hop: 1,
+          makerPublicKey: o.owner,
+          catapultOfferType: o.catapultType,
+          mosaicId: SUPPORTED_PAIRS.xpx_bnb.quoteMosaicId,
+          mosaicAmountAtomic: matchBnb.toString(),
+          costXpxAtomic: recvXpx.toString(),
+          makerPriceQuotePerXpx: o.priceQuotePerXpx,
+        });
+        spentBnb += matchBnb;
+        gotXpx += recvXpx;
+        remBnb -= matchBnb;
+        remXpxCap -= recvXpx;
       }
-      if (matchBnb <= 0n || recvXpx <= 0n) continue;
-      hop1Legs.push({
-        hop: 1,
-        makerPublicKey: o.owner,
-        catapultOfferType: o.catapultType,
-        mosaicId: SUPPORTED_PAIRS.xpx_bnb.quoteMosaicId,
-        mosaicAmountAtomic: matchBnb.toString(),
-        costXpxAtomic: recvXpx.toString(),
-        makerPriceQuotePerXpx: o.priceQuotePerXpx,
-      });
-      spentBnb += matchBnb;
-      gotXpx += recvXpx;
-      remBnb -= matchBnb;
-      remXpxCap -= recvXpx;
-    }
+      return { legs, spentBnb, gotXpx };
+    };
 
-    if (hop1Legs.length === 0 || gotXpx <= 0n) {
+    const solveSellHop2 = (xpxBudget) => {
+      const legs = [];
+      let remXpxToSpend = xpxBudget;
+      let spentXpx = 0n;
+      let gotUsdt = 0n;
+      for (const o of hop2Book) {
+        if (remXpxToSpend <= 0n || legs.length >= MAX_2HOP_LEGS_PER_HOP) break;
+        const res = solveMatchMosaicForTargetXpx(o, remXpxToSpend);
+        if (res.mosaicAmount <= 0n || res.costXpx <= 0n) continue;
+        legs.push({
+          hop: 2,
+          makerPublicKey: o.owner,
+          catapultOfferType: o.catapultType,
+          mosaicId: SUPPORTED_PAIRS.xpx_usdt.quoteMosaicId,
+          mosaicAmountAtomic: res.mosaicAmount.toString(),
+          costXpxAtomic: res.costXpx.toString(),
+          makerPriceQuotePerXpx: o.priceQuotePerXpx,
+        });
+        spentXpx += res.costXpx;
+        gotUsdt += res.mosaicAmount;
+        remXpxToSpend -= res.costXpx;
+      }
+      return { legs, spentXpx, gotUsdt };
+    };
+
+    let h1 = solveSellHop1(maxHop2Xpx);
+    if (h1.legs.length === 0 || h1.gotXpx <= 0n) {
       return {
         ok: false,
         code: 'NO_LIQUIDITY',
@@ -1124,29 +1156,18 @@ function compute2HopSweepPlan({
       };
     }
 
-    // Solve Hop 2: spend <= gotXpx XPX into xpx_usdt raw_bids to receive USDT
-    let remXpxToSpend = gotXpx;
-    let spentXpx = 0n;
-    let gotUsdt = 0n;
-    for (const o of hop2Book) {
-      if (remXpxToSpend <= 0n || hop2Legs.length >= MAX_MATCHED_OFFERS_PER_TX) break;
-      const res = solveMatchMosaicForTargetXpx(o, remXpxToSpend);
-      if (res.mosaicAmount <= 0n || res.costXpx <= 0n) continue;
-      hop2Legs.push({
-        hop: 2,
-        makerPublicKey: o.owner,
-        catapultOfferType: o.catapultType,
-        mosaicId: SUPPORTED_PAIRS.xpx_usdt.quoteMosaicId,
-        mosaicAmountAtomic: res.mosaicAmount.toString(),
-        costXpxAtomic: res.costXpx.toString(),
-        makerPriceQuotePerXpx: o.priceQuotePerXpx,
-      });
-      spentXpx += res.costXpx;
-      gotUsdt += res.mosaicAmount;
-      remXpxToSpend -= res.costXpx;
+    let h2 = solveSellHop2(h1.gotXpx);
+    // Hunt #11 H-8: Back-propagate Hop 2 XPX absorption into Hop 1 so SELL BNB never strands excess unconverted XPX!
+    for (let iter = 0; iter < 3 && h2.spentXpx > 0n && h1.gotXpx > h2.spentXpx; iter++) {
+      const nextH1 = solveSellHop1(h2.spentXpx);
+      if (nextH1.legs.length === 0 || nextH1.gotXpx <= 0n) break;
+      const nextH2 = solveSellHop2(nextH1.gotXpx);
+      if (nextH2.legs.length === 0 || nextH2.gotUsdt <= 0n || nextH2.spentXpx > nextH1.gotXpx) break;
+      h1 = nextH1;
+      h2 = nextH2;
     }
 
-    if (hop2Legs.length === 0 || gotUsdt <= 0n || spentXpx > gotXpx) {
+    if (h2.legs.length === 0 || h2.gotUsdt <= 0n || h2.spentXpx > h1.gotXpx) {
       return {
         ok: false,
         code: 'NO_LIQUIDITY',
@@ -1155,10 +1176,12 @@ function compute2HopSweepPlan({
       };
     }
 
-    hop1XpxReceived = gotXpx;
-    hop2XpxSpent = spentXpx;
-    totalBnbAtomic = spentBnb;
-    totalUsdtAtomic = gotUsdt;
+    hop1Legs = h1.legs;
+    hop2Legs = h2.legs;
+    hop1XpxReceived = h1.gotXpx;
+    hop2XpxSpent = h2.spentXpx;
+    totalBnbAtomic = h1.spentBnb;
+    totalUsdtAtomic = h2.gotUsdt;
   }
 
   if (skippedSelfOffers > 0) {
@@ -1276,7 +1299,7 @@ function compute2HopSweepPlan({
       if (hop1XpxReceived < hop2XpxSpent + feeXpxAtomic) {
         if (normSide === 'SELL') {
           // Re-cap Hop 2 spend to leave exact room for feeXpxAtomic from Hop 1 XPX proceeds
-          const hop2Book = filterEligible(xpxUsdtDepth?.raw_bids);
+          const hop2Book = filterEligible(xpxUsdtDepth?.raw_bids).slice(0, MAX_2HOP_LEGS_PER_HOP);
           const budgetAfterFee = hop1XpxReceived > feeXpxAtomic ? hop1XpxReceived - feeXpxAtomic : 0n;
           if (budgetAfterFee <= 0n) {
             return {
@@ -1291,7 +1314,7 @@ function compute2HopSweepPlan({
           let newSpentXpx = 0n;
           let newGotUsdt = 0n;
           for (const o of hop2Book) {
-            if (remXpx <= 0n || recappedLegs.length >= MAX_MATCHED_OFFERS_PER_TX) break;
+            if (remXpx <= 0n || recappedLegs.length >= MAX_2HOP_LEGS_PER_HOP) break;
             const res = solveMatchMosaicForTargetXpx(o, remXpx);
             if (res.mosaicAmount <= 0n || res.costXpx <= 0n) continue;
             recappedLegs.push({
@@ -1328,13 +1351,13 @@ function compute2HopSweepPlan({
           }));
         } else {
           // BUY BNB: expand Hop 1 (USDT -> XPX) to acquire at least hop2XpxSpent + feeXpxAtomic
-          const hop1Book = filterEligible(xpxUsdtDepth?.raw_asks);
+          const hop1Book = filterEligible(xpxUsdtDepth?.raw_asks).slice(0, MAX_2HOP_LEGS_PER_HOP);
           const neededWithFee = hop2XpxSpent + feeXpxAtomic;
           const expandedLegs = [];
           let gotXpx = 0n;
           let spentUsdt = 0n;
           for (const o of hop1Book) {
-            if (gotXpx >= neededWithFee || expandedLegs.length >= MAX_MATCHED_OFFERS_PER_TX) break;
+            if (gotXpx >= neededWithFee || expandedLegs.length >= MAX_2HOP_LEGS_PER_HOP) break;
             const res = solveMinMosaicForAtLeastXpx(o, neededWithFee - gotXpx);
             if (res.mosaicAmount <= 0n || res.costXpx <= 0n) continue;
             expandedLegs.push({
@@ -2452,26 +2475,37 @@ async function buildOrderQuote(params = {}) {
     if (baseAmountAtomic <= 0n) {
       throw new Error('baseAmountAtomic must be positive');
     }
-    // Hunt #10 M-2: Enforce the exact same whole-XPX floor (>= 1 XPX) on baseAmountAtomic so summary
-    // can NEVER diverge from txPlan by 10^6!
+    // Hunt #10 M-2 + Hunt #11 M-1: Reject sub-1 XPX AND fractional XPX inputs on direct XPX pairs
+    // (never silently round 0.1 -> 1.0 XPX = 10x or 1.1 -> 2.0 XPX!), and enforce minBaseAtomic on bnb_usdt!
     if (!pairCfg.is2Hop && pairCfg.baseSymbol === 'XPX') {
       if (baseAmountAtomic < ONE_XPX_ATOMIC) {
         throw new Error('Minimum order size on XPX pairs is 1 XPX (1000000 atomic units)');
       }
       if (baseAmountAtomic % ONE_XPX_ATOMIC !== 0n) {
-        baseAmountAtomic = roundUpWholeXpxAtomic(baseAmountAtomic);
+        throw new Error('Direct XPX pairs require whole integer XPX amounts (multiples of 1000000 atomic units)');
       }
+    } else if (pairCfg.minBaseAtomic && baseAmountAtomic < BigInt(pairCfg.minBaseAtomic)) {
+      throw new Error(`Minimum order size on ${pairCfg.symbol} is ${Number(pairCfg.minBaseAtomic) / Math.pow(10, pairCfg.baseDecimals)} ${pairCfg.baseSymbol}`);
     }
   } else {
     const f = Number(params.baseAmount ?? params.amount);
     if (!(f > 0) || !Number.isFinite(f)) {
       throw new Error('baseAmount must be a positive number');
     }
-    // Enforce whole integer XPX on direct XPX pairs (XPX/USDT, XPX/BNB); keep decimals for BNB/USDT
+    // Enforce whole integer XPX >= 1 on direct XPX pairs (never floor-up 0.1 -> 1.0 XPX!); enforce minBaseAtomic on bnb_usdt
     if (!pairCfg.is2Hop && pairCfg.baseSymbol === 'XPX') {
-      baseAmountAtomic = BigInt(Math.max(1, Math.round(f))) * ONE_XPX_ATOMIC;
+      if (f < 1) {
+        throw new Error('Minimum order size on XPX pairs is 1 whole XPX');
+      }
+      if (Math.abs(f - Math.round(f)) > 1e-9) {
+        throw new Error('Direct XPX pairs require whole integer XPX amounts');
+      }
+      baseAmountAtomic = BigInt(Math.round(f)) * ONE_XPX_ATOMIC;
     } else {
       baseAmountAtomic = BigInt(Math.round(f * Math.pow(10, pairCfg.baseDecimals)));
+      if (pairCfg.minBaseAtomic && baseAmountAtomic < BigInt(pairCfg.minBaseAtomic)) {
+        throw new Error(`Minimum order size on ${pairCfg.symbol} is ${Number(pairCfg.minBaseAtomic) / Math.pow(10, pairCfg.baseDecimals)} ${pairCfg.baseSymbol}`);
+      }
     }
   }
 
@@ -3397,6 +3431,7 @@ module.exports = {
   TX_TYPE,
   MAX_OFFER_DURATION_BLOCKS,
   MAX_MATCHED_OFFERS_PER_TX,
+  MAX_2HOP_LEGS_PER_HOP,
   SUPPORTED_PAIRS,
   sanitizePair,
   getPairConfig,

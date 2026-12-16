@@ -67,18 +67,47 @@ const relayerMetrics = {
   lastError: null,
 };
 
-function getRelayerBscSigner(cfg, overrideProvider = null, overrideSigner = null) {
+const FORWARDER_SWEEP_BATCH_SIZE = 50;
+
+function getRelayerBscSigner(cfg, overrideProvider = null, overrideSigner = null, rpcIndex = 0) {
   if (overrideSigner) return overrideSigner;
   const rawPk = bridgeQuorum.readSecretEnv('BSC_BRIDGE_RELAYER_PK');
   if (!rawPk) return null;
   const pk = rawPk.startsWith('0x') ? rawPk : `0x${rawPk}`;
+  const urls = Array.isArray(cfg.bscRpcUrls) ? cfg.bscRpcUrls : [];
+  const rpcUrl = urls[rpcIndex] || urls[0];
   const provider =
     overrideProvider ||
-    (cfg.bscRpcUrls[0]
-      ? new ethers.JsonRpcProvider(cfg.bscRpcUrls[0], cfg.bscChainId, { staticNetwork: true })
+    (rpcUrl
+      ? new ethers.JsonRpcProvider(rpcUrl, cfg.bscChainId, { staticNetwork: true })
       : null);
   if (!provider) return null;
   return new ethers.Wallet(pk, provider);
+}
+
+async function resolveHealthyRelayerBscSigner(cfg, overrideProvider = null, overrideSigner = null) {
+  if (overrideSigner || overrideProvider) {
+    const signer = getRelayerBscSigner(cfg, overrideProvider, overrideSigner, 0);
+    if (!signer) return { signer: null, provider: null, paused: false };
+    const provider = overrideProvider || signer.provider;
+    const vault = new ethers.Contract(cfg.vaultAddress, bridgeQuorum.BRIDGE_ABI.vaultAbi, provider);
+    const paused = Boolean(await vault.paused());
+    return { signer, provider, paused };
+  }
+  const urls = Array.isArray(cfg.bscRpcUrls) && cfg.bscRpcUrls.length > 0 ? cfg.bscRpcUrls : [''];
+  let lastErr = null;
+  for (let i = 0; i < urls.length; i += 1) {
+    const signer = getRelayerBscSigner(cfg, null, null, i);
+    if (!signer) return { signer: null, provider: null, paused: false };
+    try {
+      const vault = new ethers.Contract(cfg.vaultAddress, bridgeQuorum.BRIDGE_ABI.vaultAbi, signer.provider);
+      const paused = Boolean(await vault.paused());
+      return { signer, provider: signer.provider, paused };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error('All BSC RPC endpoints failed for relayer signer');
 }
 
 /**
@@ -94,13 +123,11 @@ async function sweepWatchedForwarders({
   if (!cfg.contractsDeployed || bridgeQuorum.getBridgeCircuitBreakerStatus().tripped) {
     return { swept: 0, checked: 0, skipped: true };
   }
-  const signer = getRelayerBscSigner(cfg, overrideProvider, overrideSigner);
+  const { signer, provider, paused } = await resolveHealthyRelayerBscSigner(cfg, overrideProvider, overrideSigner);
   if (!signer) {
     return { swept: 0, checked: 0, skipped: true, reason: 'no_relayer_signer' };
   }
-  const provider = overrideProvider || signer.provider;
-  const vault = new ethers.Contract(cfg.vaultAddress, bridgeQuorum.BRIDGE_ABI.vaultAbi, provider);
-  if (await vault.paused()) {
+  if (paused) {
     return { swept: 0, checked: 0, skipped: true, reason: 'vault_paused' };
   }
 
@@ -112,21 +139,26 @@ async function sweepWatchedForwarders({
   const minBnbWei = cfg.tokens.BNB.minDepositAtomic * bridgeQuorum.BSC_TO_SIRIUS_SCALE;
   const minUsdtWei = cfg.tokens.USDT.minDepositAtomic * bridgeQuorum.BSC_TO_SIRIUS_SCALE;
 
-  // Hunt #9 M-1: Sweep up to the full 500-row forwarder cap in round-robin order (last_checked_at ASC)
-  // so older legitimate watched forwarders NEVER starve!
-  const watched = clobDb.listWatchedBridgeForwarders(cfg.networkEnv, 500, customDb);
+  // Hunt #9 M-1 + Hunt #11 M-3: Sweep bounded 50-row round-robin slices (ordered by last_checked_at ASC across
+  // the 500-row cap) so tickInFlight is never stalled by 1,000 sequential calls AND only mark forwarders checked
+  // when BOTH balance RPC calls succeed without error!
+  const watched = clobDb.listWatchedBridgeForwarders(cfg.networkEnv, FORWARDER_SWEEP_BATCH_SIZE, customDb);
   let swept = 0;
+  let consecutiveRpcFailures = 0;
   const checkedAddrs = [];
 
   for (const row of watched) {
     const siriusAddr = row.sirius_address;
     const fwdAddr = row.forwarder_address;
     if (!ethers.isAddress(fwdAddr)) continue;
-    checkedAddrs.push(siriusAddr);
+    let bnbCheckOk = false;
+    let usdtCheckOk = !usdt;
 
     // 1. Check Native BNB balance on forwarder
     try {
       const bnbBal = BigInt(await provider.getBalance(fwdAddr));
+      bnbCheckOk = true;
+      consecutiveRpcFailures = 0;
       if (bnbBal >= minBnbWei) {
         const tx = await factory.deployAndSweepBNB(siriusAddr);
         const rec = await tx.wait();
@@ -134,13 +166,13 @@ async function sweepWatchedForwarders({
           swept += 1;
           relayerMetrics.forwardersSwept += 1;
           clobDb.markForwarderSwept(siriusAddr, customDb);
-          // Immediately index the swept deposit in SQLite so Worker 2 settles it even if eth_getLogs lags
           await bridgeQuorum
             .verifyAndIndexBscVaultDeposit(rec.hash, { overrideProvider: provider, overrideConfig: cfg, customDb })
             .catch(() => {});
         }
       }
     } catch (err) {
+      consecutiveRpcFailures += 1;
       relayerMetrics.lastError = `sweepBNB(${siriusAddr.slice(0, 8)}): ${err.message}`;
     }
 
@@ -148,6 +180,8 @@ async function sweepWatchedForwarders({
     if (usdt) {
       try {
         const usdtBal = BigInt(await usdt.balanceOf(fwdAddr));
+        usdtCheckOk = true;
+        consecutiveRpcFailures = 0;
         if (usdtBal >= minUsdtWei) {
           const tx = await factory.deployAndSweepToken(siriusAddr, cfg.usdtContract);
           const rec = await tx.wait();
@@ -155,18 +189,29 @@ async function sweepWatchedForwarders({
             swept += 1;
             relayerMetrics.forwardersSwept += 1;
             clobDb.markForwarderSwept(siriusAddr, customDb);
+            await bridgeQuorum
+              .verifyAndIndexBscVaultDeposit(rec.hash, { overrideProvider: provider, overrideConfig: cfg, customDb })
+              .catch(() => {});
           }
         }
       } catch (err) {
+        consecutiveRpcFailures += 1;
         relayerMetrics.lastError = `sweepToken(${siriusAddr.slice(0, 8)}): ${err.message}`;
       }
+    }
+
+    if (bnbCheckOk && usdtCheckOk) {
+      checkedAddrs.push(siriusAddr);
+    } else if (consecutiveRpcFailures >= 3) {
+      // Abort remainder of batch early on BSC RPC rate-limit/outage so Workers 2-4 are not delayed
+      break;
     }
   }
 
   if (checkedAddrs.length > 0 && typeof clobDb.touchWatchedForwardersChecked === 'function') {
     clobDb.touchWatchedForwardersChecked(checkedAddrs, customDb);
   }
-  return { swept, checked: watched.length, skipped: false };
+  return { swept, checked: checkedAddrs.length, attempted: watched.length, skipped: false };
 }
 
 /**
@@ -285,18 +330,25 @@ async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn 
     memo,
     {
       deadlineMinutes: SIRIUS_DEPOSIT_DEADLINE_MINUTES,
-      // Hunt #7 H-1: Write deterministically pre-signed txHash & deadline to SQLite BEFORE PUT /transactions!
+      // Hunt #7 H-1 + Hunt #11 H-2: Write deterministically pre-signed txHash & deadline (+60s clock-skew margin)
+      // to SQLite BEFORE PUT /transactions, and FAIL CLOSED (preBroadcast = true) if the SQLite update fails!
       onBeforeBroadcast: ({ txHash, broadcastAt, deadlineMs }) => {
         if (typeof clobDb.recordSiriusDeliveryAttempt === 'function') {
-          clobDb.recordSiriusDeliveryAttempt(
+          const safeDeadlineWithMargin = Number(deadlineMs || (broadcastAt + 5 * 60_000)) + 60_000;
+          const ok = clobDb.recordSiriusDeliveryAttempt(
             {
               transferId: transfer.transfer_id,
               destTxHash: txHash,
               broadcastAttemptedAt: broadcastAt,
-              deadlineAt: deadlineMs,
+              deadlineAt: safeDeadlineWithMargin,
             },
             customDb
           );
+          if (!ok) {
+            const err = new Error(`Failed to persist pre-broadcast Sirius txHash marker for ${transfer.transfer_id}`);
+            err.preBroadcast = true;
+            throw err;
+          }
         }
       },
     }
@@ -624,18 +676,31 @@ async function scanAndSettleBscDeposits({
             continue;
           }
 
-          // Hunt #4 M-1 (rc-3 strict): Before trusting a negative lookup to reset a QUORUM_SIGNED deposit
-          // (especially a NULL-hash claim with no cryptographic deadline), verify the Sirius node tip is
-          // ACTUALLY fresh (block timestamp within 10 min of wall clock) and non-regressing — NOT a single
-          // stale/lagging node answering while synced peers are unreachable!
-          const isSiriusNodeSyncedForReset = async () => {
+          // Hunt #4 M-1 + Hunt #11 H-2 (rc-5 strict): Before trusting a negative lookup to reset a QUORUM_SIGNED deposit,
+          // verify the Sirius node tip is fresh, non-regressing against persisted high-water height, AND has finalized
+          // a Catapult block timestamp strictly >= requiredMinWallMs (the tx's cryptographic deadline + skew margin)!
+          const isSiriusNodeSyncedForReset = async (requiredMinWallMs = 0) => {
             if (typeof overrideVerifySiriusTipFreshnessFn === 'function') {
-              const res = await overrideVerifySiriusTipFreshnessFn();
-              return Boolean(res && res.ok === true);
+              const res = await overrideVerifySiriusTipFreshnessFn({ minBlockWallMs: requiredMinWallMs });
+              if (!res || res.ok !== true) return false;
+              if (
+                requiredMinWallMs > 0 &&
+                Number.isFinite(Number(res.blockWallMs)) &&
+                Number(res.blockWallMs) > 0 &&
+                Number(res.blockWallMs) < requiredMinWallMs
+              ) {
+                return false;
+              }
+              return true;
             }
             if (overrideCheckSiriusTxFn) return true;
             try {
-              const res = await l1Client.verifySiriusTipFreshness({ force: false });
+              const res = await l1Client.verifySiriusTipFreshness({
+                force: false,
+                minBlockWallMs: requiredMinWallMs,
+                readHighWaterFn: () => Number(clobDb.getBridgeMeta('last_good_sirius_height', customDb) || 0),
+                persistHighWaterFn: (h) => clobDb.setBridgeMeta('last_good_sirius_height', String(h), customDb),
+              });
               if (!res || !res.ok) {
                 console.warn(`[BridgeRelayer] ⚠️ Refusing negative-lookup reset for ${transferId}: Sirius tip not fresh (${res?.reason || 'unknown'})`);
                 return false;
@@ -647,8 +712,8 @@ async function scanAndSettleBscDeposits({
           };
 
           // If a previously broadcast dest_tx_hash explicitly failed on-chain OR its short Catapult deadline
-          // has cryptographically expired while still not_found on the synced node, safely clear dest_tx_hash
-          // and revert QUORUM_SIGNED -> CONFIRMING so the next tick re-broadcasts with zero double-mint risk!
+          // has cryptographically expired while still not_found in BOTH confirmed and unconfirmed on a node
+          // whose finalized block timestamp is >= deadlineAt, safely clear dest_tx_hash and revert to CONFIRMING.
           if (existing.dest_tx_hash && txCheck) {
             let broadcastMeta = null;
             if (existing.proof_json) {
@@ -659,8 +724,16 @@ async function scanAndSettleBscDeposits({
             const nowMs = Date.now();
             const ageMs = Math.max(0, nowMs - broadcastAt);
             const isDefinitivelyFailed = txCheck.state === 'failed';
-            const isExpiredDropped = txCheck.state === 'not_found' && (nowMs >= deadlineAt || ageMs >= expiredRetryMs);
-            if (isDefinitivelyFailed || (isExpiredDropped && (await isSiriusNodeSyncedForReset()))) {
+            const isExpiredDropped = txCheck.state === 'not_found' && nowMs >= deadlineAt && ageMs >= expiredRetryMs;
+            let pendingUnconfirmed = null;
+            if (!isDefinitivelyFailed && isExpiredDropped) {
+              pendingUnconfirmed = await findUnconfirmedFn(existing.dest_address, existing.transfer_id, {
+                expectedSenderPubKey,
+                expectedMosaicId: tokMeta ? tokMeta.siriusMosaicId : null,
+                expectedAmountAtomic: existing.amount_atomic,
+              });
+            }
+            if (isDefinitivelyFailed || (isExpiredDropped && !pendingUnconfirmed && (await isSiriusNodeSyncedForReset(deadlineAt)))) {
               const reason = isDefinitivelyFailed
                 ? `Sirius tx ${existing.dest_tx_hash} failed (${txCheck.status || 'rejected'})`
                 : `Sirius tx ${existing.dest_tx_hash} unconfirmed/not_found past deadline (${Math.round(ageMs / 1000)}s)`;
@@ -683,7 +756,7 @@ async function scanAndSettleBscDeposits({
           } else if (!existing.dest_tx_hash) {
             // Hunt #7 H-1 (strict zero-double-delivery): Measure release strictly from the write-ahead
             // siriusDeadlineAt / siriusBroadcastAttemptedAt (or updated_at for legacy rows — NEVER created_at!),
-            // verify the transfer is NOT pending in /transactions/unconfirmed, AND confirm fresh Sirius tip!
+            // verify the transfer is NOT pending in /transactions/unconfirmed, AND confirm fresh Sirius tip >= safeDeadlineAt!
             let attemptMeta = null;
             if (existing.proof_json) {
               try { attemptMeta = JSON.parse(existing.proof_json); } catch (_) {}
@@ -702,7 +775,7 @@ async function scanAndSettleBscDeposits({
                 expectedMosaicId: tokMeta ? tokMeta.siriusMosaicId : null,
                 expectedAmountAtomic: existing.amount_atomic,
               });
-              if (!pendingUnconfirmed && (await isSiriusNodeSyncedForReset())) {
+              if (!pendingUnconfirmed && (await isSiriusNodeSyncedForReset(safeDeadlineAt))) {
                 const released = clobDb.releaseBridgeTransferClaim(
                   { transferId, revertToStatus: 'CONFIRMING' },
                   customDb
@@ -759,6 +832,42 @@ async function scanAndSettleBscDeposits({
         );
         if (!claimed) {
           continue;
+        }
+
+        // Phase 1a (Hunt #11 H-2 pre-broadcast idempotency guard): Right after winning QUORUM_SIGNED claim
+        // and BEFORE signing/broadcasting a new Sirius delivery tx, check if an earlier delivery attempt
+        // already confirmed (or is pending in /transactions/unconfirmed) on Sirius L1!
+        if (!overrideDeliverSiriusFn || overrideFindExistingDeliveryFn || overrideFindUnconfirmedDeliveryFn) {
+          let expectedSenderPubKey = null;
+          try { expectedSenderPubKey = getSiriusDeliveryAccount(cfg).publicKey; } catch (_) {}
+          const tokMeta = cfg.tokens[String(existing.token || '').toUpperCase()] || null;
+          const priorConfirmedHash = await findExistingFn(existing.dest_address, existing.transfer_id, {
+            expectedSenderPubKey,
+            expectedMosaicId: tokMeta ? tokMeta.siriusMosaicId : null,
+            expectedAmountAtomic: existing.amount_atomic,
+          });
+          if (priorConfirmedHash) {
+            markDepositCompletedAndAlert(existing, bscTxHash, priorConfirmedHash, verified.confirmations);
+            continue;
+          }
+          const priorUnconfirmed = await findUnconfirmedFn(existing.dest_address, existing.transfer_id, {
+            expectedSenderPubKey,
+            expectedMosaicId: tokMeta ? tokMeta.siriusMosaicId : null,
+            expectedAmountAtomic: existing.amount_atomic,
+          });
+          if (priorUnconfirmed) {
+            const unconfHash = typeof priorUnconfirmed === 'string' ? priorUnconfirmed : priorUnconfirmed.txHash || null;
+            clobDb.recordSiriusDeliveryAttempt(
+              {
+                transferId,
+                destTxHash: unconfHash ? String(unconfHash).toUpperCase() : undefined,
+                broadcastAttemptedAt: Date.now(),
+                deadlineAt: Date.now() + expiredRetryMs,
+              },
+              customDb
+            );
+            continue;
+          }
         }
 
         // Phase 1b (Hunt #7 H-1 + Hunt #9 L-2 write-ahead marker BEFORE broadcast): persist
@@ -904,12 +1013,14 @@ async function scanSiriusBurnWithdrawals({
   }
 
   let signed = 0;
+  const processedBurnHashes = new Set();
   for (const row of rows) {
     const tx = row && row.transaction;
     const meta = row && row.meta;
     if (!tx || !meta || Number(tx.type) !== 16724) continue;
     const txHash = String(meta.hash || '').trim().toUpperCase();
     if (!/^[0-9A-F]{64}$/.test(txHash)) continue;
+    processedBurnHashes.add(txHash);
 
     // Fast skip if already COMPLETED
     const existing = clobDb.getBridgeTransferBySourceTx(txHash, customDb);
@@ -933,6 +1044,45 @@ async function scanSiriusBurnWithdrawals({
     }
   }
 
+  // Hunt #11 M-2: Also advance/re-sign SQLite SIRIUS_TO_BSC rows in CONFIRMING / BURNED / expired QUORUM_SIGNED
+  // that have aged out of the newest pageSize=50 incoming transfer window!
+  if (!overrideIncomingTxs) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const status of ['CONFIRMING', 'BURNED', 'QUORUM_SIGNED']) {
+      const dbPending = clobDb.listBridgeTransfersByStatus(
+        { direction: 'SIRIUS_TO_BSC', status, networkEnv: cfg.networkEnv, limit: 25 },
+        customDb
+      );
+      for (const dbRow of dbPending) {
+        clobDb.touchBridgeTransferExaminedAt(dbRow.transfer_id, customDb);
+        const txHash = String(dbRow.source_tx_hash || '').trim().toUpperCase();
+        if (!/^[0-9A-F]{64}$/.test(txHash) || processedBurnHashes.has(txHash)) continue;
+        if (status === 'QUORUM_SIGNED') {
+          let proof = null;
+          try { proof = JSON.parse(dbRow.proof_json || 'null'); } catch (_) {}
+          const expSec = Number(proof?.value?.deadline || 0);
+          if (proof?.ok && expSec > nowSec + 120) continue;
+        }
+        processedBurnHashes.add(txHash);
+        try {
+          const res = await bridgeQuorum.processSiriusWithdrawalTx(txHash, {
+            overrideChainHeight: currentHeight,
+            overrideWallets,
+            overrideConfig: cfg,
+            overrideDeadlineSec,
+            customDb,
+          });
+          if (res.ok && res.finalConfirmed && !res.idempotent) {
+            signed += 1;
+            relayerMetrics.withdrawalsSigned += 1;
+          }
+        } catch (err) {
+          relayerMetrics.lastError = `resignDbBurn(${txHash.slice(0, 10)}): ${err.message}`;
+        }
+      }
+    }
+  }
+
   return { checked: rows.length, signed, skipped: false };
 }
 
@@ -951,15 +1101,14 @@ async function relaySignedBscWithdrawals({
     return { checked: 0, relayed: 0, reconciled: 0, skipped: true };
   }
 
-  const signer = getRelayerBscSigner(cfg, overrideProvider, overrideSigner);
+  const { signer, paused } = await resolveHealthyRelayerBscSigner(cfg, overrideProvider, overrideSigner);
   if (!signer) {
     return { checked: 0, relayed: 0, reconciled: 0, skipped: true, reason: 'no_relayer_signer' };
   }
-
-  const vault = new ethers.Contract(cfg.vaultAddress, bridgeQuorum.BRIDGE_ABI.vaultAbi, signer);
-  if (await vault.paused()) {
+  if (paused) {
     return { checked: 0, relayed: 0, reconciled: 0, skipped: true, reason: 'vault_paused' };
   }
+  const vault = new ethers.Contract(cfg.vaultAddress, bridgeQuorum.BRIDGE_ABI.vaultAbi, signer);
 
   const pending = clobDb.listBridgeTransfersByStatus(
     { direction: 'SIRIUS_TO_BSC', status: 'QUORUM_SIGNED', networkEnv: cfg.networkEnv, limit: 25 },
@@ -971,8 +1120,13 @@ async function relaySignedBscWithdrawals({
 
   for (const row of pending) {
     const siriusHash = String(row.source_tx_hash || '').toUpperCase();
-    if (!siriusHash || relayingWithdrawHashes.has(siriusHash)) continue;
+    if (!siriusHash) {
+      clobDb.touchBridgeTransferExaminedAt(row.transfer_id, customDb);
+      continue;
+    }
+    if (relayingWithdrawHashes.has(siriusHash)) continue;
     relayingWithdrawHashes.add(siriusHash);
+    let completedThisTick = false;
 
     try {
       let proof = null;
@@ -1000,6 +1154,7 @@ async function relaySignedBscWithdrawals({
           },
           customDb
         );
+        completedThisTick = true;
         reconciled += 1;
         relayerMetrics.selfClaimsReconciled += 1;
         continue;
@@ -1041,6 +1196,7 @@ async function relaySignedBscWithdrawals({
           },
           customDb
         );
+        completedThisTick = true;
         relayed += 1;
         relayerMetrics.withdrawalsRelayed += 1;
         const netFloat = (Number(BigInt(row.net_payout_wei || '0') / bridgeQuorum.BSC_TO_SIRIUS_SCALE) / 1e6).toFixed(row.token === 'BNB' ? 4 : 2);
@@ -1064,6 +1220,11 @@ async function relaySignedBscWithdrawals({
           .catch(() => {});
       }
     } finally {
+      // Hunt #11 M-2: Always rotate last_examined_at on non-completing rows so 25 reverting/expired rows
+      // can NEVER head-of-line block honest withdrawal #26+ in the LIMIT 25 window!
+      if (!completedThisTick) {
+        clobDb.touchBridgeTransferExaminedAt(row.transfer_id, customDb);
+      }
       relayingWithdrawHashes.delete(siriusHash);
     }
   }

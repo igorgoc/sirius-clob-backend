@@ -71,8 +71,10 @@ const govLogs = [{ address: vaultAddr, blockNumber: `0x${(4996).toString(16)}`, 
 
 const sentTelegram = [];
 let heartbeatPinged = false;
+let fetchCount = 0;
 
 const mockFetch = async (url, opts = {}) => {
+  fetchCount += 1;
   const s = String(url);
   if (s.includes('/api/clob/health')) {
     return { ok: true, status: 200, json: async () => ({ ok: true, network: 'testnet2' }) };
@@ -114,9 +116,13 @@ const mockFetch = async (url, opts = {}) => {
       const fb = Number(BigInt(f.fromBlock));
       const tb = Number(BigInt(f.toBlock));
       const t0 = f.topics?.[0];
-      let pool = [];
-      if (t0 === TOPICS.WITHDRAWN) pool = withdrawnLogs;
-      else if (Array.isArray(t0) && t0.includes(TOPICS.PAUSED)) pool = govLogs;
+      const pool = [];
+      if (t0 === TOPICS.WITHDRAWN || (Array.isArray(t0) && t0.includes(TOPICS.WITHDRAWN))) {
+        pool.push(...withdrawnLogs);
+      }
+      if (Array.isArray(t0) && t0.includes(TOPICS.PAUSED)) {
+        pool.push(...govLogs);
+      }
       const filtered = pool.filter((l) => {
         const b = Number(BigInt(l.blockNumber));
         return b >= fb && b <= tb;
@@ -152,7 +158,8 @@ assert.strictEqual(sentTelegram.length, 2);
 assert.ok(sentTelegram[0].text.includes('UNMATCHED BSC WITHDRAWAL'));
 assert.ok(sentTelegram[1].text.includes('BRIDGE VAULT Paused'));
 assert.strictEqual(heartbeatPinged, true);
-console.log('  [PASS] 3. Watchtower detects forged withdrawal & Vault Paused, passes valid burn, alerts Telegram, pings healthchecks.io');
+assert.ok(fetchCount <= 45, `Watchtower must stay under Workers 50-subrequest limit, used ${fetchCount}`);
+console.log(`  [PASS] 3. Watchtower detects forged withdrawal & Vault Paused, passes valid burn, alerts Telegram, pings healthchecks.io (${fetchCount} subrequests)`);
 
 // 4. Verify HTTP /health endpoint returns zero-key status
 const healthResp = await worker.fetch(new Request('https://watchtower.test/health'), env);
@@ -411,7 +418,8 @@ function makeSolvencyMockFetch({
       if (body.method === 'eth_blockNumber') return { ok: true, status: 200, json: async () => ({ result: '0x10000' }) };
       if (body.method === 'eth_getLogs') {
         const topics = body.params?.[0]?.topics?.[0];
-        if (topics === TOPICS.WITHDRAWN && Number(BigInt(body.params[0].fromBlock)) <= 65000 && Number(BigInt(body.params[0].toBlock)) >= 65000) {
+        const wantsWithdrawn = topics === TOPICS.WITHDRAWN || (Array.isArray(topics) && topics.includes(TOPICS.WITHDRAWN));
+        if (wantsWithdrawn && Number(BigInt(body.params[0].fromBlock)) <= 65000 && Number(BigInt(body.params[0].toBlock)) >= 65000) {
           return { ok: true, status: 200, json: async () => ({ result: [wLog] }) };
         }
         return { ok: true, status: 200, json: async () => ({ result: [] }) };
@@ -435,8 +443,82 @@ function makeSolvencyMockFetch({
   );
   assert.strictEqual(
     kvStore.get(`last_verified_block:testnet2:${env.BSC_VAULT_ADDRESS.toLowerCase()}`),
-    '65536',
-    'Must persist latestBlock to WATCHTOWER_KV after scan'
+    '64999',
+    'Hunt #11 M-4: Must hold KV cursor right before unverified withdrawal block (65000 - 1 = 64999) so next tick re-verifies'
   );
-  console.log('  [PASS] 8. Hunt #6 M-1 & M-2: Watchtower alerts on Sirius RPC outage (valid===null) & KV scan gap\n');
+  console.log('  [PASS] 8. Hunt #6 M-1/M-2 & Hunt #11 M-4: Watchtower alerts on Sirius RPC outage, detects KV gap, and holds cursor before unverified withdrawal');
+}
+
+// 9. Hunt #11 H-6 & M-4: First-node 404 on /mosaic/<id> fails over (never 0 supply), equal head does not re-fire duplicate alerts, and failed solvency suppresses dead-man's-switch!
+{
+  const tg9 = [];
+  const hb9 = { pinged: false };
+  const bnbBi = BigInt('0x' + bnbMosaic);
+  const toPair = (bi) => [Number(bi & 0xffffffffn), Number((bi >> 32n) & 0xffffffffn)];
+
+  const multiNodeEnv = {
+    ...env,
+    SIRIUS_NETWORK: 'mainnet',
+    ALERT_ON_RESERVE_DEFICIT: 'true',
+    SIRIUS_RPC_URLS: 'https://lagging-node1.sirius.test,https://healthy-node2.sirius.test',
+    BSC_USDT_ADDRESS: '',
+    SIRIUS_USDT_MOSAIC_ID: '',
+  };
+
+  const mockFetch9 = async (url, opts = {}) => {
+    const s = String(url);
+    if (s.includes('/api/clob/health')) return { ok: true, status: 200, json: async () => ({ ok: true, network: 'mainnet' }) };
+    if (s.includes('api.telegram.org')) {
+      tg9.push(JSON.parse(opts.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (s.includes('hc-ping.com')) {
+      hb9.pinged = true;
+      return { ok: true, status: 200 };
+    }
+    if (s.startsWith('https://lagging-node1.sirius.test/mosaic/')) {
+      // Node 1 returns HTTP 404 on /mosaic/<id> — MUST NOT zero out supply!
+      return { ok: false, status: 404 };
+    }
+    if (s.startsWith('https://healthy-node2.sirius.test/mosaic/')) {
+      return { ok: true, status: 200, json: async () => ({ mosaic: { supply: toPair(100_000_000n) } }) };
+    }
+    if (s.includes('/account/')) {
+      return { ok: false, status: 404 };
+    }
+    if (s.includes('bsc-rpc.test')) {
+      const body = JSON.parse(opts.body);
+      if (body.method === 'eth_blockNumber') return { ok: true, status: 200, json: async () => ({ result: '0x200' }) };
+      if (body.method === 'eth_getLogs') return { ok: true, status: 200, json: async () => ({ result: [] }) };
+      if (body.method === 'eth_getBalance') return { ok: true, status: 200, json: async () => ({ result: '0x0' }) };
+      if (body.method === 'eth_call') return { ok: true, status: 200, json: async () => ({ result: '0x' + '0'.repeat(64) }) };
+    }
+    throw new Error(`Unexpected URL in test 9: ${s}`);
+  };
+
+  const r9 = await runWatchtowerCycle(multiNodeEnv, mockFetch9);
+  assert.strictEqual(r9.solvency.solvent, false, 'Node 1 HTTP 404 on /mosaic must fail over to Node 2 and catch 0-Vault deficit');
+  assert.strictEqual(r9.solvency.assets.BNB.totalSupplyAtomic, '100000000');
+  assert.strictEqual(tg9.length, 1);
+  assert.ok(tg9[0].text.includes('CRITICAL: RESERVE DEFICIT DETECTED'));
+
+  // Equal storedLastBlock === latestBlock MUST NOT re-scan or fire duplicate alerts!
+  const kv9 = new Map([[`last_verified_block:testnet2:${env.BSC_VAULT_ADDRESS.toLowerCase()}`, '5000']]);
+  const tgEq = [];
+  const rEq = await runWatchtowerCycle(
+    {
+      ...env,
+      WATCHTOWER_KV: { get: async (k) => kv9.get(k) ?? null, put: async (k, v) => kv9.set(k, v) },
+    },
+    async (u, o) => {
+      if (String(u).includes('api.telegram.org')) {
+        tgEq.push(JSON.parse(o.body));
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return mockFetch(u, o);
+    }
+  );
+  assert.strictEqual(rEq.checkedWithdrawals, 0, 'Equal storedLastBlock===latestBlock must not re-scan past blocks');
+  assert.strictEqual(tgEq.length, 0, 'Equal storedLastBlock===latestBlock must fire 0 duplicate alerts');
+  console.log('  [PASS] 9. Hunt #11 H-6 & M-4: /mosaic 404 failover catches deficit & equal head fires 0 duplicate alerts\n');
 }

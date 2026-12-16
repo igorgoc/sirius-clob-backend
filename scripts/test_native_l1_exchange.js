@@ -1737,5 +1737,79 @@ async function testAsync(name, fn) {
     process.exit(1);
   }
 
+  // Test 43: rc-5 Hunt #11 H-8 & M-1 — 2-hop MAX_2HOP_LEGS_PER_HOP=25 (<= 1.70 XPX fee cap),
+  // SELL BNB Hop2->Hop1 back-propagation (zero stranded XPX), and strict float baseAmount rejection (<1 XPX / fractional)
+  try {
+    const manyBnbAsks = Array.from({ length: 60 }, (_, i) => ({
+      owner: `${(i + 1).toString(16).padStart(64, 'a')}`,
+      mosaicIdHex: '3CC1D3CE7447B6F9',
+      catapultType: 1,
+      amountAtomic: '10000',
+      initialAmountAtomic: '10000',
+      initialCostAtomic: '50000000',
+      residualCostAtomic: '50000000',
+      remainingXpxAtomic: '50000000',
+      priceQuotePerXpx: 0.0002,
+    }));
+    const tailHeavyUsdtBids = [
+      ...Array.from({ length: 50 }, (_, i) => ({
+        owner: `${(i + 1).toString(16).padStart(64, 'b')}`,
+        mosaicIdHex: '4430AEFEF7E15D0C',
+        catapultType: 0,
+        amountAtomic: '2400000',
+        initialAmountAtomic: '2400000',
+        initialCostAtomic: '40000000',
+        residualCostAtomic: '40000000',
+        remainingXpxAtomic: '40000000',
+        priceQuotePerXpx: 0.06,
+      })),
+      {
+        owner: `${'f'.repeat(64)}`,
+        mosaicIdHex: '4430AEFEF7E15D0C',
+        catapultType: 0,
+        amountAtomic: '600000000',
+        initialAmountAtomic: '600000000',
+        initialCostAtomic: '10000000000',
+        residualCostAtomic: '10000000000',
+        remainingXpxAtomic: '10000000000',
+        priceQuotePerXpx: 0.06,
+      },
+    ];
+    const sell2Hop = l1.compute2HopSweepPlan({
+      xpxUsdtDepth: { raw_bids: tailHeavyUsdtBids, raw_asks: [] },
+      xpxBnbDepth: { raw_bids: [], raw_asks: manyBnbAsks },
+      side: 'SELL',
+      orderType: 'MARKET',
+      baseAmountAtomic: 600_000n,
+    });
+    assert.strictEqual(sell2Hop.ok, true);
+    const totalLegs = sell2Hop.hop1Legs.length + sell2Hop.hop2Legs.length;
+    assert.ok(totalLegs <= 50, `2-hop total legs (${totalLegs}) must stay <= 50`);
+    assert.ok(BigInt(sell2Hop.txPlan.maxFeeAtomic) <= 2_000_000n, `2-hop maxFee (${sell2Hop.txPlan.maxFeeAtomic}) must stay <= 2 XPX wallet cap`);
+    assert.strictEqual(BigInt(sell2Hop.summary.bridgeXpxSurplusAtomic), 0n, '2-hop SELL BNB must back-propagate Hop2 cap into Hop1 with 0 stranded XPX');
+
+    // M-1: Reject float baseAmount=0.1 XPX, fractional 1.5 XPX, fractional baseAmountAtomic="1100000", and <0.001 BNB!
+    for (const badParams of [
+      { pair: 'xpx_usdt', side: 'BUY', orderType: 'LIMIT', baseAmount: 0.1, limitPrice: 0.0001 },
+      { pair: 'xpx_usdt', side: 'BUY', orderType: 'LIMIT', baseAmount: 1.5, limitPrice: 0.0001 },
+      { pair: 'xpx_usdt', side: 'BUY', orderType: 'LIMIT', baseAmountAtomic: '1100000', limitPrice: 0.0001 },
+      { pair: 'bnb_usdt', side: 'BUY', orderType: 'MARKET', baseAmount: 0.0001 },
+    ]) {
+      let threw = false;
+      try {
+        await l1.buildOrderQuote(badParams);
+      } catch (_) {
+        threw = true;
+      }
+      assert.strictEqual(threw, true, `Hunt #11 M-1: buildOrderQuote must reject ${JSON.stringify(badParams)}`);
+    }
+
+    console.log('  ✅ 43. rc-5 Hunt #11 H-8/M-1: 2-hop <=50 total legs (<=1.70 XPX fee) + 0 stranded XPX + strict float/atomic min floors');
+    passed += 1;
+  } catch (err) {
+    console.error('  ❌ 43. rc-5 Hunt #11 H-8/M-1:', err.message);
+    process.exit(1);
+  }
+
   console.log(`\n🎉 Native Sirius L1 Exchange Suite: ${passed} tests passed.\n`);
 })();

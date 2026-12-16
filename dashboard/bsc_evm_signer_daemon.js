@@ -103,6 +103,8 @@ function canonicalBurnFingerprint(txJson, cleanHash) {
   if (meta.aggregateHash) return null;
   const returnedHash = String(meta.hash || '').trim().toUpperCase();
   if (returnedHash !== cleanHash) return null;
+  const txHeight = Number(uint64PairToBigInt(meta.height));
+  if (!Number.isFinite(txHeight) || txHeight <= 0) return null;
   const mosaics = Array.isArray(tx.mosaics)
     ? tx.mosaics
         .map((m) => ({
@@ -114,6 +116,7 @@ function canonicalBurnFingerprint(txJson, cleanHash) {
   return JSON.stringify({
     hash: returnedHash,
     type: Number(tx.type),
+    version: Number(tx.version),
     signer: String(tx.signer || '').trim().toUpperCase(),
     recipient: String(tx.recipient || '').trim().toUpperCase(),
     mosaics,
@@ -154,18 +157,22 @@ async function defaultFetchSiriusTxAndHeight(rpcUrlsInput, cleanHash, { minAgree
         const txJson = await txRes.json();
         const heightJson = await heightRes.json();
         const chainHeight = Number(uint64PairToBigInt(heightJson?.height));
+        const txHeight = Number(uint64PairToBigInt(txJson?.meta?.height));
         const fingerprint = canonicalBurnFingerprint(txJson, cleanHash);
-        if (!fingerprint) {
+        if (!fingerprint || !(txHeight > 0)) {
           return { base, status: 'error', error: new Error(`Invalid or aggregate-inner Sirius tx payload from ${base}`) };
         }
-        return { base, status: 'ok', tx: txJson, chainHeight, fingerprint };
+        return { base, status: 'ok', tx: txJson, chainHeight, txHeight, fingerprint };
       } catch (err) {
         return { base, status: 'error', error: err };
       }
     })
   );
 
-  // Cross-validate distinct RPC results (Hunt #10 M-6): detect conflicting payloads immediately!
+  // Cross-validate distinct RPC results (Hunt #10 M-6 + Hunt #11 H-4):
+  // - A strict majority (>= requiredAgreement AND > second-place count) wins even if 1 outlier RPC is corrupted/rogue
+  // - Confirmations use conservative min(chainHeight) AND max(txHeight) across agreeing nodes so a lying urls[0]
+  //   can never forge an older meta.height to bypass minSiriusConfirmations!
   const okByFingerprint = new Map();
   let notFoundCount = 0;
   let lastErr = null;
@@ -180,21 +187,40 @@ async function defaultFetchSiriusTxAndHeight(rpcUrlsInput, cleanHash, { minAgree
     }
   }
 
-  if (okByFingerprint.size > 1) {
-    throw new Error(
-      `SIRIUS_RPC_PAYLOAD_MISMATCH: Independent Sirius RPC nodes returned conflicting confirmed tx payloads for ${cleanHash}`
-    );
-  }
-
-  if (okByFingerprint.size === 1) {
-    const agreed = Array.from(okByFingerprint.values())[0];
-    if (agreed.length >= requiredAgreement) {
-      // Conservative confirmation height: take the minimum chainHeight among agreeing nodes
-      const conservativeHeight = agreed.reduce((min, r) => Math.min(min, r.chainHeight), agreed[0].chainHeight);
-      return { tx: agreed[0].tx, chainHeight: conservativeHeight, agreedNodes: agreed.length };
+  if (okByFingerprint.size > 0) {
+    const groups = Array.from(okByFingerprint.values()).sort((a, b) => b.length - a.length);
+    const best = groups[0];
+    const secondBest = groups[1] || null;
+    if (best.length >= requiredAgreement && (!secondBest || best.length > secondBest.length)) {
+      if (groups.length > 1) {
+        const outlierUrls = groups.slice(1).flatMap((g) => g.map((x) => x.base));
+        console.warn(
+          `[BscEvmSigner] ⚠️ Outlier Sirius RPC payload ignored for ${cleanHash} (majority=${best.length}/${urls.length}, outliers=${outlierUrls.join(',')})`
+        );
+      }
+      const conservativeHeight = best.reduce((min, r) => Math.min(min, r.chainHeight), best[0].chainHeight);
+      const conservativeTxHeight = best.reduce((max, r) => Math.max(max, r.txHeight), best[0].txHeight);
+      const normalizedTx = {
+        ...best[0].tx,
+        meta: {
+          ...best[0].tx.meta,
+          height: conservativeTxHeight,
+        },
+      };
+      return {
+        tx: normalizedTx,
+        chainHeight: conservativeHeight,
+        txHeight: conservativeTxHeight,
+        agreedNodes: best.length,
+      };
+    }
+    if (groups.length > 1) {
+      throw new Error(
+        `SIRIUS_RPC_PAYLOAD_MISMATCH: Independent Sirius RPC nodes returned conflicting confirmed tx payloads for ${cleanHash}`
+      );
     }
     throw new Error(
-      `INSUFFICIENT_SIRIUS_RPC_AGREEMENT: Only ${agreed.length}/${requiredAgreement} Sirius RPC endpoint(s) confirmed identical burn payload for ${cleanHash}`
+      `INSUFFICIENT_SIRIUS_RPC_AGREEMENT: Only ${best.length}/${requiredAgreement} Sirius RPC endpoint(s) confirmed identical burn payload for ${cleanHash}`
     );
   }
 
