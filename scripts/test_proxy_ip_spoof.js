@@ -25,35 +25,19 @@ const fs = require('fs');
 const net = require('net');
 const path = require('path');
 
-// Extract and verify exact getClientIp semantics matching dashboard/server.js
-function resolveClientIp(req, env = {}) {
-  if (env.TRUST_CLOUDFLARE_PROXY === 'true') {
-    const cfIp = req.headers['cf-connecting-ip'];
-    if (cfIp && typeof cfIp === 'string') {
-      const trimmed = cfIp.trim();
-      if (net.isIP(trimmed)) return trimmed;
-    }
-  }
-  if (env.TRUST_PROXY !== 'false') {
-    const xff = req.headers['x-forwarded-for'];
-    if (xff && typeof xff === 'string') {
-      const parts = xff.split(',');
-      for (let i = parts.length - 1; i >= 0; i--) {
-        const candidate = parts[i].trim();
-        if (net.isIP(candidate)) return candidate;
-      }
-    }
-  }
-  const remote = (req.socket && req.socket.remoteAddress) || '127.0.0.1';
-  return remote.replace(/^::ffff:/, '');
-}
+const { getClientIp: resolveClientIp } = require('../dashboard/client_ip');
 
 function runUnitChecks() {
-  // Confirm dashboard/server.js still contains the exact expected TRUST_CLOUDFLARE_PROXY & rightmost XFF logic
+  // Confirm BOTH dashboard/server.js AND dashboard/ws_hub.js use shared dashboard/client_ip.js (Hunt #11 H-7 & M-5)
   const serverSrc = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'server.js'), 'utf8');
-  assert.ok(serverSrc.includes("process.env.TRUST_CLOUDFLARE_PROXY === 'true'"), 'server.js must gate cf-connecting-ip behind TRUST_CLOUDFLARE_PROXY');
-  assert.ok(serverSrc.includes("req.headers['x-forwarded-for']"), 'server.js must parse x-forwarded-for');
-  assert.ok(serverSrc.includes('for (let i = parts.length - 1; i >= 0; i--)'), 'server.js must pick rightmost valid XFF IP');
+  const wsSrc = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'ws_hub.js'), 'utf8');
+  const ipSrc = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'client_ip.js'), 'utf8');
+  assert.ok(serverSrc.includes("require('./client_ip')"), 'server.js must import shared getClientIp from ./client_ip');
+  assert.ok(wsSrc.includes("require('./client_ip')"), 'ws_hub.js must import shared getClientIp from ./client_ip');
+  assert.ok(ipSrc.includes("env.TRUST_CLOUDFLARE_PROXY === 'true'"), 'client_ip.js must gate cf-connecting-ip behind TRUST_CLOUDFLARE_PROXY');
+  assert.ok(ipSrc.includes("headers['x-forwarded-for']"), 'client_ip.js must parse x-forwarded-for');
+  assert.ok(ipSrc.includes('isTrustedProxyRemote'), 'client_ip.js must verify trusted proxy socket before trusting headers');
+  assert.ok(ipSrc.includes('parts[parts.length - 1]'), 'client_ip.js must inspect only the rightmost XFF token');
 
   // 1. Reverse proxy (Tailscale Funnel): client spoofs 1.2.3.4, proxy appends real 198.51.100.42
   const reqFunnel = {
@@ -103,7 +87,35 @@ function runUnitChecks() {
   assert.strictEqual(fourth.ip, '198.51.100.42');
   assert.strictEqual(fourth.allowed, false, 'Rotating spoofed X-Forwarded-For must NOT bypass rate limiter');
 
-  console.log('  ✅ Proxy IP spoofing & rate-limiter unit checks passed (4/4)');
+  // 5. Malformed rightmost XFF must NOT walk backwards into client-spoofed leftmost IP
+  assert.strictEqual(
+    resolveClientIp(
+      { headers: { 'x-forwarded-for': '1.2.3.4, unknown' }, socket: { remoteAddress: '127.0.0.1' } },
+      { TRUST_CLOUDFLARE_PROXY: 'false' }
+    ),
+    '127.0.0.1',
+    'Malformed trailing XFF must fall back to socket remoteAddress instead of trusting spoofed left IP'
+  );
+
+  // 6. Hex IPv4-mapped IPv6 (::ffff:7f00:1) unwraps to IPv4 and untrusted public remote ignores XFF
+  assert.strictEqual(
+    resolveClientIp(
+      { headers: { 'x-forwarded-for': '198.51.100.99' }, socket: { remoteAddress: '::ffff:7f00:1' } },
+      { TRUST_CLOUDFLARE_PROXY: 'false' }
+    ),
+    '198.51.100.99',
+    'Hex IPv4-mapped loopback ::ffff:7f00:1 must unwrap to 127.0.0.1 trusted proxy'
+  );
+  assert.strictEqual(
+    resolveClientIp(
+      { headers: { 'x-forwarded-for': '1.2.3.4' }, socket: { remoteAddress: '2001:db8:abcd:1234::9999' } },
+      { TRUST_CLOUDFLARE_PROXY: 'false' }
+    ),
+    '2001:0db8:abcd:1234::/64',
+    'Public IPv6 client must NOT be trusted as proxy and must normalize to /64 prefix'
+  );
+
+  console.log('  ✅ Proxy IP spoofing & rate-limiter unit checks passed (6/6)');
 }
 
 async function runLiveProbe(baseUrl) {

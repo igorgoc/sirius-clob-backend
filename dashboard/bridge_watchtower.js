@@ -17,8 +17,9 @@ const bridgeAlerts = require('./bridge_alerts');
 
 const WATCHTOWER_INTERVAL_MS = Math.max(5_000, Number(process.env.BRIDGE_WATCHTOWER_INTERVAL_MS) || 60_000);
 const MAINNET_MISSING_TELEMETRY_PAUSE_STREAK = 3;
-const GOV_POLL_LOOKBACK_BLOCKS = 200;
-const GOV_POLL_MAX_RANGE = 500;
+const GOV_POLL_LOOKBACK_BLOCKS = 2400; // Hunt #11 M-4: Covers ~30m on fast BSC blocks with safety margin for 10m cron
+const GOV_POLL_MAX_RANGE = 2400;
+const GOV_POLL_CHUNK_SIZE = 500;
 let watchtowerTimer = null;
 let lastReport = null;
 let consecutiveMissingStreak = 0;
@@ -517,12 +518,24 @@ async function pollGovernanceEvents({
     const alerts = [];
 
     if (hasVault) {
-      const vaultLogs = await provider.getLogs({
-        address: cfg.vaultAddress,
-        fromBlock,
-        toBlock,
-        topics: [VAULT_GOV_TOPICS],
-      });
+      const vaultLogs = [];
+      const seenVaultLogKeys = new Set();
+      for (let start = fromBlock; start <= toBlock; start += GOV_POLL_CHUNK_SIZE) {
+        const end = Math.min(toBlock, start + GOV_POLL_CHUNK_SIZE - 1);
+        const chunk = await provider.getLogs({
+          address: cfg.vaultAddress,
+          fromBlock: start,
+          toBlock: end,
+          topics: [VAULT_GOV_TOPICS],
+        });
+        for (const l of chunk || []) {
+          const lk = `${l.transactionHash || ''}:${l.index ?? l.logIndex ?? 0}`;
+          if (!seenVaultLogKeys.has(lk)) {
+            seenVaultLogKeys.add(lk);
+            vaultLogs.push(l);
+          }
+        }
+      }
       for (const log of vaultLogs) {
         let parsed = null;
         try {
@@ -559,12 +572,24 @@ async function pollGovernanceEvents({
     }
 
     if (hasTimelock) {
-      const tlLogs = await provider.getLogs({
-        address: cfg.timelockAddress,
-        fromBlock,
-        toBlock,
-        topics: [TIMELOCK_GOV_TOPICS],
-      });
+      const tlLogs = [];
+      const seenTlLogKeys = new Set();
+      for (let start = fromBlock; start <= toBlock; start += GOV_POLL_CHUNK_SIZE) {
+        const end = Math.min(toBlock, start + GOV_POLL_CHUNK_SIZE - 1);
+        const chunk = await provider.getLogs({
+          address: cfg.timelockAddress,
+          fromBlock: start,
+          toBlock: end,
+          topics: [TIMELOCK_GOV_TOPICS],
+        });
+        for (const l of chunk || []) {
+          const lk = `${l.transactionHash || ''}:${l.index ?? l.logIndex ?? 0}`;
+          if (!seenTlLogKeys.has(lk)) {
+            seenTlLogKeys.add(lk);
+            tlLogs.push(l);
+          }
+        }
+      }
       for (const log of tlLogs) {
         let parsed = null;
         try {

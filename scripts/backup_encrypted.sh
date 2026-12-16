@@ -20,7 +20,29 @@ set -euo pipefail
 umask 077
 
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
-SQLITE_DB="${SQLITE_DB:-/opt/sirius-clob/data/sqlite/clob.db}"
+if [ -z "${SQLITE_DB:-}" ]; then
+  if [ -f "/opt/sirius-clob/data/sqlite/clob_state.db" ]; then
+    SQLITE_DB="/opt/sirius-clob/data/sqlite/clob_state.db"
+  elif [ -f "/opt/sirius-clob/soak-data/sqlite/clob_state.db" ]; then
+    SQLITE_DB="/opt/sirius-clob/soak-data/sqlite/clob_state.db"
+  else
+    SQLITE_DB="/opt/sirius-clob/data/sqlite/clob_state.db"
+  fi
+elif [ ! -f "$SQLITE_DB" ] && [[ "$SQLITE_DB" == */clob.db ]]; then
+  # Hunt #11 rc-5 deploy compat: pre-rc-5 /etc/cron.d/sirius-backup passed legacy clob.db path;
+  # auto-resolve sibling clob_state.db (or soak-data clob_state.db for the legacy default path) with warning!
+  SIBLING_STATE_DB="${SQLITE_DB%/clob.db}/clob_state.db"
+  if [ -f "$SIBLING_STATE_DB" ]; then
+    echo "WARN: Legacy SQLITE_DB=$SQLITE_DB not found; auto-resolved to $SIBLING_STATE_DB (update /etc/cron.d/sirius-backup)." >&2
+    SQLITE_DB="$SIBLING_STATE_DB"
+  elif [ "$SQLITE_DB" = "/opt/sirius-clob/data/sqlite/clob.db" ] && [ -f "/opt/sirius-clob/soak-data/sqlite/clob_state.db" ]; then
+    echo "WARN: Legacy SQLITE_DB=$SQLITE_DB not found; auto-resolved to /opt/sirius-clob/soak-data/sqlite/clob_state.db (update /etc/cron.d/sirius-backup)." >&2
+    SQLITE_DB="/opt/sirius-clob/soak-data/sqlite/clob_state.db"
+  fi
+fi
+ALLOW_EMPTY_DB="${ALLOW_EMPTY_DB:-false}"
+DATA_DIR="${DATA_DIR:-/opt/sirius-clob/data}"
+SOAK_DATA_DIR="${SOAK_DATA_DIR:-/opt/sirius-clob/soak-data}"
 SECRETS_DIR="${SECRETS_DIR:-/opt/sirius-clob/secrets}"
 SOAK_SECRETS_DIR="${SOAK_SECRETS_DIR:-/opt/sirius-clob/soak-secrets}"
 DEPLOYMENTS_DIR="${DEPLOYMENTS_DIR:-$REPO_DIR/contracts/bsc-bridge/deployments}"
@@ -53,22 +75,44 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 mkdir -p "$BACKUP_OUT_DIR" "$WORK_DIR/payload/keystores" "$WORK_DIR/payload/deployments"
 
-# 1. WAL-safe SQLite snapshot + exact per-table row-count manifest
+# 1. WAL-safe SQLite snapshot + exact per-table row-count manifest (Hunt #11 H-1: FAIL CLOSED if DB missing!)
 if [ -f "$SQLITE_DB" ]; then
   if command -v sqlite3 >/dev/null 2>&1; then
-    sqlite3 "$SQLITE_DB" ".timeout 5000" ".backup '$WORK_DIR/payload/clob.db'"
+    sqlite3 "$SQLITE_DB" ".timeout 5000" ".backup '$WORK_DIR/payload/clob_state.db'"
     # Record exact sorted table row counts for restore verification
-    sqlite3 "$WORK_DIR/payload/clob.db" \
+    sqlite3 "$WORK_DIR/payload/clob_state.db" \
       "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;" | \
       while IFS= read -r tbl; do
         [ -z "$tbl" ] && continue
-        cnt="$(sqlite3 "$WORK_DIR/payload/clob.db" "SELECT COUNT(*) FROM \"$tbl\";")"
+        cnt="$(sqlite3 "$WORK_DIR/payload/clob_state.db" "SELECT COUNT(*) FROM \"$tbl\";")"
         printf '%s=%s\n' "$tbl" "$cnt"
       done > "$WORK_DIR/payload/row_counts.txt"
   else
     echo "ERROR: sqlite3 CLI required for WAL-safe backup and row-count verification." >&2
     exit 1
   fi
+else
+  if [ "$ALLOW_EMPTY_DB" = "true" ]; then
+    echo "WARN: SQLITE_DB not found ($SQLITE_DB), continuing because ALLOW_EMPTY_DB=true" >&2
+  else
+    echo "ERROR: REFUSED — SQLITE_DB not found: $SQLITE_DB (set ALLOW_EMPTY_DB=true only for pre-init archives)." >&2
+    exit 1
+  fi
+fi
+
+# 1b. WAL-safe snapshots of isolated BSC EVM signer anti-equivocation journals (bsc-signer-1..3/signer.db)
+if command -v sqlite3 >/dev/null 2>&1; then
+  for base_dir in "$DATA_DIR" "$SOAK_DATA_DIR"; do
+    [ -d "$base_dir" ] || continue
+    tag="$(basename "$base_dir")"
+    for idx in 1 2 3; do
+      sdb="$base_dir/bsc-signer-$idx/signer.db"
+      if [ -f "$sdb" ]; then
+        mkdir -p "$WORK_DIR/payload/signer-journals/$tag"
+        sqlite3 "$sdb" ".timeout 5000" ".backup '$WORK_DIR/payload/signer-journals/$tag/bsc-signer-$idx.db'"
+      fi
+    done
+  done
 fi
 
 # 2. Encrypted validator keystores ONLY (never plaintext .json or passphrases)

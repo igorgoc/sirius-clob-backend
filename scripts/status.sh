@@ -203,9 +203,12 @@ LATEST_BACKUP="$(ls -t "$BACKUP_DIR"/*.tar.gz.age 2>/dev/null | head -n 1 || tru
 if [ -n "$LATEST_BACKUP" ]; then
   NOW_SEC="$(date +%s)"
   FILE_SEC="$(stat -c %Y "$LATEST_BACKUP" 2>/dev/null || stat -f %m "$LATEST_BACKUP" 2>/dev/null || echo 0)"
+  FILE_BYTES="$(stat -c %s "$LATEST_BACKUP" 2>/dev/null || stat -f %z "$LATEST_BACKUP" 2>/dev/null || echo 0)"
   AGE_HOURS="$(( (NOW_SEC - FILE_SEC) / 3600 ))"
-  if [ "$AGE_HOURS" -le 28 ]; then
-    ok "Last encrypted backup: ${AGE_HOURS} hour(s) ago ($(basename "$LATEST_BACKUP"))"
+  if [ "$AGE_HOURS" -le 28 ] && [ "$FILE_BYTES" -ge 8192 ]; then
+    ok "Last encrypted backup: ${AGE_HOURS} hour(s) ago ($(basename "$LATEST_BACKUP"), ${FILE_BYTES} bytes)"
+  elif [ "$AGE_HOURS" -le 28 ]; then
+    warn "Last encrypted backup is suspiciously small (${FILE_BYTES} bytes — verify clob_state.db was included!): $(basename "$LATEST_BACKUP")"
   else
     bad "Last encrypted backup is TOO OLD: ${AGE_HOURS} hours ago (expected every 24h)"
   fi

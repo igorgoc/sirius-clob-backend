@@ -1068,6 +1068,8 @@ function createTempDb() {
     // Refuses Mainnet boot if admin, unpauser, or guardian PK is present in env
     const validCapsEnv = {
       BRIDGE_MODE: 'single_host_capped',
+      BSC_MAINNET_BNB_MAX_SINGLE: '0.25',
+      BSC_MAINNET_USDT_MAX_SINGLE: '100',
       BSC_MAINNET_BNB_MAX_DAILY: '1',
       BSC_MAINNET_USDT_MAX_DAILY: '500',
       BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT: '5',
@@ -1076,6 +1078,14 @@ function createTempDb() {
       SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT: '1000',
       BSC_SIGNER_ENDPOINTS: 'http://bsc-signer-1:7001,http://bsc-signer-2:7002,http://bsc-signer-3:7003',
     };
+    assert.throws(
+      () => bridge.assertMainnetSingleHostCappedBoot(mainnetCfg, { ...validCapsEnv, BSC_MAINNET_USDT_MAX_SINGLE: '' }),
+      /requires explicit positive caps.*BSC_MAINNET_USDT_MAX_SINGLE/
+    );
+    assert.throws(
+      () => bridge.assertMainnetSingleHostCappedBoot(mainnetCfg, { ...validCapsEnv, BSC_MAINNET_USDT_MAX_SINGLE: '600' }),
+      /BSC_MAINNET_USDT_MAX_SINGLE cannot exceed BSC_MAINNET_USDT_MAX_DAILY/
+    );
     for (const badKey of ['BSC_BRIDGE_ADMIN_PK', 'BSC_BRIDGE_UNPAUSER_PK', 'BSC_BRIDGE_GUARDIAN_PK']) {
       assert.throws(
         () => bridge.assertMainnetSingleHostCappedBoot(mainnetCfg, { ...validCapsEnv, [badKey]: '0x' + '11'.repeat(32) }),
@@ -3115,6 +3125,215 @@ function createTempDb() {
       }
     } finally {
       clobDb.recordSiriusDeliveryAttempt = origRecord;
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await test('37. rc-5 Hunt #11 H-2/H-3/H-4/H-5/H-7/M-2/M-3/M-5: tip wall-clock deadline guard, signer RPC majority+max(txHeight), 2-of-3 deadline convergence, relay queue rotation & shared IPv6 /64 client_ip', async () => {
+    const signerDaemon = require('../dashboard/bsc_evm_signer_daemon');
+    const relayer = require('../dashboard/bridge_relayer');
+    const l1Client = require('../dashboard/testnet2_client');
+    const clientIp = require('../dashboard/client_ip');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-rc5-h11-'));
+    const db = clobDb.getDb(path.join(tmpDir, 'clob.db'));
+
+    try {
+      // (a) H-4a: 2-of-3 honest Sirius RPCs WIN even when 1 rogue RPC returns tampered payload;
+      //     H-4b: conservative max(txHeight) prevents urls[0] from forging older meta.height to bypass confirmations!
+      const h4Hash = 'D'.repeat(64);
+      const honestTx = {
+        meta: { hash: h4Hash, height: [1005, 0] },
+        transaction: {
+          type: 16724,
+          version: ((168 << 24) | 3) >>> 0,
+          signer: 'A'.repeat(64),
+          recipient: '90'.repeat(25),
+          mosaics: [{ id: [0x7447b6f9, 0x3cc1d3ce], amount: [100_000, 0] }],
+          message: { type: 0, payload: Buffer.from(`BSC:${SAMPLE_BSC_USER}`, 'utf8').toString('hex') },
+        },
+      };
+      const rogueTx = {
+        ...honestTx,
+        transaction: { ...honestTx.transaction, mosaics: [{ id: [0x7447b6f9, 0x3cc1d3ce], amount: [999_999, 0] }] },
+      };
+      const forgedHeightTx = { ...honestTx, meta: { hash: h4Hash, height: [1000, 0] } };
+
+      const majRes = await signerDaemon.defaultFetchSiriusTxAndHeight(
+        ['https://rogue.sirius.test', 'https://honest1.sirius.test', 'https://honest2.sirius.test'],
+        h4Hash,
+        {
+          minAgreement: 2,
+          fetchFn: async (url) => {
+            if (url.endsWith('/chain/height')) return { ok: true, status: 200, json: async () => ({ height: [1010, 0] }) };
+            if (url.startsWith('https://rogue.sirius.test')) return { ok: true, status: 200, json: async () => rogueTx };
+            return { ok: true, status: 200, json: async () => honestTx };
+          },
+        }
+      );
+      assert.strictEqual(majRes.agreedNodes, 2, '2-of-3 honest Sirius RPCs must succeed despite 1 rogue outlier');
+      assert.strictEqual(majRes.tx.transaction.mosaics[0].amount[0], 100_000);
+
+      const heightRes = await signerDaemon.defaultFetchSiriusTxAndHeight(
+        ['https://lying0.sirius.test', 'https://honest1.sirius.test'],
+        h4Hash,
+        {
+          minAgreement: 2,
+          fetchFn: async (url) => {
+            if (url.endsWith('/chain/height')) return { ok: true, status: 200, json: async () => ({ height: [1005, 0] }) };
+            if (url.startsWith('https://lying0.sirius.test')) return { ok: true, status: 200, json: async () => forgedHeightTx };
+            return { ok: true, status: 200, json: async () => honestTx };
+          },
+        }
+      );
+      assert.strictEqual(heightRes.tx.meta.height, 1005, 'Must take conservative max(txHeight)=1005 so urls[0] cannot forge older height');
+
+      // (b) H-2: verifySiriusTipFreshness refuses frozen node whose blockWallMs < minBlockWallMs (Catapult deadline)
+      const nemesisMs = 1459468800 * 1000;
+      const t0 = Date.now() - 365_000;
+      const frozenRelMs = t0 - nemesisMs;
+      const tipBeforeDeadline = await l1Client.verifySiriusTipFreshness({
+        force: true,
+        candidateUrls: ['https://frozen.sirius.test'],
+        minBlockWallMs: t0 + 360_000,
+        nowMs: Date.now(),
+        fetchFn: async (url) => {
+          if (url.endsWith('/chain/height')) return { height: [1000, 0] };
+          return {
+            block: {
+              timestamp: [Number(BigInt(frozenRelMs) & 0xffffffffn), Number((BigInt(frozenRelMs) >> 32n) & 0xffffffffn)],
+            },
+          };
+        },
+      });
+      assert.strictEqual(tipBeforeDeadline.ok, false, 'Frozen node predating tx Catapult deadline must fail verifySiriusTipFreshness');
+      assert.match(tipBeforeDeadline.reason, /SIRIUS_TIP_BEFORE_DEADLINE/);
+
+      // (c) H-5: Mainnet fallback maxSingleWithdraw matches deploy.js (0.25 BNB / 100 USDT)
+      const prevNet = process.env.SIRIUS_NETWORK;
+      const prevSingleU = process.env.BSC_MAINNET_USDT_MAX_SINGLE;
+      const prevSingleB = process.env.BSC_MAINNET_BNB_MAX_SINGLE;
+      process.env.SIRIUS_NETWORK = 'mainnet';
+      delete process.env.BSC_MAINNET_USDT_MAX_SINGLE;
+      delete process.env.BSC_MAINNET_BNB_MAX_SINGLE;
+      try {
+        const mnCfg = bridge.getActiveBridgeConfig();
+        assert.strictEqual(mnCfg.tokens.USDT.maxSingleWithdrawAtomic, 100_000_000n, 'Mainnet USDT default maxSingle must be 100 USDT');
+        assert.strictEqual(mnCfg.tokens.BNB.maxSingleWithdrawAtomic, 250_000n, 'Mainnet BNB default maxSingle must be 0.25 BNB');
+      } finally {
+        if (prevNet === undefined) delete process.env.SIRIUS_NETWORK; else process.env.SIRIUS_NETWORK = prevNet;
+        if (prevSingleU === undefined) delete process.env.BSC_MAINNET_USDT_MAX_SINGLE; else process.env.BSC_MAINNET_USDT_MAX_SINGLE = prevSingleU;
+        if (prevSingleB === undefined) delete process.env.BSC_MAINNET_BNB_MAX_SINGLE; else process.env.BSC_MAINNET_BNB_MAX_SINGLE = prevSingleB;
+      }
+
+      // (d) M-2: relaySignedBscWithdrawals rotates LIMIT-25 window via touchBridgeTransferExaminedAt so #26 is never starved!
+      const vaultAddr = '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3';
+      const relayCfg = { ...baseCfg, vaultAddress: vaultAddr };
+      const nowSec = Math.floor(Date.now() / 1000);
+      for (let i = 1; i <= 26; i += 1) {
+        const sHash = i.toString(16).padStart(64, 'e');
+        const isHonest26 = i === 26;
+        clobDb.upsertBridgeTransfer(
+          {
+            transferId: `OUT:${sHash}`,
+            direction: 'SIRIUS_TO_BSC',
+            networkEnv: 'testnet2',
+            token: 'BNB',
+            amountAtomic: '20000',
+            amountWei: ethers.parseEther('0.02').toString(),
+            feeWei: ethers.parseEther('0.002').toString(),
+            netPayoutWei: ethers.parseEther('0.018').toString(),
+            sourceTxHash: sHash,
+            destAddress: SAMPLE_BSC_USER,
+            status: 'QUORUM_SIGNED',
+            proofJson: {
+              ok: true,
+              vaultAddress: vaultAddr,
+              value: {
+                siriusTxHash: '0x' + sHash.toLowerCase(),
+                token: ethers.ZeroAddress,
+                recipient: SAMPLE_BSC_USER,
+                amountWei: ethers.parseEther('0.02').toString(),
+                feeWei: ethers.parseEther('0.002').toString(),
+                // First 25 rows have expired deadlines; #26 is fresh & payable!
+                deadline: String(isHonest26 ? nowSec + 1800 : nowSec - 60),
+              },
+              signatures: ['0x11', '0x22'],
+            },
+          },
+          db
+        );
+      }
+      const withdrawIface = new ethers.Interface(bridge.BRIDGE_ABI.vaultAbi);
+      let withdraw26Relayed = false;
+      const mockSigner = {
+        provider: {
+          call: async ({ data }) => {
+            if (data.startsWith(withdrawIface.getFunction('paused').selector)) {
+              return withdrawIface.encodeFunctionResult('paused', [false]);
+            }
+            if (data.startsWith(withdrawIface.getFunction('processedWithdrawals').selector)) {
+              return withdrawIface.encodeFunctionResult('processedWithdrawals', [false]);
+            }
+            return '0x';
+          },
+        },
+        sendTransaction: async () => {
+          withdraw26Relayed = true;
+          return { hash: '0x' + '77'.repeat(32), wait: async () => ({ status: 1, hash: '0x' + '77'.repeat(32) }) };
+        },
+      };
+      await relayer.relaySignedBscWithdrawals({ overrideConfig: relayCfg, overrideSigner: mockSigner, customDb: db });
+      await relayer.relaySignedBscWithdrawals({ overrideConfig: relayCfg, overrideSigner: mockSigner, customDb: db });
+      assert.strictEqual(withdraw26Relayed, true, 'Hunt #11 M-2: honest withdrawal #26 must be relayed on tick 2 (not starved behind 25 stuck rows)');
+
+      // (e) M-3: sweepWatchedForwarders must NOT mark forwarders whose RPC getBalance failed as checked!
+      for (let i = 0; i < 4; i += 1) {
+        clobDb.registerWatchedBridgeForwarder(
+          { siriusAddress: `VM3TEST${String(i).padStart(33, '0')}`, forwarderAddress: `0x${(i + 1).toString(16).padStart(40, '5')}`, networkEnv: 'testnet2' },
+          db
+        );
+      }
+      let balCalls = 0;
+      const flakyProv = {
+        call: async ({ data }) => {
+          if (data.startsWith(withdrawIface.getFunction('paused').selector)) {
+            return withdrawIface.encodeFunctionResult('paused', [false]);
+          }
+          return '0x' + '0'.repeat(64);
+        },
+        getBalance: async () => {
+          balCalls += 1;
+          if (balCalls > 1) throw new Error('HTTP 429 Too Many Requests');
+          return 0n;
+        },
+      };
+      await relayer.sweepWatchedForwarders({
+        overrideConfig: { ...relayCfg, usdtContract: '' },
+        overrideProvider: flakyProv,
+        overrideSigner: { provider: flakyProv },
+        customDb: db,
+      });
+      const checkedRows = db.prepare("SELECT COUNT(*) as n FROM bridge_watched_forwarders WHERE last_checked_at > 0 AND sirius_address LIKE 'VM3TEST%'").get().n;
+      assert.strictEqual(checkedRows, 1, 'Hunt #11 M-3: only the 1 forwarder whose RPC succeeded may have last_checked_at > 0');
+
+      // (f) H-7 & M-5: shared client_ip normalizes IPv6 /64 prefixes & rejects proxy headers from untrusted public sockets!
+      const ip6a = clientIp.getClientIp({
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: { 'x-forwarded-for': '2001:db8:abcd:1234::1' },
+      });
+      const ip6b = clientIp.getClientIp({
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: { 'x-forwarded-for': '2001:db8:abcd:1234:ffff:ffff:ffff:ffff' },
+      });
+      assert.strictEqual(ip6a, '2001:0db8:abcd:1234::/64');
+      assert.strictEqual(ip6a, ip6b, 'Two addresses in same IPv6 /64 must share one rate-limit & WS bucket');
+      const spoofedDirect = clientIp.getClientIp({
+        socket: { remoteAddress: '203.0.113.55' }, // Public direct peer (NOT a trusted proxy!)
+        headers: { 'x-forwarded-for': '198.51.100.1', 'cf-connecting-ip': '198.51.100.2' },
+      }, { TRUST_PROXY: 'true', TRUST_CLOUDFLARE_PROXY: 'true' });
+      assert.strictEqual(spoofedDirect, '203.0.113.55', 'Must ignore proxy headers from untrusted public remote socket');
+    } finally {
       db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

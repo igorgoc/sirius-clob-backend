@@ -19,18 +19,7 @@ const DRIVE_KEY_HEX = 'bd1d100a98c34f62e170a8395b4498dc1e730286f5a12c489b37d0156
 
 const MAX_WS_BUFFERED_BYTES = 256 * 1024; // 256 KB per-socket backpressure cap (prevents slow-client RAM DoS)
 
-function getClientIp(req) {
-  const trustProxy =
-    process.env.CLOB_TRUST_PROXY === 'true' ||
-    (process.env.CLOB_TRUST_PROXY !== 'false' && Boolean(process.env.RENDER));
-  const xff = trustProxy && req && req.headers && req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    // Use right-most proxy-appended IP (never the client-spoofable left-most entry)
-    const parts = xff.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
-    if (parts.length > 0) return parts[parts.length - 1];
-  }
-  return String((req && req.socket && req.socket.remoteAddress) || 'unknown').toLowerCase();
-}
+const { getClientIp } = require('./client_ip');
 
 function isWsOriginAllowed(req) {
   const allowListRaw = String(process.env.CLOB_WS_ALLOWED_ORIGINS || '').trim();

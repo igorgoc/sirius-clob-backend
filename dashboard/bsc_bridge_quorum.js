@@ -252,7 +252,7 @@ function getActiveBridgeConfig() {
       minWithdrawFloat: 5,
       minWithdrawAtomic: 5_000_000n,
       maxSingleWithdrawAtomic: isMainnet
-        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_USDT_MAX_SINGLE || '250') || 250_000_000n
+        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_USDT_MAX_SINGLE || '100') || 100_000_000n
         : 1_000_000_000n,
       maxDailyWithdrawAtomic: isMainnet
         ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_USDT_MAX_DAILY || '1000') || 1_000_000_000n
@@ -278,7 +278,7 @@ function getActiveBridgeConfig() {
       minWithdrawFloat: 0.01,
       minWithdrawAtomic: 10_000n,
       maxSingleWithdrawAtomic: isMainnet
-        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_BNB_MAX_SINGLE || '0.5') || 500_000n
+        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_BNB_MAX_SINGLE || '0.25') || 250_000n
         : 10_000_000n,
       maxDailyWithdrawAtomic: isMainnet
         ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_BNB_MAX_DAILY || '2') || 2_000_000n
@@ -429,8 +429,10 @@ function assertMainnetSingleHostCappedBoot(overrideCfg = null, env = process.env
     );
   }
 
-  // 4a: All required caps must be explicitly configured and > 0
+  // 4a + Hunt #11 H-5: All required caps (including single-withdrawal caps matching deploy.js!) must be explicitly configured and > 0
   const requiredCapVars = [
+    'BSC_MAINNET_BNB_MAX_SINGLE',
+    'BSC_MAINNET_USDT_MAX_SINGLE',
     'BSC_MAINNET_BNB_MAX_DAILY',
     'BSC_MAINNET_USDT_MAX_DAILY',
     'BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT',
@@ -450,6 +452,12 @@ function assertMainnetSingleHostCappedBoot(overrideCfg = null, env = process.env
     throw new Error(
       `FAIL-CLOSED ON MAINNET: BRIDGE_MODE=single_host_capped requires explicit positive caps for: ${missingOrInvalid.join(', ')}`
     );
+  }
+  if (Number(env.BSC_MAINNET_BNB_MAX_SINGLE) > Number(env.BSC_MAINNET_BNB_MAX_DAILY)) {
+    throw new Error('FAIL-CLOSED ON MAINNET: BSC_MAINNET_BNB_MAX_SINGLE cannot exceed BSC_MAINNET_BNB_MAX_DAILY');
+  }
+  if (Number(env.BSC_MAINNET_USDT_MAX_SINGLE) > Number(env.BSC_MAINNET_USDT_MAX_DAILY)) {
+    throw new Error('FAIL-CLOSED ON MAINNET: BSC_MAINNET_USDT_MAX_SINGLE cannot exceed BSC_MAINNET_USDT_MAX_DAILY');
   }
 
   // Enforce isolated BSC signers on Mainnet (no in-process validator signing inside clob-api)
@@ -931,7 +939,13 @@ async function signWithdrawalQuorum(
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
-  const finalDeadline = deadline ? Number(deadline) : nowSec + WITHDRAW_PROOF_TTL_SEC;
+  // Hunt #11 H-3: Quantize default withdrawal deadline to deterministic 30-min buckets (45m..75m lead)
+  // so staggered 20s relayer ticks and /verify retries request the exact same integer deadline (preventing
+  // 2-of-3 anti-equivocation leapfrog livelock and crash lockouts!).
+  const DEADLINE_BUCKET_SEC = 1800;
+  let finalDeadline = deadline
+    ? Number(deadline)
+    : Math.ceil((nowSec + Math.max(900, WITHDRAW_PROOF_TTL_SEC - 900)) / DEADLINE_BUCKET_SEC) * DEADLINE_BUCKET_SEC;
   if (!Number.isFinite(finalDeadline) || finalDeadline <= nowSec) {
     return { ok: false, code: 'EXPIRED_DEADLINE', error: 'Withdrawal signature deadline is in the past' };
   }
@@ -942,7 +956,7 @@ async function signWithdrawalQuorum(
     chainId: cfg.bscChainId,
     verifyingContract: cfg.vaultAddress,
   };
-  const value = {
+  let value = {
     siriusTxHash: siriusTxHashBytes32,
     token: tok.bscTokenAddress,
     recipient: evmCheck.address,
@@ -961,68 +975,99 @@ async function signWithdrawalQuorum(
         error: 'BSC_SIGNER_AUTH_TOKEN_FILE / BSC_SIGNER_AUTH_TOKEN is required when BSC_SIGNER_ENDPOINTS is set',
       };
     }
-    const settled = await Promise.allSettled(
-      remoteEndpoints.map(async (ep) => {
-        const res = await fetch(`${ep}/sign-withdrawal`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Signer-Auth': authToken,
-          },
-          body: JSON.stringify({ siriusTxHash: cleanHash, deadline: finalDeadline }),
-          signal: AbortSignal.timeout(8000),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data.ok) {
-          throw new Error(`${ep}: ${data.code || `HTTP_${res.status}`} ${data.error || ''}`.trim());
-        }
-        return { ep, data };
-      })
-    );
 
-    const validEntries = [];
-    const seenAddrs = new Set();
-    const signerErrors = [];
-    for (const item of settled) {
-      if (item.status !== 'fulfilled') {
-        signerErrors.push(item.reason?.message || String(item.reason));
-        continue;
+    const requestRemoteQuorumForDeadline = async (targetDeadline) => {
+      const targetValue = { ...value, deadline: BigInt(targetDeadline) };
+      const settled = await Promise.allSettled(
+        remoteEndpoints.map(async (ep) => {
+          const res = await fetch(`${ep}/sign-withdrawal`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Signer-Auth': authToken,
+            },
+            body: JSON.stringify({ siriusTxHash: cleanHash, deadline: targetDeadline }),
+            signal: AbortSignal.timeout(8000),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.ok) {
+            const err = new Error(`${ep}: ${data.code || `HTTP_${res.status}`} ${data.error || ''}`.trim());
+            err.code = data.code || `HTTP_${res.status}`;
+            err.existingDeadline = Number(data.existingDeadline || 0);
+            throw err;
+          }
+          return { ep, data };
+        })
+      );
+
+      const validEntries = [];
+      const seenAddrs = new Set();
+      const signerErrors = [];
+      const activeExistingDeadlines = [];
+      for (const item of settled) {
+        if (item.status !== 'fulfilled') {
+          signerErrors.push(item.reason?.message || String(item.reason));
+          if (
+            item.reason?.code === 'DEADLINE_STILL_ACTIVE' &&
+            Number.isFinite(item.reason.existingDeadline) &&
+            item.reason.existingDeadline >= nowSec + 120
+          ) {
+            activeExistingDeadlines.push(item.reason.existingDeadline);
+          }
+          continue;
+        }
+        const { ep, data } = item.value;
+        const sv = data.value || {};
+        const paramsMatch =
+          String(sv.siriusTxHash || '').toLowerCase() === siriusTxHashBytes32.toLowerCase() &&
+          String(sv.token || '').toLowerCase() === tok.bscTokenAddress.toLowerCase() &&
+          String(sv.recipient || '').toLowerCase() === evmCheck.address.toLowerCase() &&
+          String(sv.amountWei || '') === amtWeiBi.toString() &&
+          String(sv.feeWei || '') === feeWeiBi.toString() &&
+          String(sv.deadline || '') === String(targetDeadline);
+        if (!paramsMatch) {
+          signerErrors.push(`${ep}: VALUE_MISMATCH`);
+          continue;
+        }
+        let recovered;
+        try {
+          recovered = ethers.verifyTypedData(domain, WITHDRAW_EIP712_TYPES, targetValue, data.signature);
+        } catch (err) {
+          signerErrors.push(`${ep}: BAD_SIGNATURE (${err.message})`);
+          continue;
+        }
+        if (!ethers.isAddress(data.signerAddress) || recovered.toLowerCase() !== data.signerAddress.toLowerCase()) {
+          signerErrors.push(`${ep}: SIGNER_RECOVERY_MISMATCH`);
+          continue;
+        }
+        const addrLower = recovered.toLowerCase();
+        if (seenAddrs.has(addrLower)) continue;
+        seenAddrs.add(addrLower);
+        validEntries.push({
+          nodeName: data.nodeName || ep,
+          address: ethers.getAddress(recovered),
+          signature: data.signature,
+        });
       }
-      const { ep, data } = item.value;
-      const sv = data.value || {};
-      const paramsMatch =
-        String(sv.siriusTxHash || '').toLowerCase() === siriusTxHashBytes32.toLowerCase() &&
-        String(sv.token || '').toLowerCase() === tok.bscTokenAddress.toLowerCase() &&
-        String(sv.recipient || '').toLowerCase() === evmCheck.address.toLowerCase() &&
-        String(sv.amountWei || '') === amtWeiBi.toString() &&
-        String(sv.feeWei || '') === feeWeiBi.toString() &&
-        String(sv.deadline || '') === String(finalDeadline);
-      if (!paramsMatch) {
-        signerErrors.push(`${ep}: VALUE_MISMATCH`);
-        continue;
+      validEntries.sort((a, b) => (a.address.toLowerCase() < b.address.toLowerCase() ? -1 : 1));
+      return { validEntries, signerErrors, activeExistingDeadlines, targetDeadline, targetValue };
+    };
+
+    let attempt = await requestRemoteQuorumForDeadline(finalDeadline);
+    // Hunt #11 H-3: If any signer holds an active signature for a different deadline, converge onto it!
+    if (attempt.validEntries.length < cfg.threshold && !deadline && attempt.activeExistingDeadlines.length > 0) {
+      const candidateDeadline = attempt.activeExistingDeadlines[0];
+      if (candidateDeadline !== finalDeadline) {
+        const retryAttempt = await requestRemoteQuorumForDeadline(candidateDeadline);
+        if (retryAttempt.validEntries.length >= attempt.validEntries.length) {
+          attempt = retryAttempt;
+        }
       }
-      let recovered;
-      try {
-        recovered = ethers.verifyTypedData(domain, WITHDRAW_EIP712_TYPES, value, data.signature);
-      } catch (err) {
-        signerErrors.push(`${ep}: BAD_SIGNATURE (${err.message})`);
-        continue;
-      }
-      if (!ethers.isAddress(data.signerAddress) || recovered.toLowerCase() !== data.signerAddress.toLowerCase()) {
-        signerErrors.push(`${ep}: SIGNER_RECOVERY_MISMATCH`);
-        continue;
-      }
-      const addrLower = recovered.toLowerCase();
-      if (seenAddrs.has(addrLower)) continue;
-      seenAddrs.add(addrLower);
-      validEntries.push({
-        nodeName: data.nodeName || ep,
-        address: ethers.getAddress(recovered),
-        signature: data.signature,
-      });
     }
 
-    validEntries.sort((a, b) => (a.address.toLowerCase() < b.address.toLowerCase() ? -1 : 1));
+    finalDeadline = attempt.targetDeadline;
+    value = attempt.targetValue;
+    const { validEntries, signerErrors } = attempt;
     if (validEntries.length < cfg.threshold) {
       return {
         ok: false,

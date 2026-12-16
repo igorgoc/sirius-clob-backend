@@ -510,33 +510,7 @@ function getLogTail(rawNode, lines = 100) {
   }
 }
 
-function getClientIp(req) {
-  // Only trust cf-connecting-ip when explicitly deployed behind Cloudflare
-  if (process.env.TRUST_CLOUDFLARE_PROXY === 'true') {
-    const cfIp = req.headers['cf-connecting-ip'];
-    if (cfIp && typeof cfIp === 'string') {
-      const trimmed = cfIp.trim();
-      if (net.isIP(trimmed)) {
-        return trimmed;
-      }
-    }
-  }
-  // Use rightmost trusted proxy-appended IP in X-Forwarded-For (immune to client-prepended spoofed IPs)
-  if (process.env.TRUST_PROXY !== 'false') {
-    const xForwardedFor = req.headers['x-forwarded-for'];
-    if (xForwardedFor && typeof xForwardedFor === 'string') {
-      const parts = xForwardedFor.split(',');
-      for (let i = parts.length - 1; i >= 0; i--) {
-        const candidate = parts[i].trim();
-        if (net.isIP(candidate)) {
-          return candidate;
-        }
-      }
-    }
-  }
-  const remote = (req.socket && req.socket.remoteAddress) || (req.connection && req.connection.remoteAddress) || '127.0.0.1';
-  return remote.replace(/^::ffff:/, '');
-}
+const { getClientIp } = require('./client_ip');
 
 function isDirectLocalhost(req) {
   // If request contains Cloudflare or external proxy headers, it is NOT direct localhost
@@ -725,6 +699,8 @@ const server = http.createServer((req, res) => {
     pathname === '/api/clob/account/activate-trading-account' ||
     pathname === '/api/clob/trading-account/cosign-withdrawal' ||
     pathname === '/api/clob/trading-account/cosign-settlement' ||
+    pathname === '/api/clob/heartbeat' ||
+    pathname === '/api/clob/heartbeat/deregister' ||
     pathname === '/api/l1-exchange/quote' ||
     pathname === '/api/l1-exchange/replace-plan' ||
     pathname === '/api/l1-exchange/cancel-plan' ||
@@ -790,11 +766,15 @@ const server = http.createServer((req, res) => {
   }
 
   // Disconnect legacy off-chain CLOB & Smart Trading mutation/state-mutating endpoints by default (Native L1 DEX only)
-  // Hunt #10 M-5: Also disconnect GET /api/clob/trading-account/pending-settlements (mutates legacy rebuild state)
+  // Hunt #10 M-5 + Hunt #11 M-6: Also disconnect pending-settlements and legacy Cancel-on-Disconnect /heartbeat* routes
   if (
     !ENABLE_LEGACY_CLOB &&
     (
-      (req.method === 'GET' && pathname === '/api/clob/trading-account/pending-settlements') ||
+      (req.method === 'GET' &&
+        (
+          pathname === '/api/clob/trading-account/pending-settlements' ||
+          pathname === '/api/clob/heartbeat/status'
+        )) ||
       (req.method === 'POST' &&
         (
           pathname === '/api/clob/order' ||
@@ -807,6 +787,8 @@ const server = http.createServer((req, res) => {
           pathname === '/api/clob/account/activate-trading-account' ||
           pathname === '/api/clob/trading-account/cosign-withdrawal' ||
           pathname === '/api/clob/trading-account/cosign-settlement' ||
+          pathname === '/api/clob/heartbeat' ||
+          pathname === '/api/clob/heartbeat/deregister' ||
           pathname === '/api/clob/mm/start' ||
           pathname === '/api/clob/mm/step'
         ))
@@ -1463,10 +1445,14 @@ const server = http.createServer((req, res) => {
   // SiriusCLOB DEX Endpoint: Historical OHLCV Candles (from Replicator Drive Trades)
   if (pathname === '/api/clob/candles' && req.method === 'GET') {
     const market = sanitizeMarket(parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market'));
-    const intervalStr = (parsedUrl.searchParams.get('interval') || '15m').toLowerCase();
+    // Hunt #11 M-7: Whitelist intervalStr BEFORE cache-keying to prevent unbounded candlesReadCache Map growth!
+    const rawInterval = String(parsedUrl.searchParams.get('interval') || '15m').trim().toLowerCase();
+    const intervalStr = (rawInterval === '1m' || rawInterval === '5m' || rawInterval === '15m' || rawInterval === '1h' || rawInterval === '1d')
+      ? rawInterval
+      : '15m';
     const intervalMinutes = intervalStr === '1m' ? 1 : (intervalStr === '5m' ? 5 : (intervalStr === '1h' ? 60 : (intervalStr === '1d' ? 1440 : 15)));
     const intervalSec = intervalMinutes * 60;
-    const limit = Math.min(500, Math.max(10, parseInt(parsedUrl.searchParams.get('limit') || '200', 10)));
+    const limit = Math.min(500, Math.max(10, parseInt(parsedUrl.searchParams.get('limit') || '200', 10) || 200));
 
     const DRIVE_KEY_HEX = 'bd1d100a98c34f62e170a8395b4498dc1e730286f5a12c489b37d01562f0cb23';
     const tradesPath = path.join(CLUSTER_DIR, 'node1', 'data', 'drives', DRIVE_KEY_HEX, 'drive', 'markets', market, 'trades.json');
@@ -1527,6 +1513,10 @@ const server = http.createServer((req, res) => {
             candles = candles.slice(-limit);
           }
           const bodyStr = JSON.stringify({ ok: true, pair: market, interval: intervalStr, candles });
+          if (candlesReadCache.size >= 200 && !candlesReadCache.has(candleCacheKey)) {
+            const oldestKey = candlesReadCache.keys().next().value;
+            if (oldestKey !== undefined) candlesReadCache.delete(oldestKey);
+          }
           candlesReadCache.set(candleCacheKey, { mtimeMs: st.mtimeMs, size: st.size, body: bodyStr });
           res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' });
           res.end(bodyStr);
@@ -2243,10 +2233,11 @@ const server = http.createServer((req, res) => {
 
   // SiriusCLOB DEX Endpoint: Live On-Chain Mosaics for any Account (Supports Testnet 2 & Mainnet)
   if (pathname === '/api/clob/account/onchain-balance' && req.method === 'GET') {
-    const address = (parsedUrl.searchParams.get('address') || '').replace(/[- ]/g, '').toUpperCase();
-    if (!address || address.length < 40) {
+    const address = (parsedUrl.searchParams.get('address') || '').replace(/[- ]/g, '').trim().toUpperCase();
+    // Hunt #11 M-7: Enforce strict base32 Sirius address regex (prevents upstream path traversal!)
+    if (!/^[VX][A-Z2-7]{39}$/.test(address)) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'Valid 40-character Sirius address required' }));
+      res.end(JSON.stringify({ ok: false, error: 'Valid 40-character Sirius address (V... or X...) required' }));
       return;
     }
     (async () => {
@@ -2348,7 +2339,7 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/clob/solvency' && req.method === 'GET') {
     (async () => {
       try {
-        const forceSync = parsedUrl.searchParams.get('force') === 'true';
+        const forceSync = isTelemetryAllowed(req) && parsedUrl.searchParams.get('force') === 'true';
         if (forceSync) {
           await clobApi.syncVaultBalancesFromTestnet2();
         }
@@ -2538,7 +2529,7 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === '/api/l1-exchange/chain-timing' && req.method === 'GET') {
-    const forceRefresh = parsedUrl.searchParams.get('refresh') === '1';
+    const forceRefresh = isTelemetryAllowed(req) && parsedUrl.searchParams.get('refresh') === '1';
     nativeL1Exchange
       .getL1ChainTiming({ forceRefresh })
       .then((result) => {
@@ -2677,9 +2668,19 @@ const server = http.createServer((req, res) => {
     parseJsonBody(req)
       .then(async (body) => {
         try {
-          const accountId = (body && (body.account || body.publicKey || body.address)) || '';
-          const pair = (body && (body.pair || body.market)) || 'xpx_usdt';
-          const side = (body && body.side) || '';
+          const b = body && typeof body === 'object' ? body : {};
+          const rawPair = b.pair || b.market || b.symbol;
+          if (rawPair !== undefined && rawPair !== null && String(rawPair).trim() !== '') {
+            const normPair = String(rawPair).trim().toLowerCase().replace('/', '_');
+            if (normPair === 'usdt_bnb' || !nativeL1Exchange.SUPPORTED_PAIRS || !nativeL1Exchange.SUPPORTED_PAIRS[normPair]) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, code: 'UNSUPPORTED_PAIR', error: `Unsupported trading pair: ${rawPair}` }));
+              return;
+            }
+          }
+          const accountId = (b && (b.account || b.publicKey || b.address)) || '';
+          const pair = (b && (b.pair || b.market)) || 'xpx_usdt';
+          const side = (b && b.side) || '';
           const result = await nativeL1Exchange.buildCancelPlan({ accountId, pair, side });
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));
@@ -2699,19 +2700,65 @@ const server = http.createServer((req, res) => {
     parseJsonBody(req)
       .then(async (body) => {
         try {
-          const accountId = (body && (body.account || body.publicKey || body.address)) || '';
-          const pair = (body && (body.pair || body.market)) || 'xpx_usdt';
-          const side = (body && body.side) || '';
+          const b = body && typeof body === 'object' ? body : {};
+          const rawPair = b.pair || b.market || b.symbol;
+          if (rawPair !== undefined && rawPair !== null && String(rawPair).trim() !== '') {
+            const normPair = String(rawPair).trim().toLowerCase().replace('/', '_');
+            if (normPair === 'usdt_bnb' || !nativeL1Exchange.SUPPORTED_PAIRS || !nativeL1Exchange.SUPPORTED_PAIRS[normPair]) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, code: 'UNSUPPORTED_PAIR', error: `Unsupported trading pair: ${rawPair}` }));
+              return;
+            }
+          }
+          const accountId = (b && (b.account || b.publicKey || b.address)) || '';
+          const pair = (b && (b.pair || b.market)) || 'xpx_usdt';
+          const side = (b && b.side) || '';
           const result = await nativeL1Exchange.buildReplacePlan({
             accountId,
             pair,
             side,
-            baseAmount: body && (body.baseAmount ?? body.amount),
-            baseAmountAtomic: body && body.baseAmountAtomic,
-            limitPrice: body && (body.limitPrice ?? body.price),
-            durationBlocks: body && body.durationBlocks,
-            orderType: body && body.orderType,
+            baseAmount: b && (b.baseAmount ?? b.amount),
+            baseAmountAtomic: b && b.baseAmountAtomic,
+            limitPrice: b && (b.limitPrice ?? b.price),
+            durationBlocks: b && b.durationBlocks,
+            orderType: b && b.orderType,
           });
+          // Hunt #11 L-1: Apply the same Pillar 1 BFT Fat-Finger protection on /replace-plan as /quote!
+          const lpRaw = b && (b.limitPrice ?? b.price);
+          const checkPrice = lpRaw !== undefined && lpRaw !== null && String(lpRaw).trim() !== '' ? Number(lpRaw) : null;
+          if (checkPrice !== null && Number.isFinite(checkPrice) && checkPrice > 0 && result && result.ok && result.pair && result.side) {
+            try {
+              const oracle = await bftL1Services.getVerifiedBftOraclePrice(result.pair);
+              result.bftOracle = {
+                markPrice: oracle.markPrice,
+                quorumCount: oracle.quorumCount,
+                quorumRequired: oracle.quorumRequired,
+                source: oracle.source,
+              };
+              result.fatFinger = bftL1Services.checkFatFingerDeviation({
+                pair: result.pair,
+                side: result.side,
+                limitPrice: checkPrice,
+                bftOracle: oracle,
+              });
+              if (result.fatFinger && result.fatFinger.severity === 'block' && !b.confirmFatFinger) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                res.end(
+                  JSON.stringify({
+                    ok: false,
+                    code: 'FAT_FINGER_BLOCKED',
+                    error: result.fatFinger.message || 'Replace price exceeds fat-finger safety ceiling',
+                    fatFinger: result.fatFinger,
+                    bftOracle: result.bftOracle,
+                  })
+                );
+                return;
+              }
+            } catch (oracleErr) {
+              console.warn('[L1_EXCHANGE] BFT oracle check unavailable for replace-plan:', oracleErr && oracleErr.message);
+              result.bftWarning = 'BFT oracle temporarily unavailable';
+            }
+          }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));
         } catch (err) {
@@ -2803,6 +2850,15 @@ const server = http.createServer((req, res) => {
       .then(async (body) => {
         try {
           const b = body && typeof body === 'object' ? body : {};
+          const rawPair = b.pair || b.market || b.symbol;
+          if (rawPair !== undefined && rawPair !== null && String(rawPair).trim() !== '') {
+            const normPair = String(rawPair).trim().toLowerCase().replace('/', '_');
+            if (normPair === 'usdt_bnb' || !nativeL1Exchange.SUPPORTED_PAIRS || !nativeL1Exchange.SUPPORTED_PAIRS[normPair]) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, code: 'UNSUPPORTED_PAIR', error: `Unsupported trading pair: ${rawPair}` }));
+              return;
+            }
+          }
           // Security: NEVER pass skipBalanceCheck, overrideSponsorAccount, or overrideSigners from untrusted HTTP body!
           const result = await bftL1Services.buildGaslessSponsoredQuote({
             pair: b.pair,
@@ -3331,8 +3387,11 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === '/clob' || pathname === '/clob.html' || pathname === '/dex') {
-    const redirectHost = req.headers.host && !req.headers.host.includes('8088') ? `//${req.headers.host}` : 'http://127.0.0.1:3030';
-    res.writeHead(302, { Location: `${redirectHost}/#/clob-exchange` });
+    // Hunt #11 L-3: Never interpolate raw req.headers.host into protocol-relative Location header!
+    const location = isDirectLocal && String(req.headers.host || '').includes('8088')
+      ? 'http://127.0.0.1:3030/#/clob-exchange'
+      : '/#/clob-exchange';
+    res.writeHead(302, { Location: location });
     res.end();
     return;
   }

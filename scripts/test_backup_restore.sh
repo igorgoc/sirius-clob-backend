@@ -42,22 +42,28 @@ verify_archive() {
     exit 1
   fi
 
-  # Verify SQLite DB integrity & row counts
-  if [ -f "$work/clob.db" ]; then
+  # Verify SQLite DB integrity & row counts (canonical clob_state.db or legacy clob.db)
+  local restored_db=""
+  if [ -f "$work/clob_state.db" ]; then
+    restored_db="$work/clob_state.db"
+  elif [ -f "$work/clob.db" ]; then
+    restored_db="$work/clob.db"
+  fi
+  if [ -n "$restored_db" ]; then
     local integrity
-    integrity="$(sqlite3 "$work/clob.db" "PRAGMA integrity_check;")"
+    integrity="$(sqlite3 "$restored_db" "PRAGMA integrity_check;")"
     if [ "$integrity" != "ok" ]; then
       echo "ERROR: SQLite PRAGMA integrity_check FAILED: $integrity" >&2
       exit 1
     fi
-    echo "✅ SQLite PRAGMA integrity_check: ok"
+    echo "✅ SQLite PRAGMA integrity_check ($(basename "$restored_db")): ok"
 
     local actual_counts="$work/actual_row_counts.txt"
-    sqlite3 "$work/clob.db" \
+    sqlite3 "$restored_db" \
       "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;" | \
       while IFS= read -r tbl; do
         [ -z "$tbl" ] && continue
-        cnt="$(sqlite3 "$work/clob.db" "SELECT COUNT(*) FROM \"$tbl\";")"
+        cnt="$(sqlite3 "$restored_db" "SELECT COUNT(*) FROM \"$tbl\";")"
         printf '%s=%s\n' "$tbl" "$cnt"
       done > "$actual_counts"
 
@@ -73,8 +79,22 @@ verify_archive() {
     echo "✅ SQLite per-table row counts match 100%:"
     sed 's/^/   /' "$actual_counts"
   else
-    echo "ERROR: clob.db missing from backup archive!" >&2
+    echo "ERROR: clob_state.db missing from backup archive!" >&2
     exit 1
+  fi
+
+  # Verify isolated BSC signer anti-equivocation journals if present
+  if [ -d "$work/signer-journals" ]; then
+    while IFS= read -r jdb; do
+      [ -z "$jdb" ] && continue
+      local j_int
+      j_int="$(sqlite3 "$jdb" "PRAGMA integrity_check;")"
+      if [ "$j_int" != "ok" ]; then
+        echo "ERROR: Signer journal integrity_check FAILED ($jdb): $j_int" >&2
+        exit 1
+      fi
+    done < <(find "$work/signer-journals" -type f -name '*.db')
+    echo "✅ Verified isolated BSC signer journal integrity"
   fi
 
   local enc_count
@@ -92,20 +112,37 @@ if [ $# -eq 0 ]; then
   age-keygen -o "$IDENTITY_FILE" 2>/dev/null
   age-keygen -y "$IDENTITY_FILE" > "$RECIPIENTS_FILE"
 
-  mkdir -p "$TMP_TEST/secrets/node1" "$TMP_TEST/out"
+  mkdir -p "$TMP_TEST/secrets/node1" "$TMP_TEST/out" "$TMP_TEST/data/bsc-signer-1"
   echo '{"cipher":"aes-256-gcm","version":1}' > "$TMP_TEST/secrets/node1/validator_key.enc"
 
-  DB_FILE="$TMP_TEST/clob.db"
+  # Hunt #11 H-1: Verify backup_encrypted.sh FAILS CLOSED if SQLITE_DB does not exist!
+  if SQLITE_DB="$TMP_TEST/nonexistent_clob.db" \
+     SECRETS_DIR="$TMP_TEST/secrets" \
+     AGE_RECIPIENTS_FILE="$RECIPIENTS_FILE" \
+     BACKUP_OUT_DIR="$TMP_TEST/out" \
+     "$SCRIPT_DIR/backup_encrypted.sh" 2>/dev/null; then
+    echo "ERROR: backup_encrypted.sh MUST fail closed when SQLITE_DB is missing!" >&2
+    exit 1
+  fi
+  echo "✅ backup_encrypted.sh fails closed when SQLITE_DB is missing"
+
+  DB_FILE="$TMP_TEST/clob_state.db"
   sqlite3 "$DB_FILE" "
     CREATE TABLE bridge_transfers (transfer_id TEXT PRIMARY KEY, status TEXT);
     INSERT INTO bridge_transfers VALUES ('IN:56:1', 'COMPLETED'), ('OUT:184:1', 'SIGNED');
     CREATE TABLE used_nonces (caller_key TEXT, nonce TEXT, PRIMARY KEY (caller_key, nonce));
     INSERT INTO used_nonces VALUES ('aaaa', 'n1'), ('bbbb', 'n2'), ('cccc', 'n3');
   "
+  sqlite3 "$TMP_TEST/data/bsc-signer-1/signer.db" "
+    CREATE TABLE signed_burns (sirius_tx_hash TEXT PRIMARY KEY, deadline INTEGER);
+    INSERT INTO signed_burns VALUES ('AA', 1700000000);
+  "
   EXPECTED_COUNTS="$TMP_TEST/expected_counts.txt"
   printf 'bridge_transfers=2\nused_nonces=3\n' > "$EXPECTED_COUNTS"
 
   SQLITE_DB="$DB_FILE" \
+  DATA_DIR="$TMP_TEST/data" \
+  SOAK_DATA_DIR="$TMP_TEST/no-soak" \
   SECRETS_DIR="$TMP_TEST/secrets" \
   AGE_RECIPIENTS_FILE="$RECIPIENTS_FILE" \
   BACKUP_OUT_DIR="$TMP_TEST/out" \

@@ -44,7 +44,7 @@ Re-run `sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --seal` w
 - [ ] `SIRIUS_BRIDGE_HOT_FLOAT_PK` → **NEW** Sirius Mainnet capped hot-float wallet (`X...`, **must NOT** be the cold mosaic creator/minter!)
 - [ ] `BSC_BRIDGE_VALIDATOR_1_PK`, `2_PK`, `3_PK` → **NEW** Mainnet EVM validator keys matching the deployed Mainnet Vault
 - [ ] `NODE1_KEYSTORE_PASS`, `NODE2_KEYSTORE_PASS`, `NODE3_KEYSTORE_PASS` → passphrases for **NEW** Mainnet encrypted keystores in `/opt/sirius-clob/secrets/node{1,2,3}/validator_key.enc` (generated with `networkType = 184`)
-- [ ] `SIRIUS_L1_MM_LADDER_KEYS_FILE` (`/run/secrets/sirius_l1_mm_ladder_keys`) → **5 NEW** Sirius Mainnet Market Maker sub-account private keys (`MM-1`..`MM-5`, one 64-hex key per line, stored in RAM-only `tmpfs`, never on disk) for the 5-tier Day-1 order book ladder.
+- [ ] *(Optional — OFF at Day-1 launch)* Automated MM ladder (`scripts/native_l1_market_maker.js --ladder`) stays OFF at launch; if enabled later, pass a RAM-only `SIRIUS_L1_MM_LADDER_KEYS_FILE` mounted outside git.
 
 ### 3. ThinkPad Non-Secret Config (`/etc/sirius-clob/api.env`) & Compose File
 - [ ] Switch from `docker-compose.testnet-2of3-soak.yml` → **`docker-compose.prod.yml`** (`SIRIUS_NETWORK=mainnet`, `BRIDGE_MODE=single_host_capped`).
@@ -60,7 +60,10 @@ Re-run `sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --seal` w
   - `SIRIUS_BNB_MOSAIC_ID=<new Mainnet wBNB mosaic>`
   - `SIRIUS_USDT_MOSAIC_ID=<new Mainnet wUSDT mosaic>`
   - `SIRIUS_MAINNET_BRIDGE_ADDRESS=<Sirius Mainnet burn address>`
+  - `SIRIUS_MAINNET_HOT_FLOAT_ADDRESS=<Sirius Mainnet hot-float address>`
+  - `SIRIUS_MAINNET_COLD_ISSUER_ADDRESS=<Sirius Mainnet cold mosaic creator address>`
   - **Required Mainnet Caps (server refuses to boot if unset):**
+    - `BSC_MAINNET_BNB_MAX_SINGLE` & `BSC_MAINNET_USDT_MAX_SINGLE` *(must match Vault contract single caps, e.g. `0.25` BNB / `100` USDT)*
     - `BSC_MAINNET_BNB_MAX_DAILY` & `BSC_MAINNET_USDT_MAX_DAILY`
     - `BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT` & `BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT`
     - `SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT` & `SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT`

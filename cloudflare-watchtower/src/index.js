@@ -45,7 +45,7 @@ const TOPIC_NAMES = {
   [TOPICS.CALL_EXECUTED]: 'CallExecuted',
 };
 
-const LOOKBACK_BLOCKS = 1200; // Covers 15-60 min on BSC (0.75s-3s/block) with overlap
+const LOOKBACK_BLOCKS = 4800; // Hunt #11 M-4: Covers ~36-60 min on fast 0.45s-0.75s BSC blocks with safety overlap
 const CHUNK_SIZE = 500;
 const BSC_TO_SIRIUS_SCALE = 1_000_000_000_000n; // 1e12 (18 dec -> 6 dec)
 const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
@@ -172,16 +172,52 @@ export async function checkApiHealth(env, fetchFn = fetch) {
   }
 }
 
-export async function verifySiriusBurnMatchesWithdrawn(env, { siriusTxHash, token, recipient, amountWei }, fetchFn = fetch) {
+export async function verifySiriusBurnMatchesWithdrawn(
+  env,
+  { siriusTxHash, token, recipient, amountWei },
+  fetchFn = fetch,
+  sharedForbiddenPubkeys = null
+) {
   const cleanHash = String(siriusTxHash || '').replace(/^0x/i, '').trim().toUpperCase();
   if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
     return { valid: false, reason: 'INVALID_SIRIUS_HASH' };
   }
+  const isMainnet = String(env.SIRIUS_NETWORK || 'testnet2').trim().toLowerCase() === 'mainnet';
+  const expectedNetByte = isMainnet ? 184 : 168;
   const siriusUrls = parseList(env.SIRIUS_RPC_URLS);
   const bridgeAddr = String(env.SIRIUS_BRIDGE_ADDRESS || '').replace(/[- ]/g, '').trim().toUpperCase();
   const bnbMosaic = String(env.SIRIUS_BNB_MOSAIC_ID || '').trim().toUpperCase();
   const usdtMosaic = String(env.SIRIUS_USDT_MOSAIC_ID || '').trim().toUpperCase();
   const usdtBsc = String(env.BSC_USDT_ADDRESS || '').trim().toLowerCase();
+
+  const forbiddenBurnPubkeys =
+    sharedForbiddenPubkeys instanceof Set
+      ? sharedForbiddenPubkeys
+      : new Set(
+          [
+            env.SIRIUS_BRIDGE_PUBLIC_KEY,
+            env.SIRIUS_HOT_FLOAT_PUBLIC_KEY,
+            env.SIRIUS_COLD_ISSUER_PUBLIC_KEY,
+            ...parseList(env.SIRIUS_FORBIDDEN_BURN_PUBKEYS),
+          ]
+            .map((k) => String(k || '').trim().toUpperCase())
+            .filter((k) => /^[0-9A-F]{64}$/.test(k))
+        );
+  const forbiddenBurnAddrs =
+    sharedForbiddenPubkeys instanceof Set
+      ? []
+      : Array.from(
+          new Set(
+            [
+              env.SIRIUS_BRIDGE_ADDRESS,
+              env.SIRIUS_HOT_FLOAT_ADDRESS,
+              env.SIRIUS_COLD_ISSUER_ADDRESS,
+              ...parseList(env.SIRIUS_INVENTORY_ADDRESSES),
+            ]
+              .map((a) => String(a || '').replace(/[- ]/g, '').trim().toUpperCase())
+              .filter((a) => /^[VX][A-Z2-7]{39}$/.test(a))
+          )
+        );
 
   let anyReachable = false;
   let all404 = true;
@@ -205,6 +241,38 @@ export async function verifySiriusBurnMatchesWithdrawn(env, { siriusTxHash, toke
       if (meta.aggregateHash) return { valid: false, reason: 'AGGREGATE_INNER_TX' };
       if (meta.hash && String(meta.hash).toUpperCase() !== cleanHash) return { valid: false, reason: 'META_HASH_MISMATCH' };
 
+      // Hunt #11 H-6: Enforce Sirius network byte when tx.version is present
+      if (tx.version !== undefined && tx.version !== null) {
+        const txNetByte = (Number(tx.version) >>> 24) & 0xff;
+        if (!Number.isFinite(Number(tx.version)) || txNetByte !== expectedNetByte) {
+          return { valid: false, reason: `WRONG_SIRIUS_NETWORK_BYTE (${txNetByte} != ${expectedNetByte})` };
+        }
+      }
+
+      // Hunt #11 H-6: Reject forbidden self-transfers / hot-float / cold-issuer burns!
+      const signerPub = String(tx.signer || '').trim().toUpperCase();
+      if (signerPub) {
+        if (forbiddenBurnPubkeys.has(signerPub)) {
+          return { valid: false, reason: `FORBIDDEN_BURN_SENDER (${signerPub.slice(0, 12)}...)` };
+        }
+        // Also cross-check /account/<forbiddenAddr> publicKey if configured (best-effort without failing when unmocked)
+        for (const fAddr of forbiddenBurnAddrs) {
+          try {
+            const aRes = await fetchFn(`${base}/account/${fAddr}`, { method: 'GET' });
+            if (aRes && aRes.ok) {
+              const aJson = await aRes.json().catch(() => null);
+              const fPub = String(aJson?.account?.publicKey || '').trim().toUpperCase();
+              if (/^[0-9A-F]{64}$/.test(fPub)) {
+                forbiddenBurnPubkeys.add(fPub);
+                if (fPub === signerPub) {
+                  return { valid: false, reason: `FORBIDDEN_BURN_SENDER (${fAddr})` };
+                }
+              }
+            }
+          } catch (_) {}
+        }
+      }
+
       const recipPlain = encodedHexToSiriusPlain(tx.recipient);
       if (bridgeAddr && recipPlain !== bridgeAddr) {
         return { valid: false, reason: `RECIPIENT_MISMATCH (${recipPlain} != ${bridgeAddr})` };
@@ -222,7 +290,11 @@ export async function verifySiriusBurnMatchesWithdrawn(env, { siriusTxHash, toke
 
       const tokenLower = String(token || '').toLowerCase();
       const expectedMosaic = tokenLower === ZERO_ADDR ? bnbMosaic : (tokenLower === usdtBsc ? usdtMosaic : '');
-      if (expectedMosaic && mosaicHex !== expectedMosaic) {
+      // Hunt #11 M-4 / H-6: Fail CLOSED if BSC token is unknown or Sirius mosaic ID is unconfigured!
+      if (!expectedMosaic) {
+        return { valid: false, reason: `UNKNOWN_BSC_TOKEN_OR_UNCONFIGURED_MOSAIC (${tokenLower})` };
+      }
+      if (mosaicHex !== expectedMosaic) {
         return { valid: false, reason: `TOKEN_MOSAIC_MISMATCH (${mosaicHex} != ${expectedMosaic})` };
       }
       if (burnedWei !== BigInt(amountWei)) {
@@ -256,18 +328,31 @@ function parseNonNegBigInt(raw) {
   return BigInt(s);
 }
 
-async function fetchSiriusJson(siriusUrls, path, fetchFn = fetch) {
+// Hunt #11 H-6: Never treat HTTP 404 on /mosaic/<id> as 0 supply!
+// - allow404=false (for /mosaic/<id>): HTTP 404 is treated as an error and fails over across siriusUrls.
+// - allow404=true  (for /account/<addr>): tries remaining siriusUrls on 404 and only returns null if all reachable nodes returned 404.
+async function fetchSiriusJson(siriusUrls, path, fetchFn = fetch, { allow404 = false } = {}) {
   let lastErr = null;
+  let saw404 = false;
   for (const rawBase of siriusUrls) {
     const base = rawBase.replace(/\/$/, '');
     try {
       const res = await fetchFn(`${base}${path}`, { method: 'GET' });
-      if (res.status === 404) return null;
+      if (res.status === 404) {
+        if (!allow404) {
+          throw new Error(`HTTP 404 on ${path} from ${base}`);
+        }
+        saw404 = true;
+        continue;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return await res.json();
     } catch (err) {
       lastErr = err;
     }
+  }
+  if (allow404 && saw404 && !lastErr) {
+    return null;
   }
   throw lastErr || new Error(`All Sirius RPC URLs failed for ${path}`);
 }
@@ -308,7 +393,7 @@ export async function checkReserveSolvency(env, fetchFn = fetch) {
   // Fetch Sirius bridge-held inventory balances once across all configured bridge addresses
   const heldByMosaic = new Map();
   for (const addr of inventoryAddrs) {
-    const acctWrap = await fetchSiriusJson(siriusUrls, `/account/${addr}`, fetchFn);
+    const acctWrap = await fetchSiriusJson(siriusUrls, `/account/${addr}`, fetchFn, { allow404: true });
     const mosaics = acctWrap?.account?.mosaics || [];
     for (const m of mosaics) {
       const rawId = m.id;
@@ -369,9 +454,12 @@ export async function checkReserveSolvency(env, fetchFn = fetch) {
     const netBackingWei = grossWei > accruedFeesWei ? grossWei - accruedFeesWei : 0n;
     const bscReserveAtomic = netBackingWei / BSC_TO_SIRIUS_SCALE;
 
-    // 2. Sirius circulating wrapped supply (totalSupply - bridge inventory)
-    const mosaicWrap = await fetchSiriusJson(siriusUrls, `/mosaic/${asset.siriusMosaicId}`, fetchFn);
-    const totalSupplyAtomic = u64PairToBigInt(mosaicWrap?.mosaic?.supply);
+    // 2. Sirius circulating wrapped supply (totalSupply - bridge inventory) — FAIL CLOSED if supply is missing!
+    const mosaicWrap = await fetchSiriusJson(siriusUrls, `/mosaic/${asset.siriusMosaicId}`, fetchFn, { allow404: false });
+    if (mosaicWrap?.mosaic?.supply === undefined || mosaicWrap?.mosaic?.supply === null) {
+      throw new Error(`Missing mosaic supply payload for ${asset.symbol} (${asset.siriusMosaicId})`);
+    }
+    const totalSupplyAtomic = u64PairToBigInt(mosaicWrap.mosaic.supply);
     const heldAtomic = heldByMosaic.get(asset.siriusMosaicId) || 0n;
     const circulatingAtomic = totalSupplyAtomic > heldAtomic ? totalSupplyAtomic - heldAtomic : 0n;
 
@@ -439,10 +527,24 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
   const health = await checkApiHealth(env, fetchFn);
 
   const alerts = [];
+  let telegramDeliveryFailed = false;
+  const trackTelegram = async (title, body) => {
+    try {
+      const r = await sendTelegramAlert(env, title, body, fetchFn);
+      const hasTgCfg = Boolean(String(env.BRIDGE_TELEGRAM_BOT_TOKEN || '').trim() && String(env.BRIDGE_TELEGRAM_CHAT_ID || '').trim());
+      if (hasTgCfg && (!r || !r.sent)) {
+        telegramDeliveryFailed = true;
+      }
+      return r;
+    } catch (_) {
+      telegramDeliveryFailed = true;
+      return { sent: false };
+    }
+  };
   let latestBlock = null;
   let checkedWithdrawals = 0;
 
-  // 2. Scan recent BSC Vault & Timelock events (persisted KV cursor + gap alert; fallback 1,200 blocks)
+  // 2. Scan recent BSC Vault & Timelock events (persisted KV cursor + gap alert; fallback 4,800 blocks)
   if (rpcUrls.length > 0 && vaultAddr) {
     const latestHex = await bscRpcCall(rpcUrls, 'eth_blockNumber', [], fetchFn);
     latestBlock = Number(BigInt(latestHex));
@@ -459,18 +561,23 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     }
 
     let fromBlock = Math.max(0, latestBlock - LOOKBACK_BLOCKS);
-    if (storedLastBlock !== null && storedLastBlock < latestBlock) {
-      const missedBlocks = latestBlock - storedLastBlock;
-      if (missedBlocks > LOOKBACK_BLOCKS) {
-        const title = `WARNING: WATCHTOWER SCAN GAP DETECTED (${network})`;
-        const body =
-          `Watchtower missed ${missedBlocks} BSC blocks (lastVerifiedBlock=${storedLastBlock}, latestBlock=${latestBlock}, lookback=${LOOKBACK_BLOCKS}).\n` +
-          `Older blocks beyond lookback may not have been scanned automatically — inspect BscScan manually!`;
-        alerts.push({ type: 'scan_gap', missedBlocks, storedLastBlock, latestBlock, title, body });
-        await sendTelegramAlert(env, title, body, fetchFn);
-        fromBlock = Math.max(0, latestBlock - LOOKBACK_BLOCKS);
+    if (storedLastBlock !== null) {
+      if (storedLastBlock >= latestBlock) {
+        // Hunt #11 M-4: Equal or ahead stored cursor must be a no-op (NEVER fall back to re-scanning LOOKBACK_BLOCKS!)
+        fromBlock = latestBlock + 1;
       } else {
-        fromBlock = Math.max(0, storedLastBlock + 1);
+        const missedBlocks = latestBlock - storedLastBlock;
+        if (missedBlocks > LOOKBACK_BLOCKS) {
+          const title = `WARNING: WATCHTOWER SCAN GAP DETECTED (${network})`;
+          const body =
+            `Watchtower missed ${missedBlocks} BSC blocks (lastVerifiedBlock=${storedLastBlock}, latestBlock=${latestBlock}, lookback=${LOOKBACK_BLOCKS}).\n` +
+            `Older blocks beyond lookback may not have been scanned automatically — inspect BscScan manually!`;
+          alerts.push({ type: 'scan_gap', missedBlocks, storedLastBlock, latestBlock, title, body });
+          await trackTelegram(title, body);
+          fromBlock = Math.max(0, latestBlock - LOOKBACK_BLOCKS);
+        } else {
+          fromBlock = Math.max(0, storedLastBlock + 1);
+        }
       }
     }
 
@@ -484,72 +591,114 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     ].filter((t) => t !== '0x' + '0'.repeat(64));
 
     const tlTopics = [TOPICS.CALL_SCHEDULED, TOPICS.CALL_EXECUTED];
+    const vaultAllTopics = [TOPICS.WITHDRAWN, ...govTopics];
+    const govTopicsSet = new Set(govTopics);
+    let firstUnverifiedBlock = null;
+    // Resolve forbidden burn sender pubkeys at most once per cycle (prevents Workers 50-subrequest exhaustion!)
+    let cycleForbiddenPubkeys = null;
+    const ensureCycleForbiddenPubkeys = async () => {
+      if (cycleForbiddenPubkeys) return cycleForbiddenPubkeys;
+      cycleForbiddenPubkeys = new Set(
+        [
+          env.SIRIUS_BRIDGE_PUBLIC_KEY,
+          env.SIRIUS_HOT_FLOAT_PUBLIC_KEY,
+          env.SIRIUS_COLD_ISSUER_PUBLIC_KEY,
+          ...parseList(env.SIRIUS_FORBIDDEN_BURN_PUBKEYS),
+        ]
+          .map((k) => String(k || '').trim().toUpperCase())
+          .filter((k) => /^[0-9A-F]{64}$/.test(k))
+      );
+      const siriusUrls = parseList(env.SIRIUS_RPC_URLS);
+      const fAddrs = Array.from(
+        new Set(
+          [
+            env.SIRIUS_BRIDGE_ADDRESS,
+            env.SIRIUS_HOT_FLOAT_ADDRESS,
+            env.SIRIUS_COLD_ISSUER_ADDRESS,
+            ...parseList(env.SIRIUS_INVENTORY_ADDRESSES),
+          ]
+            .map((a) => String(a || '').replace(/[- ]/g, '').trim().toUpperCase())
+            .filter((a) => /^[VX][A-Z2-7]{39}$/.test(a))
+        )
+      );
+      if (siriusUrls.length > 0 && fAddrs.length > 0) {
+        const base = siriusUrls[0].replace(/\/$/, '');
+        for (const fAddr of fAddrs) {
+          try {
+            const aRes = await fetchFn(`${base}/account/${fAddr}`, { method: 'GET' });
+            if (aRes && aRes.ok) {
+              const aJson = await aRes.json().catch(() => null);
+              const fPub = String(aJson?.account?.publicKey || '').trim().toUpperCase();
+              if (/^[0-9A-F]{64}$/.test(fPub)) cycleForbiddenPubkeys.add(fPub);
+            }
+          } catch (_) {}
+        }
+      }
+      return cycleForbiddenPubkeys;
+    };
 
     for (let start = fromBlock; start <= latestBlock; start += CHUNK_SIZE) {
       const end = Math.min(latestBlock, start + CHUNK_SIZE - 1);
       const fromHex = `0x${start.toString(16)}`;
       const toHex = `0x${end.toString(16)}`;
 
-      // 2a. Vault Withdrawn(...) logs -> cross-check EVERY withdrawal against Sirius L1!
-      const withdrawnLogs = await bscRpcCall(
+      // 2a+2b. Single merged eth_getLogs call per chunk for BOTH Vault Withdrawn + governance events (cuts subrequests by 33%!)
+      const vaultLogs = await bscRpcCall(
         rpcUrls,
         'eth_getLogs',
-        [{ address: vaultAddr, fromBlock: fromHex, toBlock: toHex, topics: [TOPICS.WITHDRAWN] }],
+        [{ address: vaultAddr, fromBlock: fromHex, toBlock: toHex, topics: [vaultAllTopics] }],
         fetchFn
       );
-      for (const log of withdrawnLogs || []) {
-        checkedWithdrawals += 1;
-        const siriusTxHash = String(log.topics?.[1] || '').replace(/^0x/i, '').toUpperCase();
-        const token = topicToAddress(log.topics?.[2]);
-        const recipient = topicToAddress(log.topics?.[3]);
-        const amountWei = readUint256Word(log.data, 0).toString();
-        const verdict = await verifySiriusBurnMatchesWithdrawn(
-          env,
-          { siriusTxHash, token, recipient, amountWei },
-          fetchFn
-        );
-        if (verdict.valid === false) {
-          const title = `CRITICAL: UNMATCHED BSC WITHDRAWAL (${network})`;
-          const body =
-            `BSC Vault released funds without a matching Sirius burn!\n` +
-            `BSC Tx: ${log.transactionHash}\n` +
-            `Sirius Tx: ${siriusTxHash}\n` +
-            `Recipient: ${recipient}\n` +
-            `AmountWei: ${amountWei}\n` +
-            `Reason: ${verdict.reason}\n` +
-            `ACTION: Pause the Vault immediately via /guardian-pause.html!`;
-          alerts.push({ type: 'unmatched_withdrawal', title, body });
-          await sendTelegramAlert(env, title, body, fetchFn);
-        } else if (verdict.valid !== true) {
-          // Hunt #6 M-1: Never stay silent when Sirius RPC is unreachable / inconclusive!
-          const title = `WARNING: UNVERIFIABLE BSC WITHDRAWAL — DO NOT ASSUME SAFE (${network})`;
-          const body =
-            `BSC Vault released funds, but Watchtower could NOT verify the matching Sirius burn!\n` +
-            `BSC Tx: ${log.transactionHash}\n` +
-            `Sirius Tx: ${siriusTxHash}\n` +
-            `Recipient: ${recipient}\n` +
-            `AmountWei: ${amountWei}\n` +
-            `Reason: ${verdict.reason || 'SIRIUS_INCONCLUSIVE'}\n` +
-            `ACTION: Verify manually on Sirius Explorer immediately; pause Vault if unauthorized!`;
-          alerts.push({ type: 'unverifiable_withdrawal', reason: verdict.reason, title, body });
-          await sendTelegramAlert(env, title, body, fetchFn);
-        }
-      }
-
-      // 2b. Vault governance/security logs
-      if (govTopics.length > 0) {
-        const govLogs = await bscRpcCall(
-          rpcUrls,
-          'eth_getLogs',
-          [{ address: vaultAddr, fromBlock: fromHex, toBlock: toHex, topics: [govTopics] }],
-          fetchFn
-        );
-        for (const log of govLogs || []) {
-          const evName = TOPIC_NAMES[log.topics?.[0]] || 'GovernanceEvent';
+      for (const log of vaultLogs || []) {
+        const t0 = String(log.topics?.[0] || '').toLowerCase();
+        if (t0 === TOPICS.WITHDRAWN) {
+          checkedWithdrawals += 1;
+          const logBlock = log.blockNumber !== undefined ? Number(BigInt(log.blockNumber)) : start;
+          const siriusTxHash = String(log.topics?.[1] || '').replace(/^0x/i, '').toUpperCase();
+          const token = topicToAddress(log.topics?.[2]);
+          const recipient = topicToAddress(log.topics?.[3]);
+          const amountWei = readUint256Word(log.data, 0).toString();
+          const forbiddenSet = await ensureCycleForbiddenPubkeys();
+          const verdict = await verifySiriusBurnMatchesWithdrawn(
+            env,
+            { siriusTxHash, token, recipient, amountWei },
+            fetchFn,
+            forbiddenSet
+          );
+          if (verdict.valid === false) {
+            const title = `CRITICAL: UNMATCHED BSC WITHDRAWAL (${network})`;
+            const body =
+              `BSC Vault released funds without a matching Sirius burn!\n` +
+              `BSC Tx: ${log.transactionHash}\n` +
+              `Sirius Tx: ${siriusTxHash}\n` +
+              `Recipient: ${recipient}\n` +
+              `AmountWei: ${amountWei}\n` +
+              `Reason: ${verdict.reason}\n` +
+              `ACTION: Pause the Vault immediately via /guardian-pause.html!`;
+            alerts.push({ type: 'unmatched_withdrawal', title, body });
+            await trackTelegram(title, body);
+          } else if (verdict.valid !== true) {
+            if (Number.isFinite(logBlock) && (firstUnverifiedBlock === null || logBlock < firstUnverifiedBlock)) {
+              firstUnverifiedBlock = logBlock;
+            }
+            const title = `WARNING: UNVERIFIABLE BSC WITHDRAWAL — DO NOT ASSUME SAFE (${network})`;
+            const body =
+              `BSC Vault released funds, but Watchtower could NOT verify the matching Sirius burn!\n` +
+              `BSC Tx: ${log.transactionHash}\n` +
+              `Sirius Tx: ${siriusTxHash}\n` +
+              `Recipient: ${recipient}\n` +
+              `AmountWei: ${amountWei}\n` +
+              `Reason: ${verdict.reason || 'SIRIUS_INCONCLUSIVE'}\n` +
+              `ACTION: Verify manually on Sirius Explorer immediately; pause Vault if unauthorized!`;
+            alerts.push({ type: 'unverifiable_withdrawal', reason: verdict.reason, title, body });
+            await trackTelegram(title, body);
+          }
+        } else if (govTopicsSet.has(t0)) {
+          const evName = TOPIC_NAMES[t0] || 'GovernanceEvent';
           const title = `BRIDGE VAULT ${evName} (${network})`;
           const body = `Vault=${vaultAddr}\nEvent=${evName}\nTx=${log.transactionHash}`;
           alerts.push({ type: 'vault_gov', event: evName, title, body });
-          await sendTelegramAlert(env, title, body, fetchFn);
+          await trackTelegram(title, body);
         }
       }
 
@@ -566,15 +715,19 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
           const title = `BRIDGE TIMELOCK ${evName} (${network})`;
           const body = `Timelock=${timelockAddr}\nTx=${log.transactionHash}\nOperationId=${log.topics?.[1] || ''}`;
           alerts.push({ type: 'timelock_gov', title, body });
-          await sendTelegramAlert(env, title, body, fetchFn);
+          await trackTelegram(title, body);
         }
       }
     }
 
-    // Hunt #6 M-2: Persist lastVerifiedBlock cursor in KV after scan completes
-    if (kv && typeof kv.put === 'function' && Number.isFinite(latestBlock) && latestBlock > 0) {
+    // Hunt #6 M-2 + Hunt #11 M-4: Do NOT advance KV cursor past an unverified withdrawal block!
+    const nextCursorBlock =
+      firstUnverifiedBlock !== null
+        ? Math.max(0, firstUnverifiedBlock - 1)
+        : (storedLastBlock !== null ? Math.max(storedLastBlock, latestBlock) : latestBlock);
+    if (kv && typeof kv.put === 'function' && Number.isFinite(nextCursorBlock) && nextCursorBlock >= 0) {
       try {
-        await kv.put(cursorKey, String(latestBlock));
+        await kv.put(cursorKey, String(nextCursorBlock));
       } catch (_) {}
     }
   }
@@ -601,24 +754,25 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
           (isMainnet ? 'ACTION: Pause the Vault immediately via /guardian-pause.html!' : '(Testnet shadow check)');
         if (shouldAlert) {
           alerts.push({ type: isMainnet ? 'reserve_deficit' : 'shadow_reserve_deficit', title, body });
-          await sendTelegramAlert(env, title, body, fetchFn);
+          await trackTelegram(title, body);
         }
       }
     } catch (err) {
       solvency = { ok: false, error: err.message };
-      if (isMainnet) {
-        const title = `CRITICAL: RESERVE SOLVENCY CHECK FAILED (${network})`;
-        const body = `Could not complete 1:1 reserve check on Mainnet: ${err.message}`;
-        alerts.push({ type: 'reserve_check_error', title, body });
-        await sendTelegramAlert(env, title, body, fetchFn);
-      }
+      const title = `CRITICAL: RESERVE SOLVENCY CHECK FAILED (${network})`;
+      const body = `Could not complete 1:1 reserve check on ${network}: ${err.message}`;
+      alerts.push({ type: 'reserve_check_error', title, body });
+      await trackTelegram(title, body);
     }
   }
 
-  // 4. Ping healthchecks.io dead-man's-switch ONLY after cycle completes cleanly
+  // 4. Hunt #11 M-4: Ping healthchecks.io dead-man's-switch ONLY when API health, solvency check (if enabled),
+  // and Telegram alert delivery all succeeded without error!
   let heartbeatOk = false;
   const hbUrl = String(env.WATCHTOWER_HEARTBEAT_URL || '').trim();
-  if (hbUrl) {
+  const solvencyCheckClean = solvency === null || solvency.ok === true;
+  const healthCheckClean = !health || health.ok === true;
+  if (hbUrl && solvencyCheckClean && healthCheckClean && !telegramDeliveryFailed) {
     try {
       const hbRes = await fetchFn(hbUrl, { method: 'GET' });
       heartbeatOk = hbRes.ok;

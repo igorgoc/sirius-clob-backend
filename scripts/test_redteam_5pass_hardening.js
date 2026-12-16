@@ -531,7 +531,8 @@ async function main() {
     assert.ok(oracleSrc.includes('getSharedBscProvider') && oracleSrc.includes('withTimeout('), 'pancakeswap_oracle.js must reuse provider and enforce RPC timeout');
 
     const wsSrc = fs.readFileSync(path.join(__dirname, '../dashboard/ws_hub.js'), 'utf8');
-    assert.ok(wsSrc.includes('parts[parts.length - 1]') && wsSrc.includes('MAX_WS_BUFFERED_BYTES') && wsSrc.includes("ws.on('error'"), 'ws_hub.js must use right-most XFF IP, backpressure cap, and error handler');
+    const ipSrc = fs.readFileSync(path.join(__dirname, '../dashboard/client_ip.js'), 'utf8');
+    assert.ok(wsSrc.includes("require('./client_ip')") && ipSrc.includes('parts.length - 1') && wsSrc.includes('MAX_WS_BUFFERED_BYTES') && wsSrc.includes("ws.on('error'"), 'ws_hub.js must use shared right-most XFF client_ip, backpressure cap, and error handler');
   });
 
   await test('Track 4: Fair per-pair round-robin consensus lanes prevent starvation across XPX/USDT & XPX/BNB', async () => {
@@ -879,8 +880,9 @@ async function main() {
 
   await test('Final 4-File Audit (ws_hub, oracle, deposit_indexer, batch_settler): Mainnet guard, in-flight dedup, atomic writes & WS upgrade cap', async () => {
     const wsSrc = fs.readFileSync(path.join(__dirname, '../dashboard/ws_hub.js'), 'utf8');
+    const ipSrc = fs.readFileSync(path.join(__dirname, '../dashboard/client_ip.js'), 'utf8');
     assert.ok(wsSrc.includes('pendingUpgrades') && wsSrc.includes('pendingByIp'), 'ws_hub must reserve capacity atomically before handleUpgrade');
-    assert.ok(wsSrc.includes("process.env.CLOB_TRUST_PROXY === 'true'"), 'ws_hub must not blindly trust XFF on bare-metal VPS');
+    assert.ok(wsSrc.includes("require('./client_ip')") && ipSrc.includes('isTrustedProxyRemote'), 'ws_hub must not blindly trust XFF on untrusted public sockets');
 
     const oracleSrc = fs.readFileSync(path.join(__dirname, '../dashboard/pancakeswap_oracle.js'), 'utf8');
     assert.ok(oracleSrc.includes('inFlightOracleFetch'), 'pancakeswap_oracle must deduplicate concurrent RPC fetches');
