@@ -688,7 +688,7 @@ function computeSweepPlan({
   const MAX_UI_FEE_ATOMIC = 10n * ONE_XPX_ATOMIC;
   const safeFeeBps = Math.min(100, Math.max(0, Math.floor(Number(uiFeeBps) || 0)));
   let uiFeeDescriptor = null;
-  if (safeFeeBps > 0 && totalFilledXpx > 0n && feeCollectorAddress) {
+  if (safeFeeBps > 0 && totalFilledXpx >= 5n * ONE_XPX_ATOMIC && feeCollectorAddress) {
     const rawFeeXpxAtomic = (totalFilledXpx * BigInt(safeFeeBps)) / 10000n;
     const roundedFee = roundUpWholeXpxAtomic(rawFeeXpxAtomic);
     const feeXpxAtomic = roundedFee > MAX_UI_FEE_ATOMIC ? MAX_UI_FEE_ATOMIC : roundedFee;

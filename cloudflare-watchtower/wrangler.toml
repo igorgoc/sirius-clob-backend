@@ -20,8 +20,15 @@ BSC_USDT_ADDRESS = "0x337610d27c682E347C9cD60BD4b3b107C9d34dDd"
 # Sirius Testnet 2 defaults (override with Mainnet values when switching to Mainnet)
 SIRIUS_RPC_URLS = "https://api-2.testnet2.xpxsirius.io,https://api-1.testnet2.xpxsirius.io"
 SIRIUS_BRIDGE_ADDRESS = "VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV"
+SIRIUS_HOT_FLOAT_ADDRESS = "VCVBGX22LJSOBSXNYNCD5DTGEBSSGTNYWWA6N3HR"
+SIRIUS_COLD_ISSUER_ADDRESS = "VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV"
+SIRIUS_INVENTORY_ADDRESSES = ""
 SIRIUS_BNB_MOSAIC_ID = "3CC1D3CE7447B6F9"
 SIRIUS_USDT_MOSAIC_ID = "4430AEFEF7E15D0C"
+# Optional pinned 64-hex public keys for zero-RPC forbidden-sender verification (recommended for Mainnet):
+SIRIUS_BRIDGE_PUBLIC_KEY = ""
+SIRIUS_HOT_FLOAT_PUBLIC_KEY = ""
+SIRIUS_COLD_ISSUER_PUBLIC_KEY = ""
 
 # Keep "false" on Testnet (faucet tokens aren't backed by BSC Vault); MUST be "true" on Mainnet!
 # On Mainnet, the Watchtower refuses to run and alerts loudly on every tick if ALERT_ON_RESERVE_DEFICIT != "true".

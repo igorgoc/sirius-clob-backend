@@ -1565,6 +1565,39 @@ async function main() {
     assert.strictEqual(clobApi.normalizeKey(valid), valid.toLowerCase());
   });
 
+  await test('Hunt #13 (rc-6): Executor closes deterministic DRIVE_KEY_HEX default, expired orders, non-loopback blank token & fail-closed multi-participant settlement', () => {
+    const vmServer = require('../executor/grpc_vm_server');
+    const vmSrc = fs.readFileSync(path.join(__dirname, '../executor/grpc_vm_server.js'), 'utf8');
+    // H-1: No default deterministic derivation from DRIVE_KEY_HEX without explicit ALLOW_INSECURE_TESTNET_DETERMINISTIC_KEYS
+    assert.ok(vmSrc.includes('ALLOW_INSECURE_TESTNET_DETERMINISTIC_KEYS'), 'DRIVE_KEY_HEX fallback must require explicit opt-in');
+    // M-3: No opt-in metadata.requireAllParticipantsVerified bypass
+    assert.ok(!vmSrc.includes('metadata.requireAllParticipantsVerified'), 'Missing participantContext must unconditionally fail closed');
+    // M-4: Server-derived txHashKey (not caller metadata.settlementId) + writable data/ persistence
+    assert.ok(vmSrc.includes("path.join(CLUSTER_DIR, nodeName, 'data', 'cosigned_order_outflows.json')"), 'Outflow file must persist under writable data/');
+    assert.ok(vmSrc.includes("`TX_${crypto.createHash('sha256')"), 'Settlement idempotency key must derive server-side from payload hash');
+    // L-2: Expiry check present
+    assert.ok(vmSrc.includes('signed orderContext has expired'), 'Signed orderContext expiry must be enforced');
+    // L-3: Non-loopback bind without token fails closed even on non-Mainnet
+    const prevNet = process.env.SIRIUS_NETWORK;
+    const prevHost = process.env.SIRIUS_VM_BIND_HOST;
+    const prevTok = process.env.SIRIUS_VM_AUTH_TOKEN;
+    try {
+      process.env.SIRIUS_NETWORK = 'testnet2';
+      process.env.SIRIUS_VM_BIND_HOST = '0.0.0.0';
+      delete process.env.SIRIUS_VM_AUTH_TOKEN;
+      assert.strictEqual(vmServer.verifyVmAuthMetadata({ metadata: { get: () => [] } }), false, 'Non-loopback bind without token must fail closed even on Testnet');
+    } finally {
+      if (prevNet === undefined) delete process.env.SIRIUS_NETWORK; else process.env.SIRIUS_NETWORK = prevNet;
+      if (prevHost === undefined) delete process.env.SIRIUS_VM_BIND_HOST; else process.env.SIRIUS_VM_BIND_HOST = prevHost;
+      if (prevTok === undefined) delete process.env.SIRIUS_VM_AUTH_TOKEN; else process.env.SIRIUS_VM_AUTH_TOKEN = prevTok;
+    }
+    // L-4: Non-zero default WASM execution gas limit
+    assert.ok(vmSrc.includes("'50000000'"), 'Default WASM execution gas limit must be non-zero');
+    // Hunt #14 L-1: setup_server.sh defaults TRUST_CLOUDFLARE_PROXY=false
+    const setupSrc = fs.readFileSync(path.join(__dirname, '../scripts/setup_server.sh'), 'utf8');
+    assert.ok(setupSrc.includes('TRUST_CLOUDFLARE_PROXY=false'), 'setup_server.sh must default TRUST_CLOUDFLARE_PROXY=false');
+  });
+
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
 
   if (failed > 0 || process.exitCode) {

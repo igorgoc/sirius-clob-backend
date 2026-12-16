@@ -15,7 +15,7 @@ use orderbook::MarketPair;
 use sdk::blockchain::{self, AggregateTransaction, EmbeddedTransaction};
 use serde::{Deserialize, Serialize};
 use storage::{
-    canonical_to_network_mosaic, canonicalize_mosaic_id, load_balances, load_or_init_market,
+    canonical_to_network_mosaic, canonicalize_mosaic_id, canonicalize_onchain_payment_mosaic_id, load_balances, load_or_init_market,
     record_trades, save_balances, save_market_state, BNB_MOSAIC_ID, USDT_MOSAIC_ID, XPX_MOSAIC_ID,
 };
 use types::*;
@@ -222,7 +222,7 @@ pub fn handle_place_order(params: &[u8]) -> u32 {
         }
     } else if payments
         .iter()
-        .any(|pm| canonicalize_mosaic_id(pm.mosaic_id) == Some(BNB_MOSAIC_ID))
+        .any(|pm| canonicalize_onchain_payment_mosaic_id(pm.mosaic_id) == Some(BNB_MOSAIC_ID))
     {
         BNB_MOSAIC_ID
     } else {
@@ -241,7 +241,7 @@ pub fn handle_place_order(params: &[u8]) -> u32 {
     // Verify service payments matching the required mosaic (canonicalized, saturating sum)
     let paid = payments
         .iter()
-        .filter(|pm| canonicalize_mosaic_id(pm.mosaic_id) == Some(required_mosaic))
+        .filter(|pm| canonicalize_onchain_payment_mosaic_id(pm.mosaic_id) == Some(required_mosaic))
         .fold(0u64, |acc, pm| acc.saturating_add(pm.amount));
 
     // Fail-closed load: never wipe balances on corrupt balances.bin
@@ -573,34 +573,15 @@ pub fn handle_deposit(params: &[u8]) -> u32 {
     };
     let mut credited = 0usize;
 
-    // 1. Process servicePayments attached to the invocation
+    // 1. Process servicePayments attached to the invocation.
+    // Hunt #13 M-2: NEVER credit balances from caller-supplied binary parameters when no real
+    // on-chain service payment is attached!
+    let _ = params;
     if !payments.is_empty() {
         for pm in &payments {
             if pm.amount > 0 {
-                if let Some(canonical_id) = canonicalize_mosaic_id(pm.mosaic_id) {
+                if let Some(canonical_id) = canonicalize_onchain_payment_mosaic_id(pm.mosaic_id) {
                     if ledger.deposit(caller, canonical_id, pm.amount).is_err() {
-                        return 305;
-                    }
-                    credited += 1;
-                }
-            }
-        }
-    }
-
-    // 2. Fallback: Parse binary deposit parameters if service payments array is empty
-    // Format: [OP_DEPOSIT (1 byte, optional), mosaic_id (8 bytes LE), amount (8 bytes LE)]
-    if credited == 0 && params.len() >= 16 {
-        let p = if params.len() == 17 && params[0] == OP_DEPOSIT {
-            &params[1..]
-        } else {
-            params
-        };
-        if p.len() >= 16 {
-            let mosaic_id = u64::from_le_bytes(p[0..8].try_into().unwrap_or([0; 8]));
-            let amount = u64::from_le_bytes(p[8..16].try_into().unwrap_or([0; 8]));
-            if amount > 0 {
-                if let Some(canonical_id) = canonicalize_mosaic_id(mosaic_id) {
-                    if ledger.deposit(caller, canonical_id, amount).is_err() {
                         return 305;
                     }
                     credited += 1;

@@ -2434,8 +2434,33 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  const hasSupportedPair = (norm) =>
+    Boolean(nativeL1Exchange.SUPPORTED_PAIRS && Object.prototype.hasOwnProperty.call(nativeL1Exchange.SUPPORTED_PAIRS, norm));
+
+  const parseStrictL1ReadPair = (params) => {
+    const raw = params.get('pair') || params.get('market') || params.get('symbol');
+    if (raw === null || String(raw).trim() === '') return { ok: true, pair: 'xpx_usdt' };
+    const norm = String(raw).trim().toLowerCase().replace('/', '_');
+    if (norm === 'usdt_bnb' || !hasSupportedPair(norm)) {
+      return {
+        ok: false,
+        error:
+          norm === 'usdt_bnb'
+            ? "Unsupported pair 'usdt_bnb': use canonical pair 'bnb_usdt' (base=BNB, quote=USDT)."
+            : `Unsupported trading pair: ${raw}`,
+      };
+    }
+    return { ok: true, pair: norm };
+  };
+
   if (pathname === '/api/l1-exchange/depth' && req.method === 'GET') {
-    const pair = parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market') || parsedUrl.searchParams.get('symbol') || 'xpx_usdt';
+    const pairCheck = parseStrictL1ReadPair(parsedUrl.searchParams);
+    if (!pairCheck.ok) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, code: 'UNSUPPORTED_PAIR', error: pairCheck.error }));
+      return;
+    }
+    const pair = pairCheck.pair;
     // Hunt #5 M-3: Only authorized telemetry/admin callers may bypass the 4s depth cache
     const forceRefresh = isTelemetryAllowed(req) && (parsedUrl.searchParams.get('refresh') === '1' || parsedUrl.searchParams.get('refresh') === 'true');
     nativeL1Exchange
@@ -2452,7 +2477,13 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === '/api/l1-exchange/ticker' && req.method === 'GET') {
-    const pair = parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market') || 'xpx_usdt';
+    const pairCheck = parseStrictL1ReadPair(parsedUrl.searchParams);
+    if (!pairCheck.ok) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, code: 'UNSUPPORTED_PAIR', error: pairCheck.error }));
+      return;
+    }
+    const pair = pairCheck.pair;
     Promise.all([
       nativeL1Exchange.getL1MarketDepth(pair),
       nativeL1Exchange.getL1RecentTrades(pair, { limit: 200 }),
@@ -2471,7 +2502,13 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === '/api/l1-exchange/trades' && req.method === 'GET') {
-    const pair = parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market') || 'xpx_usdt';
+    const pairCheck = parseStrictL1ReadPair(parsedUrl.searchParams);
+    if (!pairCheck.ok) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, code: 'UNSUPPORTED_PAIR', error: pairCheck.error }));
+      return;
+    }
+    const pair = pairCheck.pair;
     const limit = Math.min(200, Math.max(1, parseInt(parsedUrl.searchParams.get('limit') || '100', 10) || 100));
     const forceRefresh = isTelemetryAllowed(req) && (parsedUrl.searchParams.get('refresh') === '1' || parsedUrl.searchParams.get('refresh') === 'true');
     nativeL1Exchange
@@ -2488,7 +2525,13 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === '/api/l1-exchange/candles' && req.method === 'GET') {
-    const pair = parsedUrl.searchParams.get('pair') || parsedUrl.searchParams.get('market') || 'xpx_usdt';
+    const pairCheck = parseStrictL1ReadPair(parsedUrl.searchParams);
+    if (!pairCheck.ok) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, code: 'UNSUPPORTED_PAIR', error: pairCheck.error }));
+      return;
+    }
+    const pair = pairCheck.pair;
     const intervalParam = String(parsedUrl.searchParams.get('interval') || '1m').toLowerCase();
     const intervalMap = { '1m': 60, '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400 };
     const intervalSec = intervalMap[intervalParam] || Math.min(86400, Math.max(60, parseInt(intervalParam, 10) || 60));
@@ -2584,7 +2627,7 @@ const server = http.createServer((req, res) => {
               );
               return;
             }
-            if (!nativeL1Exchange.SUPPORTED_PAIRS || !nativeL1Exchange.SUPPORTED_PAIRS[normPair]) {
+            if (!hasSupportedPair(normPair)) {
               res.writeHead(400, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ ok: false, code: 'UNSUPPORTED_PAIR', error: `Unsupported trading pair: ${rawPair}` }));
               return;
@@ -2639,6 +2682,7 @@ const server = http.createServer((req, res) => {
                     ok: false,
                     code: 'FAT_FINGER_BLOCKED',
                     error: result.fatFinger.message || 'Quote price exceeds fat-finger safety ceiling',
+                    checkedPrice: checkPrice,
                     fatFinger: result.fatFinger,
                     bftOracle: result.bftOracle,
                   })
@@ -2672,7 +2716,7 @@ const server = http.createServer((req, res) => {
           const rawPair = b.pair || b.market || b.symbol;
           if (rawPair !== undefined && rawPair !== null && String(rawPair).trim() !== '') {
             const normPair = String(rawPair).trim().toLowerCase().replace('/', '_');
-            if (normPair === 'usdt_bnb' || !nativeL1Exchange.SUPPORTED_PAIRS || !nativeL1Exchange.SUPPORTED_PAIRS[normPair]) {
+            if (normPair === 'usdt_bnb' || !hasSupportedPair(normPair)) {
               res.writeHead(400, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ ok: false, code: 'UNSUPPORTED_PAIR', error: `Unsupported trading pair: ${rawPair}` }));
               return;
@@ -2704,7 +2748,7 @@ const server = http.createServer((req, res) => {
           const rawPair = b.pair || b.market || b.symbol;
           if (rawPair !== undefined && rawPair !== null && String(rawPair).trim() !== '') {
             const normPair = String(rawPair).trim().toLowerCase().replace('/', '_');
-            if (normPair === 'usdt_bnb' || !nativeL1Exchange.SUPPORTED_PAIRS || !nativeL1Exchange.SUPPORTED_PAIRS[normPair]) {
+            if (normPair === 'usdt_bnb' || !hasSupportedPair(normPair)) {
               res.writeHead(400, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ ok: false, code: 'UNSUPPORTED_PAIR', error: `Unsupported trading pair: ${rawPair}` }));
               return;
@@ -2853,7 +2897,7 @@ const server = http.createServer((req, res) => {
           const rawPair = b.pair || b.market || b.symbol;
           if (rawPair !== undefined && rawPair !== null && String(rawPair).trim() !== '') {
             const normPair = String(rawPair).trim().toLowerCase().replace('/', '_');
-            if (normPair === 'usdt_bnb' || !nativeL1Exchange.SUPPORTED_PAIRS || !nativeL1Exchange.SUPPORTED_PAIRS[normPair]) {
+            if (normPair === 'usdt_bnb' || !hasSupportedPair(normPair)) {
               res.writeHead(400, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ ok: false, code: 'UNSUPPORTED_PAIR', error: `Unsupported trading pair: ${rawPair}` }));
               return;

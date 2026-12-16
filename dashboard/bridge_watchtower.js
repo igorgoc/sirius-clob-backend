@@ -567,7 +567,7 @@ async function pollGovernanceEvents({
         }
         const key = `gov:vault:${parsed.name}:${log.transactionHash}:${log.index ?? log.logIndex ?? 0}`;
         alerts.push({ source: 'vault', event: parsed.name, blockNumber: log.blockNumber, txHash: log.transactionHash, title, body });
-        await Promise.resolve(sendAlert(title, body, { key, cooldownMs: 0 })).catch(() => {});
+        await Promise.resolve(sendAlert(title, body, { key, cooldownMs: 300_000 })).catch(() => {});
       }
     }
 
@@ -611,7 +611,7 @@ async function pollGovernanceEvents({
         }
         const key = `gov:timelock:${parsed.name}:${log.transactionHash}:${log.index ?? log.logIndex ?? 0}`;
         alerts.push({ source: 'timelock', event: parsed.name, blockNumber: log.blockNumber, txHash: log.transactionHash, title, body });
-        await Promise.resolve(sendAlert(title, body, { key, cooldownMs: 0 })).catch(() => {});
+        await Promise.resolve(sendAlert(title, body, { key, cooldownMs: 300_000 })).catch(() => {});
       }
     }
 
@@ -635,7 +635,7 @@ const VAULT_WITHDRAWN_IFACE = new ethers.Interface([
   'event Withdrawn(bytes32 indexed siriusTxHash, address indexed token, address indexed recipient, uint256 amountWei, uint256 feeWei, uint256 netPayoutWei, address relayer)',
 ]);
 const VAULT_WITHDRAWN_TOPIC = VAULT_WITHDRAWN_IFACE.getEvent('Withdrawn').topicHash;
-const WITHDRAWN_AUDIT_LOOKBACK_BLOCKS = 1200; // ~15-60 min on BSC (0.75s-3s/block) — prevents blind gaps on ephemeral 10m GitHub Actions runners
+const WITHDRAWN_AUDIT_LOOKBACK_BLOCKS = 4800; // Hunt #12 M-1 / Hunt #15 I-1: Aligned with Cloudflare watchtower 4,800-block window (~1h-4h on BSC)
 const WITHDRAWN_AUDIT_CHUNK_SIZE = 500;
 
 async function defaultVerifySiriusBurnExists(siriusTxHash, cfg, expectedEvent = null) {
@@ -814,6 +814,8 @@ async function auditRecentBscWithdrawalsAgainstSirius({
     }
 
     const unmatched = [];
+    const inconclusive = [];
+    let firstInconclusiveBlock = null;
     let checked = 0;
     for (const log of logs) {
       let parsed = null;
@@ -824,6 +826,7 @@ async function auditRecentBscWithdrawalsAgainstSirius({
       }
       if (!parsed) continue;
       checked += 1;
+      const logBlock = Number(log.blockNumber);
       const siriusHash = String(parsed.args.siriusTxHash || '').replace(/^0x/i, '').toUpperCase();
       const verdict = await checkSiriusBurn(siriusHash, {
         token: parsed.args.token,
@@ -853,12 +856,52 @@ async function auditRecentBscWithdrawalsAgainstSirius({
           amountWei: parsed.args.amountWei.toString(),
           reason: verdict.reason || 'NOT_FOUND_ON_SIRIUS',
         });
-        await Promise.resolve(sendAlert(title, body, { key, cooldownMs: 0 })).catch(() => {});
+        await Promise.resolve(sendAlert(title, body, { key, cooldownMs: 300_000 })).catch(() => {});
+      } else if (!verdict || verdict.exists !== true) {
+        // Hunt #12 M-1 / Hunt #14 M-4: NEVER silently advance cursor past an inconclusive Sirius RPC check!
+        if (Number.isFinite(logBlock) && (firstInconclusiveBlock === null || logBlock < firstInconclusiveBlock)) {
+          firstInconclusiveBlock = logBlock;
+        }
+        const reason = (verdict && verdict.reason) || 'SIRIUS_RPC_INCONCLUSIVE';
+        inconclusive.push({
+          bscTxHash: log.transactionHash,
+          blockNumber: log.blockNumber,
+          siriusTxHash: siriusHash,
+          recipient: parsed.args.recipient,
+          amountWei: parsed.args.amountWei.toString(),
+          reason,
+        });
+        const title = `WARNING: UNVERIFIABLE BSC WITHDRAWAL — SIRIUS RPC INCONCLUSIVE (${cfg.networkEnv})`;
+        const body =
+          `BSC Vault released funds, but on-host Watchtower could NOT verify the matching Sirius burn!\n` +
+          `BSC Tx: ${log.transactionHash} (block #${log.blockNumber})\n` +
+          `Claimed Sirius Tx: ${siriusHash}\n` +
+          `Recipient: ${parsed.args.recipient}\n` +
+          `AmountWei: ${parsed.args.amountWei.toString()}\n` +
+          `Reason: ${reason}\n` +
+          `Cursor held before block #${logBlock} so the next tick will re-audit.`;
+        const key = `wt:inconclusive:${log.transactionHash}:${siriusHash}`;
+        await Promise.resolve(sendAlert(title, body, { key, cooldownMs: 600_000 })).catch(() => {});
       }
     }
 
-    clobDb.setBridgeCursor(cursorKey, String(toBlock), customDb);
-    return { ok: true, fromBlock, toBlock, checked, unmatched };
+    // Hold cursor right before the earliest inconclusive block (never rewinding backward past savedBlock!)
+    const nextCursorBlock =
+      firstInconclusiveBlock !== null
+        ? Math.max(savedBlock !== null ? savedBlock : 0, Math.max(0, firstInconclusiveBlock - 1))
+        : toBlock;
+    if (savedBlock === null || nextCursorBlock >= savedBlock) {
+      clobDb.setBridgeCursor(cursorKey, String(nextCursorBlock), customDb);
+    }
+    return {
+      ok: true,
+      fromBlock,
+      toBlock,
+      cursorBlock: nextCursorBlock,
+      checked,
+      unmatched,
+      inconclusive,
+    };
   };
 
   if (overrideBscProvider) {

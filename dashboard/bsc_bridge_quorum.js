@@ -939,13 +939,16 @@ async function signWithdrawalQuorum(
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
-  // Hunt #11 H-3: Quantize default withdrawal deadline to deterministic 30-min buckets (45m..75m lead)
-  // so staggered 20s relayer ticks and /verify retries request the exact same integer deadline (preventing
-  // 2-of-3 anti-equivocation leapfrog livelock and crash lockouts!).
+  // Hunt #11 H-3 + Hunt #14 L-2: Quantize default withdrawal deadline to deterministic 30-min buckets
+  // strictly capped <= WITHDRAW_PROOF_TTL_SEC (30m..60m lead) so staggered 20s relayer ticks request
+  // the exact same integer deadline without ever exceeding the 1-hour proof TTL!
   const DEADLINE_BUCKET_SEC = 1800;
   let finalDeadline = deadline
     ? Number(deadline)
-    : Math.ceil((nowSec + Math.max(900, WITHDRAW_PROOF_TTL_SEC - 900)) / DEADLINE_BUCKET_SEC) * DEADLINE_BUCKET_SEC;
+    : Math.floor((nowSec + WITHDRAW_PROOF_TTL_SEC) / DEADLINE_BUCKET_SEC) * DEADLINE_BUCKET_SEC;
+  if (!deadline && finalDeadline < nowSec + 900) {
+    finalDeadline = nowSec + WITHDRAW_PROOF_TTL_SEC;
+  }
   if (!Number.isFinite(finalDeadline) || finalDeadline <= nowSec) {
     return { ok: false, code: 'EXPIRED_DEADLINE', error: 'Withdrawal signature deadline is in the past' };
   }
@@ -1244,6 +1247,7 @@ async function verifyAndIndexBscVaultDeposit(bscTxHash, { overrideProvider = nul
 
     const finalConfirmed = confirmations >= cfg.minBscConfirmations;
     const savedTransfers = [];
+    const invalidDeposits = [];
     let firstError = null;
 
     for (const matched of matchedDeposits) {
@@ -1262,7 +1266,57 @@ async function verifyAndIndexBscVaultDeposit(bscTxHash, { overrideProvider = nul
 
       const siriusCheck = validateSiriusAddress(matched.siriusAddress, cfg.siriusNetworkType);
       if (!siriusCheck.valid) {
-        if (!firstError) firstError = { ok: false, code: 'INVALID_SIRIUS_ADDRESS', error: siriusCheck.error };
+        // Hunt #12 M-2 / Hunt #14 M-5: Never drop a typo'd on-chain BSC deposit silently — record a terminal
+        // FAILED_PERMANENT operator-review row in SQLite and return invalidDeposit metadata for immediate alert!
+        const rawBadAddr = String(matched.siriusAddress || '').trim().slice(0, 64);
+        const badAmtWei = matched.amountWei !== undefined ? String(matched.amountWei) : '0';
+        const badAmtAtomic = matched.siriusAtomic !== undefined ? String(matched.siriusAtomic) : '0';
+        const badSender = String(matched.sender || receipt.from || '');
+        const badTransferId = `DEP_INVALID_${cleanHash}_${depositId}`;
+        try {
+          clobDb.upsertBridgeTransfer(
+            {
+              transferId: badTransferId,
+              direction: 'BSC_TO_SIRIUS',
+              networkEnv: cfg.networkEnv,
+              token: tokenSym,
+              amountAtomic: badAmtAtomic,
+              amountWei: badAmtWei,
+              feeWei: '0',
+              netPayoutWei: badAmtWei,
+              sourceTxHash: cleanHash,
+              sourceBlock: Number(receipt.blockNumber),
+              confirmations,
+              sourceAddress: badSender.toLowerCase(),
+              destAddress: rawBadAddr || 'INVALID_SIRIUS_ADDRESS',
+              status: 'FAILED_PERMANENT',
+              errorMessage: `INVALID_SIRIUS_ADDRESS: ${siriusCheck.error || 'checksum failed'}`,
+            },
+            customDb
+          );
+        } catch (_) {}
+        const invEntry = {
+          transferId: badTransferId,
+          depositId,
+          token: tokenSym,
+          amountWei: badAmtWei,
+          amountAtomic: badAmtAtomic,
+          siriusAddress: rawBadAddr,
+          depositor: badSender,
+          bscTxHash: cleanHash,
+          blockNumber: Number(receipt.blockNumber),
+          error: siriusCheck.error,
+        };
+        invalidDeposits.push(invEntry);
+        if (!firstError) {
+          firstError = {
+            ok: false,
+            code: 'INVALID_SIRIUS_ADDRESS',
+            error: siriusCheck.error,
+            invalidDeposit: invEntry,
+            invalidDeposits,
+          };
+        }
         continue;
       }
 
@@ -1310,6 +1364,7 @@ async function verifyAndIndexBscVaultDeposit(bscTxHash, { overrideProvider = nul
       requiredConfirmations: cfg.minBscConfirmations,
       transfer: savedTransfers[0],
       transfers: savedTransfers,
+      invalidDeposits,
     };
   };
 

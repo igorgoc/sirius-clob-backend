@@ -3339,5 +3339,136 @@ function createTempDb() {
     }
   });
 
+  await test('38. Hunt #12/#14 (rc-6): On-host watchtower holds cursor on inconclusive, invalid Sirius deposit persists FAILED_PERMANENT, and quantized deadline <= 60m TTL', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-rc6-bridge-'));
+    const db = clobDb.getDb(path.join(tmpDir, 'clob.db'));
+    try {
+      const watchtower = require('../dashboard/bridge_watchtower');
+      const quorum = require('../dashboard/bsc_bridge_quorum');
+      const vaultAddr = '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3';
+      const vIface = new ethers.Interface(require('../dashboard/bridge_abi.json').vaultAbi);
+      const enc = vIface.encodeEventLog('Withdrawn', [
+        '0x' + 'aa'.repeat(32),
+        ethers.ZeroAddress,
+        '0xC2be0F77ff7688437e276Ab52F91d830185E5B83',
+        ethers.parseEther('0.05'),
+        ethers.parseEther('0.002'),
+        ethers.parseEther('0.048'),
+        '0x750aA6c7B8Ca31c32d52bfA22b4db2F51411b18C',
+      ]);
+      const fakeLog = {
+        address: vaultAddr,
+        blockNumber: 9990,
+        transactionHash: '0x' + '77'.repeat(32),
+        topics: enc.topics,
+        data: enc.data,
+      };
+      const mockProv = {
+        getBlockNumber: async () => 10000,
+        getLogs: async ({ fromBlock, toBlock }) => (9990 >= fromBlock && 9990 <= toBlock ? [fakeLog] : []),
+      };
+      const alerts1 = [];
+      const r1 = await watchtower.auditRecentBscWithdrawalsAgainstSirius({
+        overrideConfig: { networkEnv: 'testnet2', vaultAddress: vaultAddr },
+        overrideBscProvider: mockProv,
+        overrideSiriusCheckFn: async () => ({ exists: null, reason: 'ALL_SIRIUS_NODES_UNREACHABLE' }),
+        alertFn: async (t, b) => { alerts1.push({ t, b }); },
+        customDb: db,
+      });
+      assert.strictEqual(r1.inconclusive.length, 1);
+      assert.strictEqual(r1.cursorBlock, 9989, 'Cursor must be held at firstInconclusiveBlock - 1 (9989)');
+      assert.strictEqual(alerts1.length, 1, 'Must alert loudly on inconclusive Sirius RPC check');
+      // Tick 2: Sirius recovers -> re-scans block 9990 and catches forged withdrawal!
+      const alerts2 = [];
+      const r2 = await watchtower.auditRecentBscWithdrawalsAgainstSirius({
+        overrideConfig: { networkEnv: 'testnet2', vaultAddress: vaultAddr },
+        overrideBscProvider: mockProv,
+        overrideSiriusCheckFn: async () => ({ exists: false, reason: 'NOT_FOUND_ON_SIRIUS' }),
+        alertFn: async (t, b) => { alerts2.push({ t, b }); },
+        customDb: db,
+      });
+      assert.strictEqual(r2.unmatched.length, 1, 'Tick 2 must re-audit block 9990 and catch unmatched withdrawal');
+      assert.strictEqual(r2.cursorBlock, 10000);
+      assert.strictEqual(alerts2.length, 1);
+
+      // (b) Hunt #12 M-2: INVALID_SIRIUS_ADDRESS persists FAILED_PERMANENT tracking row in SQLite
+      const depEnc = vIface.encodeEventLog('Deposited', [
+        1n,
+        ethers.ZeroAddress,
+        '0xC2be0F77ff7688437e276Ab52F91d830185E5B83',
+        ethers.parseEther('0.1'),
+        100_000n,
+        'VB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F5WLG4XF', // bad checksum (E -> F)
+      ]);
+      const depTxHash = '0x' + '88'.repeat(32);
+      const depProv = {
+        getBlockNumber: async () => 500,
+        getTransactionReceipt: async () => ({
+          status: 1,
+          blockNumber: 480,
+          from: '0xC2be0F77ff7688437e276Ab52F91d830185E5B83',
+          logs: [{ address: vaultAddr, topics: depEnc.topics, data: depEnc.data }],
+        }),
+      };
+      const depRes = await quorum.verifyAndIndexBscVaultDeposit(depTxHash, {
+        overrideProvider: depProv,
+        overrideConfig: {
+          networkEnv: 'testnet2',
+          siriusNetworkType: 168,
+          vaultAddress: vaultAddr,
+          usdtContract: '0x337610d27c682E347C9cD60BD4b3b107C9d34dDd',
+          minBscConfirmations: 15,
+        },
+        customDb: db,
+      });
+      assert.strictEqual(depRes.ok, false);
+      assert.strictEqual(depRes.code, 'INVALID_SIRIUS_ADDRESS');
+      assert.ok(depRes.invalidDeposit && depRes.invalidDeposit.transferId.startsWith('DEP_INVALID_'));
+      const savedBad = db.prepare('SELECT status, error_message FROM bridge_transfers WHERE transfer_id = ?').get(depRes.invalidDeposit.transferId);
+      assert.strictEqual(savedBad.status, 'FAILED_PERMANENT');
+      assert.ok(savedBad.error_message.includes('INVALID_SIRIUS_ADDRESS'));
+
+      // (c) Hunt #14 L-2: Default quantized withdrawal deadline strictly <= now + 3600s (WITHDRAW_PROOF_TTL_SEC)
+      const qWallets = [1, 2, 3].map((i) => {
+        const w = ethers.Wallet.createRandom();
+        return { nodeName: `node${i}`, address: w.address, wallet: w };
+      });
+      const nowBefore = Math.floor(Date.now() / 1000);
+      const qSigned = await quorum.signWithdrawalQuorum(
+        {
+          siriusTxHash: 'bb'.repeat(32),
+          token: 'BNB',
+          recipient: '0xC2be0F77ff7688437e276Ab52F91d830185E5B83',
+          amountWei: ethers.parseEther('0.05').toString(),
+          feeWei: ethers.parseEther('0.002').toString(),
+        },
+        {
+          overrideConfig: {
+            networkEnv: 'testnet2',
+            bscChainId: 97,
+            vaultAddress: vaultAddr,
+            threshold: 2,
+            tokens: {
+              BNB: {
+                symbol: 'BNB',
+                bscTokenAddress: ethers.ZeroAddress,
+                feeBps: 10,
+                minFeeAtomic: 2_000n,
+                maxSingleWithdrawAtomic: 1_000_000n,
+              },
+            },
+          },
+          overrideWallets: qWallets,
+        }
+      );
+      assert.strictEqual(qSigned.ok, true, `signWithdrawalQuorum failed: ${qSigned.error}`);
+      const leadSec = Number(qSigned.value.deadline) - nowBefore;
+      assert.ok(leadSec >= 900 && leadSec <= 3605, `Quantized withdrawal deadline lead must be <= 60m TTL (got ${leadSec}s)`);
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();

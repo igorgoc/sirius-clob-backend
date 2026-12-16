@@ -25,12 +25,48 @@ pub const MAINNET_USDT_MOSAIC_ID: u64 = 0x7525381A171D1E44;
 pub const MAINNET_BNB_MOSAIC_ID: u64 = 0x1E5C5FADEC7B34DD;
 pub const XPX_NAMESPACE_ID: u64 = 0xBFFB42A19116BDF6;
 
-pub fn canonicalize_mosaic_id(id: u64) -> Option<u64> {
-    if id == XPX_MOSAIC_ID || id == TESTNET2_XPX_MOSAIC_ID || id == MAINNET_XPX_MOSAIC_ID || id == XPX_NAMESPACE_ID {
+/// Strict on-chain payment mosaic canonicalization: accepts ONLY active-network on-chain mosaic IDs
+/// (zero devnet/cross-network alias acceptance on real deposits!).
+pub fn canonicalize_onchain_payment_mosaic_id(id: u64) -> Option<u64> {
+    if is_mainnet_active() {
+        if id == MAINNET_XPX_MOSAIC_ID || id == XPX_NAMESPACE_ID {
+            Some(XPX_MOSAIC_ID)
+        } else if id == MAINNET_USDT_MOSAIC_ID {
+            Some(USDT_MOSAIC_ID)
+        } else if id == MAINNET_BNB_MOSAIC_ID {
+            Some(BNB_MOSAIC_ID)
+        } else {
+            None
+        }
+    } else if id == TESTNET2_XPX_MOSAIC_ID || id == XPX_NAMESPACE_ID {
         Some(XPX_MOSAIC_ID)
-    } else if id == USDT_MOSAIC_ID || id == TESTNET2_USDT_MOSAIC_ID || id == MAINNET_USDT_MOSAIC_ID {
+    } else if id == TESTNET2_USDT_MOSAIC_ID {
         Some(USDT_MOSAIC_ID)
-    } else if id == BNB_MOSAIC_ID || id == TESTNET2_BNB_MOSAIC_ID || id == MAINNET_BNB_MOSAIC_ID {
+    } else if id == TESTNET2_BNB_MOSAIC_ID {
+        Some(BNB_MOSAIC_ID)
+    } else {
+        None
+    }
+}
+
+pub fn canonicalize_mosaic_id(id: u64) -> Option<u64> {
+    // Hunt #13 M-2: Restrict mosaic canonicalization to the active network (never alias Mainnet/Testnet IDs across networks)
+    let mainnet = is_mainnet_active();
+    if mainnet {
+        if id == MAINNET_XPX_MOSAIC_ID || id == XPX_MOSAIC_ID || id == XPX_NAMESPACE_ID {
+            Some(XPX_MOSAIC_ID)
+        } else if id == MAINNET_USDT_MOSAIC_ID || id == USDT_MOSAIC_ID {
+            Some(USDT_MOSAIC_ID)
+        } else if id == MAINNET_BNB_MOSAIC_ID || id == BNB_MOSAIC_ID {
+            Some(BNB_MOSAIC_ID)
+        } else {
+            None
+        }
+    } else if id == TESTNET2_XPX_MOSAIC_ID || id == XPX_MOSAIC_ID || id == XPX_NAMESPACE_ID {
+        Some(XPX_MOSAIC_ID)
+    } else if id == TESTNET2_USDT_MOSAIC_ID || id == USDT_MOSAIC_ID {
+        Some(USDT_MOSAIC_ID)
+    } else if id == TESTNET2_BNB_MOSAIC_ID || id == BNB_MOSAIC_ID {
         Some(BNB_MOSAIC_ID)
     } else {
         None

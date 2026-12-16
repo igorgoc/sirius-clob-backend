@@ -261,11 +261,34 @@ function createBscEvmSignerServer(options = {}) {
   const parsedRpcUrls = (Array.isArray(siriusRpcUrls) ? siriusRpcUrls : String(siriusRpcUrls || '').split(','))
     .map((u) => String(u || '').trim().replace(/\/$/, ''))
     .filter(Boolean);
+  const canonicalUrlKey = (raw) => {
+    try {
+      const parsed = new URL(raw);
+      return `${parsed.origin.toLowerCase()}${parsed.pathname.replace(/\/$/, '')}`;
+    } catch (_) {
+      return raw.toLowerCase();
+    }
+  };
+  const distinctRpcUrls = [];
+  const seenRpcKeys = new Set();
+  for (const u of parsedRpcUrls) {
+    const k = canonicalUrlKey(u);
+    if (!seenRpcKeys.has(k)) {
+      seenRpcKeys.add(k);
+      distinctRpcUrls.push(u);
+    }
+  }
   if (!options.fetchSiriusTxAndHeight) {
-    for (const u of parsedRpcUrls) {
+    for (const u of distinctRpcUrls) {
       if (!isAllowedSignerRpcUrl(u)) {
         throw new Error(`[${nodeName}] FAIL-CLOSED: Non-HTTPS Sirius signer RPC URL refused: ${u}`);
       }
+    }
+    // Hunt #11 L-3: Fail closed on Mainnet if fewer than 2 distinct Sirius RPC endpoints are configured
+    if (cfg.isMainnet && distinctRpcUrls.length < 2) {
+      throw new Error(
+        `[${nodeName}] FAIL-CLOSED: Mainnet isolated signer requires >= 2 distinct HTTPS Sirius RPC URLs (got ${distinctRpcUrls.length})`
+      );
     }
   }
   const minRpcAgreement =
@@ -273,7 +296,7 @@ function createBscEvmSignerServer(options = {}) {
       ? Math.max(1, Number(options.minRpcAgreement))
       : process.env.SIRIUS_SIGNER_MIN_RPC_AGREEMENT
         ? Math.max(1, Number(process.env.SIRIUS_SIGNER_MIN_RPC_AGREEMENT))
-        : (cfg.isMainnet && parsedRpcUrls.length >= 2 ? 2 : 1);
+        : (cfg.isMainnet ? 2 : 1);
 
   const fetchSiriusTxAndHeight =
     options.fetchSiriusTxAndHeight ||
