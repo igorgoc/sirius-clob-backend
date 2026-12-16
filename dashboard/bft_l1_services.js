@@ -136,17 +136,23 @@ function getValidatorNodeSigners(overrideSigners = null) {
         account: acc,
       });
     } catch (err) {
-      // F-02: NEVER fall back to publicly reproducible deterministic keys on Sirius Mainnet!
+      // F-02 + Hunt #13 H-1: NEVER fall back to publicly reproducible deterministic keys unless explicitly opted in on Testnet!
       if (config.NETWORK_TYPE === 184) {
         throw new Error(`Fail-closed on Mainnet: validator keystore for ${name} unavailable (${err && err.message ? err.message : 'missing key'})`);
       }
-      // Deterministic fallback strictly limited to Testnet 2 / isolated unit-test environments
-      const seed = crypto
-        .createHash('sha256')
-        .update(`sirius-bft-l1-node:${config.NETWORK_TYPE}:${name}`)
-        .digest('hex')
-        .toUpperCase();
-      const acc = Account.createFromPrivateKey(seed, config.NETWORK_TYPE, 1);
+      const allowInsecureDeterministic =
+        String(process.env.ALLOW_INSECURE_TESTNET_DETERMINISTIC_KEYS || '').trim().toLowerCase() === 'true';
+      let acc;
+      if (allowInsecureDeterministic) {
+        const seed = crypto
+          .createHash('sha256')
+          .update(`sirius-bft-l1-node:${config.NETWORK_TYPE}:${name}`)
+          .digest('hex')
+          .toUpperCase();
+        acc = Account.createFromPrivateKey(seed, config.NETWORK_TYPE, 1);
+      } else {
+        acc = Account.generateNewAccount(config.NETWORK_TYPE);
+      }
       signers.push({
         nodeName: name,
         publicKey: String(acc.publicKey).toUpperCase(),

@@ -519,21 +519,73 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     };
   }
 
+  // Hunt #12 L-3: Fail closed if critical BSC or Sirius bridge / mosaic bindings are missing!
+  const missingBindings = [];
+  if (parseList(env.BSC_RPC_URLS).length === 0) {
+    missingBindings.push('BSC_RPC_URLS');
+  }
+  if (!String(env.BSC_VAULT_ADDRESS || '').trim()) {
+    missingBindings.push('BSC_VAULT_ADDRESS');
+  }
+  if (!String(env.SIRIUS_BRIDGE_ADDRESS || '').replace(/[- ]/g, '').trim()) {
+    missingBindings.push('SIRIUS_BRIDGE_ADDRESS');
+  }
+  if (!String(env.SIRIUS_BNB_MOSAIC_ID || '').replace(/^0x/i, '').trim()) {
+    missingBindings.push('SIRIUS_BNB_MOSAIC_ID');
+  }
+  if (String(env.BSC_USDT_ADDRESS || '').trim() && !String(env.SIRIUS_USDT_MOSAIC_ID || '').replace(/^0x/i, '').trim()) {
+    missingBindings.push('SIRIUS_USDT_MOSAIC_ID');
+  }
+  if (missingBindings.length > 0) {
+    const title = `CRITICAL: WATCHTOWER MISSING REQUIRED CONFIG (${network})`;
+    const body =
+      `Missing required watchtower binding(s): ${missingBindings.join(', ')}.\n` +
+      `Refusing to run weakened verification and suppressing dead-man's-switch heartbeat until configured!`;
+    await sendTelegramAlert(env, title, body, fetchFn);
+    return {
+      ok: false,
+      error: 'WATCHTOWER_CONFIG_INCOMPLETE',
+      missingBindings,
+      network,
+      alertsCount: 1,
+      alerts: [{ type: 'misconfig_missing_bindings', missingBindings, title, body }],
+      heartbeatOk: false,
+    };
+  }
+
   const rpcUrls = parseList(env.BSC_RPC_URLS);
   const vaultAddr = String(env.BSC_VAULT_ADDRESS || '').trim();
   const timelockAddr = String(env.BSC_TIMELOCK_ADDRESS || '').trim();
+  const kv = env.WATCHTOWER_KV || null;
 
   // 1. Check ThinkPad API liveness
   const health = await checkApiHealth(env, fetchFn);
 
   const alerts = [];
   let telegramDeliveryFailed = false;
-  const trackTelegram = async (title, body) => {
+  const cycleAlertKeys = new Set();
+  const trackTelegram = async (title, body, dedupeKey = '') => {
+    const cleanKey = String(dedupeKey || '').trim();
+    if (cleanKey) {
+      if (cycleAlertKeys.has(cleanKey)) return { sent: false, deduped: true };
+      cycleAlertKeys.add(cleanKey);
+      if (kv && typeof kv.get === 'function') {
+        try {
+          const already = await kv.get(`alerted:${network}:${cleanKey}`);
+          if (already) return { sent: false, deduped: true };
+        } catch (_) {}
+      }
+    }
     try {
       const r = await sendTelegramAlert(env, title, body, fetchFn);
       const hasTgCfg = Boolean(String(env.BRIDGE_TELEGRAM_BOT_TOKEN || '').trim() && String(env.BRIDGE_TELEGRAM_CHAT_ID || '').trim());
       if (hasTgCfg && (!r || !r.sent)) {
         telegramDeliveryFailed = true;
+      } else if (r && r.sent && cleanKey && kv && typeof kv.put === 'function') {
+        try {
+          const isCritical = String(title || '').toUpperCase().includes('CRITICAL');
+          await kv.put(`alerted:${network}:${cleanKey}`, '1', { expirationTtl: isCritical ? 3600 : 43200 });
+        } catch (_) {}
       }
       return r;
     } catch (_) {
@@ -543,12 +595,13 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
   };
   let latestBlock = null;
   let checkedWithdrawals = 0;
+  let scanOk = true;
 
   // 2. Scan recent BSC Vault & Timelock events (persisted KV cursor + gap alert; fallback 4,800 blocks)
   if (rpcUrls.length > 0 && vaultAddr) {
+    try {
     const latestHex = await bscRpcCall(rpcUrls, 'eth_blockNumber', [], fetchFn);
     latestBlock = Number(BigInt(latestHex));
-    const kv = env.WATCHTOWER_KV || null;
     const cursorKey = `last_verified_block:${network}:${vaultAddr.toLowerCase()}`;
     let storedLastBlock = null;
     if (kv && typeof kv.get === 'function') {
@@ -621,20 +674,22 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
             .filter((a) => /^[VX][A-Z2-7]{39}$/.test(a))
         )
       );
+      let allResolved = true;
       if (siriusUrls.length > 0 && fAddrs.length > 0) {
-        const base = siriusUrls[0].replace(/\/$/, '');
         for (const fAddr of fAddrs) {
           try {
-            const aRes = await fetchFn(`${base}/account/${fAddr}`, { method: 'GET' });
-            if (aRes && aRes.ok) {
-              const aJson = await aRes.json().catch(() => null);
-              const fPub = String(aJson?.account?.publicKey || '').trim().toUpperCase();
-              if (/^[0-9A-F]{64}$/.test(fPub)) cycleForbiddenPubkeys.add(fPub);
-            }
-          } catch (_) {}
+            // Hunt #15 L-3: Fail over across ALL configured SIRIUS_RPC_URLS when resolving forbidden burn pubkeys
+            const aJson = await fetchSiriusJson(siriusUrls, `/account/${fAddr}`, fetchFn, { allow404: true });
+            const fPub = String(aJson?.account?.publicKey || '').trim().toUpperCase();
+            if (/^[0-9A-F]{64}$/.test(fPub)) cycleForbiddenPubkeys.add(fPub);
+          } catch (_) {
+            allResolved = false;
+          }
         }
       }
-      return cycleForbiddenPubkeys;
+      const resSet = cycleForbiddenPubkeys;
+      if (!allResolved) cycleForbiddenPubkeys = null; // Don't cache an incomplete forbidden set across the cycle!
+      return resSet;
     };
 
     for (let start = fromBlock; start <= latestBlock; start += CHUNK_SIZE) {
@@ -676,7 +731,7 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
               `Reason: ${verdict.reason}\n` +
               `ACTION: Pause the Vault immediately via /guardian-pause.html!`;
             alerts.push({ type: 'unmatched_withdrawal', title, body });
-            await trackTelegram(title, body);
+            await trackTelegram(title, body, `unmatched:${log.transactionHash}:${siriusTxHash}`);
           } else if (verdict.valid !== true) {
             if (Number.isFinite(logBlock) && (firstUnverifiedBlock === null || logBlock < firstUnverifiedBlock)) {
               firstUnverifiedBlock = logBlock;
@@ -691,14 +746,14 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
               `Reason: ${verdict.reason || 'SIRIUS_INCONCLUSIVE'}\n` +
               `ACTION: Verify manually on Sirius Explorer immediately; pause Vault if unauthorized!`;
             alerts.push({ type: 'unverifiable_withdrawal', reason: verdict.reason, title, body });
-            await trackTelegram(title, body);
+            await trackTelegram(title, body, `unverifiable:${log.transactionHash}:${siriusTxHash}`);
           }
         } else if (govTopicsSet.has(t0)) {
           const evName = TOPIC_NAMES[t0] || 'GovernanceEvent';
           const title = `BRIDGE VAULT ${evName} (${network})`;
           const body = `Vault=${vaultAddr}\nEvent=${evName}\nTx=${log.transactionHash}`;
           alerts.push({ type: 'vault_gov', event: evName, title, body });
-          await trackTelegram(title, body);
+          await trackTelegram(title, body, `vault_gov:${evName}:${log.transactionHash}:${log.logIndex ?? ''}`);
         }
       }
 
@@ -715,7 +770,7 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
           const title = `BRIDGE TIMELOCK ${evName} (${network})`;
           const body = `Timelock=${timelockAddr}\nTx=${log.transactionHash}\nOperationId=${log.topics?.[1] || ''}`;
           alerts.push({ type: 'timelock_gov', title, body });
-          await trackTelegram(title, body);
+          await trackTelegram(title, body, `tl_gov:${evName}:${log.transactionHash}:${log.logIndex ?? log.topics?.[1] ?? ''}`);
         }
       }
     }
@@ -729,6 +784,14 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
       try {
         await kv.put(cursorKey, String(nextCursorBlock));
       } catch (_) {}
+    }
+    } catch (scanErr) {
+      // Hunt #12 / Hunt #13 Info: Never crash silently on BSC RPC outage — alert Telegram and suppress heartbeat!
+      scanOk = false;
+      const title = `CRITICAL: WATCHTOWER BSC RPC SCAN FAILED (${network})`;
+      const body = `Watchtower could not scan BSC Vault/Timelock logs on ${network}: ${scanErr.message}`;
+      alerts.push({ type: 'bsc_scan_error', title, body });
+      await trackTelegram(title, body);
     }
   }
 
@@ -772,7 +835,7 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
   const hbUrl = String(env.WATCHTOWER_HEARTBEAT_URL || '').trim();
   const solvencyCheckClean = solvency === null || solvency.ok === true;
   const healthCheckClean = !health || health.ok === true;
-  if (hbUrl && solvencyCheckClean && healthCheckClean && !telegramDeliveryFailed) {
+  if (hbUrl && scanOk && solvencyCheckClean && healthCheckClean && !telegramDeliveryFailed) {
     try {
       const hbRes = await fetchFn(hbUrl, { method: 'GET' });
       heartbeatOk = hbRes.ok;

@@ -520,5 +520,69 @@ function makeSolvencyMockFetch({
   );
   assert.strictEqual(rEq.checkedWithdrawals, 0, 'Equal storedLastBlock===latestBlock must not re-scan past blocks');
   assert.strictEqual(tgEq.length, 0, 'Equal storedLastBlock===latestBlock must fire 0 duplicate alerts');
-  console.log('  [PASS] 9. Hunt #11 H-6 & M-4: /mosaic 404 failover catches deficit & equal head fires 0 duplicate alerts\n');
+  console.log('  [PASS] 9. Hunt #11 H-6 & M-4: /mosaic 404 failover catches deficit & equal head fires 0 duplicate alerts');
+}
+
+// 10. Hunt #12 L-3 & Hunt #15 L-2/L-3 (rc-6): Missing required config fails closed, BSC RPC outage alerts Telegram + suppresses heartbeat, and KV dedupes repeated alerts!
+{
+  const tg10a = [];
+  const rMissing = await runWatchtowerCycle(
+    { ...env, SIRIUS_BRIDGE_ADDRESS: '' },
+    async (u, o) => {
+      if (String(u).includes('api.telegram.org')) {
+        tg10a.push(JSON.parse(o.body));
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return mockFetch(u, o);
+    }
+  );
+  assert.strictEqual(rMissing.ok, false);
+  assert.strictEqual(rMissing.error, 'WATCHTOWER_CONFIG_INCOMPLETE');
+  assert.strictEqual(rMissing.heartbeatOk, false);
+  assert.strictEqual(tg10a.length, 1);
+
+  const tg10b = [];
+  let hb10b = false;
+  const rRpcDown = await runWatchtowerCycle(env, async (u, o) => {
+    const s = String(u);
+    if (s.includes('/api/clob/health')) return { ok: true, status: 200, json: async () => ({ ok: true, network: 'testnet2' }) };
+    if (s.includes('api.telegram.org')) {
+      tg10b.push(JSON.parse(o.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (s.includes('hc-ping.com')) {
+      hb10b = true;
+      return { ok: true, status: 200 };
+    }
+    if (s.includes('bsc-rpc.test')) {
+      throw new Error('BSC RPC unreachable');
+    }
+    return mockFetch(u, o);
+  });
+  assert.strictEqual(rRpcDown.heartbeatOk, false, 'BSC RPC outage must suppress dead-man-switch heartbeat');
+  assert.strictEqual(hb10b, false);
+  assert.ok(rRpcDown.alerts.some((a) => a.type === 'bsc_scan_error'), 'BSC RPC outage must emit explicit bsc_scan_error alert');
+  assert.ok(tg10b.some((m) => m.text.includes('WATCHTOWER BSC RPC SCAN FAILED')));
+
+  // KV-backed alert deduplication when cursor is held across ticks
+  const kv10 = new Map();
+  const mockKv10 = {
+    get: async (k) => kv10.get(k) ?? null,
+    put: async (k, v) => { kv10.set(k, v); },
+  };
+  const tg10c = [];
+  const fetch10c = async (u, o) => {
+    if (String(u).includes('api.telegram.org')) {
+      tg10c.push(JSON.parse(o.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (String(u).includes('sirius-rpc.test')) throw new Error('Sirius RPC down');
+    return mockFetch(u, o);
+  };
+  await runWatchtowerCycle({ ...env, WATCHTOWER_KV: mockKv10 }, fetch10c);
+  const sentAfterTick1 = tg10c.length;
+  assert.ok(sentAfterTick1 >= 2, 'Tick 1 should send alerts for unverifiable withdrawals + paused');
+  await runWatchtowerCycle({ ...env, WATCHTOWER_KV: mockKv10 }, fetch10c);
+  assert.strictEqual(tg10c.length, sentAfterTick1, 'Tick 2 with held KV cursor must dedupe already-sent alerts instead of spamming Telegram');
+  console.log('  [PASS] 10. Hunt #12 L-3 & Hunt #15 L-2/L-3 (rc-6): config fail-closed, BSC RPC outage alert, and KV alert deduplication\n');
 }

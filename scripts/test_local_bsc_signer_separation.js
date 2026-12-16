@@ -1079,6 +1079,36 @@ async function run() {
         fs.rmSync(retryDir, { recursive: true, force: true });
       }
     });
+
+    await test('16. Hunt #11 L-3 (rc-6): Mainnet isolated signer fails closed if < 2 distinct Sirius RPC URLs configured', () => {
+      const { createBscEvmSignerServer: createSigner } = require('../dashboard/bsc_evm_signer_daemon');
+      const mPk = ethers.Wallet.createRandom().privateKey;
+      const mBridge = sdk.Account.generateNewAccount(184).address.plain();
+      const mFloat = sdk.Account.generateNewAccount(184).address.plain();
+      const mCold = sdk.Account.generateNewAccount(184).address.plain();
+      assert.throws(
+        () =>
+          createSigner({
+            nodeName: 'mainnet-single-rpc-test',
+            privateKey: mPk,
+            authToken: 'a'.repeat(32),
+            dbPath: ':memory:',
+            quietStartup: true,
+            siriusRpcUrls: 'https://arcturus.xpxsirius.io', // only 1 URL!
+            overrideConfig: {
+              networkEnv: 'mainnet',
+              isMainnet: true,
+              bscChainId: 56,
+              vaultAddress: '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3',
+              siriusBridgeAddress: mBridge,
+              siriusHotFloatAddress: mFloat,
+              siriusColdIssuerAddress: mCold,
+              tokens: {},
+            },
+          }),
+        /FAIL-CLOSED: Mainnet isolated signer requires >= 2 distinct HTTPS Sirius RPC URLs/
+      );
+    });
   } finally {
     for (const s of signers) {
       try { await s.close(); } catch (_) {}

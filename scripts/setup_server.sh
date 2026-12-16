@@ -232,7 +232,8 @@ HOST=0.0.0.0
 SIRIUS_NETWORK=mainnet
 SIRIUS_NODE_URL=https://betelgeuse.xpxsirius.io
 BRIDGE_MODE=single_host_capped
-TRUST_CLOUDFLARE_PROXY=true
+# Hunt #14 L-1: Keep false until Cloudflare Tunnel/Edge actually fronts port 8088 (prevents CF-Connecting-IP spoofing behind Tailscale Funnel!)
+TRUST_CLOUDFLARE_PROXY=false
 
 # Required Sirius Mainnet public addresses for isolated signer forbiddenBurnSenders (FILL IN before boot!)
 SIRIUS_MAINNET_BRIDGE_ADDRESS=

@@ -619,7 +619,29 @@ async function scanAndSettleBscDeposits({
       relayerMetrics.lastError = `indexDeposit(${bscTxHash.slice(0, 10)}): ${err.message}`;
       continue;
     }
+    const badDeposits = Array.isArray(verified.invalidDeposits)
+      ? verified.invalidDeposits
+      : (verified.invalidDeposit ? [verified.invalidDeposit] : []);
+    for (const inv of badDeposits) {
+      // Hunt #12 M-2 / Hunt #14 M-5: Alert for EVERY typo'd Sirius deposit (even in mixed multi-deposit txs!)
+      bridgeAlerts
+        .sendBridgeAlert(
+          `ALERT: BSC Deposit With Invalid Sirius Address (${cfg.networkEnv})`,
+          `An on-chain BSC Vault deposit has a checksum-invalid Sirius address and CANNOT be credited automatically.\n` +
+            `BSC Tx: ${bscTxHash} (block #${inv.blockNumber || '?'})\n` +
+            `Token: ${inv.token || '?'} | AmountWei: ${inv.amountWei || '?'}\n` +
+            `Depositor: ${inv.depositor || '?'}\n` +
+            `Bad Sirius Address: ${inv.siriusAddress || '?'}\n` +
+            `Reason: ${inv.error || verified.error || 'INVALID_SIRIUS_ADDRESS'}\n` +
+            `Recorded in SQLite as FAILED_PERMANENT (${inv.transferId || 'DEP_INVALID'}) for manual operator review.`,
+          { key: `dep_invalid_addr:${bscTxHash}:${inv.depositId || '0'}`, cooldownMs: 3_600_000 }
+        )
+        .catch(() => {});
+    }
     if (!verified.ok) {
+      if (verified.code === 'INVALID_SIRIUS_ADDRESS') {
+        continue;
+      }
       allEventsIndexed = false;
       continue;
     }

@@ -116,7 +116,11 @@ function getOrInitNodeValidatorAccount(nodeName) {
   }
 
   const isMainnet = networkType === 184 || String(process.env.SIRIUS_NETWORK || '').toLowerCase() === 'mainnet';
-  const clusterSeed = (process.env.SIRIUS_CLUSTER_SEED || '').trim() || (!isMainnet ? DRIVE_KEY_HEX : '');
+  // Hunt #13 H-1: NEVER derive validator keys from the public repo DRIVE_KEY_HEX constant by default!
+  // Only honor explicit SIRIUS_CLUSTER_SEED or explicit ALLOW_INSECURE_TESTNET_DETERMINISTIC_KEYS=true (non-Mainnet).
+  const allowInsecureDeterministic =
+    !isMainnet && String(process.env.ALLOW_INSECURE_TESTNET_DETERMINISTIC_KEYS || '').trim().toLowerCase() === 'true';
+  const clusterSeed = (process.env.SIRIUS_CLUSTER_SEED || '').trim() || (allowInsecureDeterministic ? DRIVE_KEY_HEX : '');
   let acc;
   if (clusterSeed && !process.env.SIRIUS_DISABLE_DETERMINISTIC_KEYS) {
     const derivedPriv = crypto
@@ -293,6 +297,11 @@ function withNodeCosignLock(nodeName, fn) {
 }
 
 function getValidatorOwnerRegistryFile(nodeName) {
+  // Hunt #13 M-4: Persist under writable cluster/<node>/data/ volume (not read-only rootfs!)
+  return path.join(CLUSTER_DIR, nodeName, 'data', 'trading_account_owners.json');
+}
+
+function getLegacyValidatorOwnerRegistryFile(nodeName) {
   return path.join(CLUSTER_DIR, nodeName, 'trading_account_owners.json');
 }
 
@@ -301,7 +310,9 @@ function loadValidatorOwnerRegistry(nodeName) {
     return validatorOwnerRegistryCaches.get(nodeName);
   }
   const map = new Map();
-  const fp = getValidatorOwnerRegistryFile(nodeName);
+  const fp = fs.existsSync(getValidatorOwnerRegistryFile(nodeName))
+    ? getValidatorOwnerRegistryFile(nodeName)
+    : getLegacyValidatorOwnerRegistryFile(nodeName);
   try {
     if (fs.existsSync(fp)) {
       const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
@@ -329,7 +340,15 @@ function saveValidatorOwnerRegistry(nodeName, map) {
     const tmp = `${fp}.tmp.${process.pid}.${Date.now()}`;
     fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), { mode: 0o600 });
     fs.renameSync(tmp, fp);
-  } catch (_) {}
+  } catch (err) {
+    console.error(`[${nodeName} VM] ❌ Failed to persist trading account owner registry (${err && err.message ? err.message : err})`);
+    const strictPersist =
+      String(process.env.NODE_ENV || '').toLowerCase() === 'production' ||
+      String(process.env.SIRIUS_REQUIRE_OUTFLOW_PERSISTENCE || '').toLowerCase() === 'true';
+    if (strictPersist) {
+      throw new Error(`Security rejection on ${nodeName}: failed to persist trading account owner registry (${err && err.message ? err.message : 'write failed'})`);
+    }
+  }
 }
 
 /**
@@ -468,6 +487,11 @@ async function verifyTradingAccountOwnershipOnNode(nodeName, tradingPub, claimed
 }
 
 function getValidatorOutflowFile(nodeName) {
+  // Hunt #13 M-4: Persist inside writable cluster/<node>/data/ mount (prod containers have read_only: true rootfs!)
+  return path.join(CLUSTER_DIR, nodeName, 'data', 'cosigned_order_outflows.json');
+}
+
+function getLegacyValidatorOutflowFile(nodeName) {
   return path.join(CLUSTER_DIR, nodeName, 'cosigned_order_outflows.json');
 }
 
@@ -476,7 +500,9 @@ function loadValidatorOrderOutflows(nodeName) {
     return validatorOrderOutflowCaches.get(nodeName);
   }
   const map = new Map();
-  const fp = getValidatorOutflowFile(nodeName);
+  const fp = fs.existsSync(getValidatorOutflowFile(nodeName))
+    ? getValidatorOutflowFile(nodeName)
+    : getLegacyValidatorOutflowFile(nodeName);
   try {
     if (fs.existsSync(fp)) {
       const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
@@ -517,7 +543,15 @@ function saveValidatorOrderOutflows(nodeName, map) {
     const tmp = `${fp}.tmp.${process.pid}.${Date.now()}`;
     fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), { mode: 0o600 });
     fs.renameSync(tmp, fp);
-  } catch (_) {}
+  } catch (err) {
+    console.error(`[${nodeName} VM] ❌ Failed to persist cosigned order outflows (${err && err.message ? err.message : err})`);
+    const strictPersist =
+      String(process.env.NODE_ENV || '').toLowerCase() === 'production' ||
+      String(process.env.SIRIUS_REQUIRE_OUTFLOW_PERSISTENCE || '').toLowerCase() === 'true';
+    if (strictPersist) {
+      throw new Error(`Security rejection on ${nodeName}: failed to persist cumulative order outflow guard (${err && err.message ? err.message : 'write failed'})`);
+    }
+  }
 }
 
 function verifySingleSignedOrderContext(nodeName, expectedSignerPub, ctx, networkType) {
@@ -554,6 +588,15 @@ function verifySingleSignedOrderContext(nodeName, expectedSignerPub, ctx, networ
   );
   if (!sigValid) {
     throw new Error(`Security rejection on ${nodeName}: forged or invalid user order signature in settlement`);
+  }
+  // Hunt #13 L-2: Enforce signed orderContext expiry so stale/expired orders cannot be replayed!
+  const rawExpiry = Number(ctx.expiry);
+  if (!Number.isFinite(rawExpiry) || rawExpiry <= 0) {
+    throw new Error(`Security rejection on ${nodeName}: orderContext missing valid positive expiry`);
+  }
+  const expiryMs = rawExpiry < 1e12 ? rawExpiry * 1000 : rawExpiry;
+  if (Date.now() > expiryMs) {
+    throw new Error(`Security rejection on ${nodeName}: signed orderContext has expired (${ctx.expiry})`);
   }
   const orderAmtAtomic = parseDecimalToBigIntValidator(ctx.amount, 6);
   if (orderAmtAtomic <= 0n) {
@@ -700,7 +743,7 @@ function verifySingleParticipantSettlement(nodeName, tx, expectedSignerPub, part
   return updates;
 }
 
-async function verifySettlementAgainstOrderContext(nodeName, tx, callerPub, tradingPub, metadata, networkType) {
+async function verifySettlementAgainstOrderContext(nodeName, tx, callerPub, tradingPub, metadata, networkType, payloadHex = '') {
   if (!tradingPub || !/^[0-9A-F]{64}$/.test(tradingPub)) {
     throw new Error(`Security rejection on ${nodeName}: missing or invalid trading_account_public_key for SETTLEMENT`);
   }
@@ -709,7 +752,12 @@ async function verifySettlementAgainstOrderContext(nodeName, tx, callerPub, trad
     throw new Error(`Security rejection on ${nodeName}: missing signed orderContext for SETTLEMENT`);
   }
 
-  const settlementId = metadata && metadata.settlementId ? String(metadata.settlementId) : '';
+  // Hunt #13 M-4: Derive settlement idempotency key strictly server-side from the aggregate payload hash!
+  // NEVER trust caller-supplied metadata.settlementId to reset cumulative outflow accounting.
+  const txHashKey = payloadHex
+    ? `TX_${crypto.createHash('sha256').update(String(payloadHex)).digest('hex').slice(0, 32)}`
+    : `TX_${crypto.randomBytes(16).toString('hex')}`;
+  const settlementId = txHashKey;
   const outflowMap = loadValidatorOrderOutflows(nodeName);
   const verifiedUpdates = [];
 
@@ -721,8 +769,9 @@ async function verifySettlementAgainstOrderContext(nodeName, tx, callerPub, trad
   await verifyTradingAccountOwnershipOnNode(nodeName, tradingPub, callerPub, networkType);
 
   // 2. Multi-participant BFT Zero-Trust Verification (Option 1 Instant DEX + P2P):
-  // Independently verify EVERY OTHER non-Vault Trading Account that has an outflow in this aggregate!
-  const vaultPubUpper = String((metadata && metadata.vaultPublicKey) || '').toUpperCase();
+  // Hunt #13 M-3 (strict): Pin vaultPubUpper ONLY from validator-local SIRIUS_VAULT_PUBLIC_KEY env
+  // (NEVER trust caller-supplied metadata.vaultPublicKey to exempt an outgoing signer from verification!)
+  const vaultPubUpper = String(process.env.SIRIUS_VAULT_PUBLIC_KEY || '').trim().toUpperCase();
   const tradingToOwner = (metadata && metadata.participantTradingMap && typeof metadata.participantTradingMap === 'object')
     ? metadata.participantTradingMap
     : {};
@@ -748,15 +797,9 @@ async function verifySettlementAgainstOrderContext(nodeName, tx, callerPub, trad
       ? (pContexts[ownerPub.toLowerCase()] || pContexts[ownerPub] || null)
       : null;
     if (!ownerPub || !otherCtx) {
-      if (
-        (metadata && metadata.requireAllParticipantsVerified) ||
-        Object.keys(tradingToOwner).length > 0
-      ) {
-        throw new Error(
-          `Security rejection on ${nodeName}: missing signed participantContext for outgoing Trading Account ${otherTradingPub.slice(0, 12)}...`
-        );
-      }
-      continue;
+      throw new Error(
+        `Security rejection on ${nodeName}: missing signed participantContext for outgoing Trading Account ${otherTradingPub.slice(0, 12)}...`
+      );
     }
     // CRITICAL: Independently verify on the Validator Node that otherTradingPub belongs to ownerPub!
     await verifyTradingAccountOwnershipOnNode(nodeName, otherTradingPub, ownerPub, networkType);
@@ -791,8 +834,12 @@ async function _verifyAndCosignOnNodeUnlocked(nodeName, req) {
   if (envClusterPub && reqClusterPub && envClusterPub !== reqClusterPub) {
     throw new Error(`Security rejection on ${nodeName}: validator_cluster_public_key mismatch against node configuration`);
   }
-  const clusterPub = envClusterPub || reqClusterPub;
   const activeNetType = Number(process.env.SIRIUS_NETWORK_TYPE || (String(process.env.SIRIUS_NETWORK || '').toLowerCase() === 'mainnet' ? 184 : 168));
+  // Hunt #13 L-1: On Mainnet, NEVER accept a caller-supplied cluster key when SIRIUS_VALIDATOR_CLUSTER_PUBKEY is unset!
+  if (activeNetType === 184 && action === 'ACTIVATE_TRADING_ACCOUNT' && !envClusterPub) {
+    throw new Error(`Security rejection on ${nodeName}: SIRIUS_VALIDATOR_CLUSTER_PUBKEY must be configured on Mainnet for ACTIVATE_TRADING_ACCOUNT`);
+  }
+  const clusterPub = envClusterPub || reqClusterPub;
 
   if (!payloadHex || !generationHash) {
     throw new Error('Missing aggregate_payload_hex or generation_hash');
@@ -1021,7 +1068,15 @@ async function _verifyAndCosignOnNodeUnlocked(nodeName, req) {
         throw new Error(`Security rejection: Unexpected settlement inner signer ${signerPk}`);
       }
     }
-    pendingSettlementOutflowCommit = await verifySettlementAgainstOrderContext(nodeName, tx, callerPub, tradingPub, metadata, activeNetType);
+    pendingSettlementOutflowCommit = await verifySettlementAgainstOrderContext(
+      nodeName,
+      tx,
+      callerPub,
+      tradingPub,
+      metadata,
+      activeNetType,
+      payloadHex
+    );
   } else {
     throw new Error(`Unsupported cosign action: ${action}`);
   }
@@ -1032,16 +1087,31 @@ async function _verifyAndCosignOnNodeUnlocked(nodeName, req) {
   // Record verified tradingPub -> ownerPub binding ONLY AFTER all activation checks and cosigning succeeded
   if (pendingOwnerBindingCommit) {
     const registry = loadValidatorOwnerRegistry(nodeName);
+    const prevOwner = registry.get(pendingOwnerBindingCommit.tradingPub);
     registry.set(pendingOwnerBindingCommit.tradingPub, pendingOwnerBindingCommit.ownerPub);
-    saveValidatorOwnerRegistry(nodeName, registry);
+    try {
+      saveValidatorOwnerRegistry(nodeName, registry);
+    } catch (persistErr) {
+      if (prevOwner === undefined) registry.delete(pendingOwnerBindingCommit.tradingPub);
+      else registry.set(pendingOwnerBindingCommit.tradingPub, prevOwner);
+      throw persistErr;
+    }
   }
 
   // Record verified cumulative order outflows ONLY AFTER all security checks and cosigning succeeded
   if (pendingSettlementOutflowCommit && pendingSettlementOutflowCommit.verifiedUpdates.length > 0) {
     const { outflowMap, verifiedUpdates, settlementId } = pendingSettlementOutflowCommit;
     const nowTs = Date.now();
+    const rollbackEntries = [];
     for (const u of verifiedUpdates) {
-      const cur = outflowMap.get(u.fingerprint) || { outXpx: 0n, outQuote: 0n, settlementIds: new Set(), updatedAt: nowTs };
+      const prev = outflowMap.get(u.fingerprint);
+      rollbackEntries.push({
+        fp: u.fingerprint,
+        prev: prev
+          ? { outXpx: prev.outXpx, outQuote: prev.outQuote, settlementIds: new Set(prev.settlementIds), updatedAt: prev.updatedAt }
+          : null,
+      });
+      const cur = prev || { outXpx: 0n, outQuote: 0n, settlementIds: new Set(), updatedAt: nowTs };
       if (!settlementId || !cur.settlementIds.has(settlementId)) {
         cur.outXpx += u.outXpx;
         cur.outQuote += u.outQuote;
@@ -1050,7 +1120,15 @@ async function _verifyAndCosignOnNodeUnlocked(nodeName, req) {
         outflowMap.set(u.fingerprint, cur);
       }
     }
-    saveValidatorOrderOutflows(nodeName, outflowMap);
+    try {
+      saveValidatorOrderOutflows(nodeName, outflowMap);
+    } catch (persistErr) {
+      for (const r of rollbackEntries) {
+        if (r.prev === null) outflowMap.delete(r.fp);
+        else outflowMap.set(r.fp, r.prev);
+      }
+      throw persistErr;
+    }
   }
 
   return {
@@ -1069,9 +1147,14 @@ function verifyVmAuthMetadata(callOrStream) {
     String(process.env.SIRIUS_NETWORK || '').toLowerCase() === 'mainnet' ||
     String(process.env.NETWORK_ENV || '').toLowerCase() === 'mainnet' ||
     String(process.env.SIRIUS_NETWORK_TYPE || '') === '184';
+  const bindHost = String(process.env.SIRIUS_VM_BIND_HOST || '127.0.0.1').trim().toLowerCase();
+  const isLoopbackBind = bindHost === '127.0.0.1' || bindHost === 'localhost' || bindHost === '::1';
   if (!expectedToken) {
-    // Fail-closed on Mainnet: never allow unauthenticated validator RPCs without a token
-    return !isMainnet;
+    // Hunt #13 L-3: Fail closed on Mainnet AND on ANY non-loopback bind (e.g. 0.0.0.0 validator-node containers)!
+    if (isMainnet || !isLoopbackBind) {
+      return false;
+    }
+    return true;
   }
   const metaVals = callOrStream && callOrStream.metadata ? callOrStream.metadata.get('x-sirius-vm-token') : [];
   const provided = String((metaVals && metaVals[0]) || '');
@@ -1477,6 +1560,9 @@ function createSupercontractService(nodeName, bindAddress, workerPool = null) {
             }
           };
 
+          // Hunt #13 L-4: Enforce a non-zero default WASM execution gas cap so execution_gas_limit='0' cannot pin worker slots forever!
+          const rawExecGas = String(execReq.execution_gas_limit || '').trim();
+          const effectiveExecGas = /^\d+$/.test(rawExecGas) && BigInt(rawExecGas) > 0n ? rawExecGas : '50000000';
           slot.worker.postMessage({
             type: 'execute',
             jobId,
@@ -1485,7 +1571,7 @@ function createSupercontractService(nodeName, bindAddress, workerPool = null) {
             functionToCall: execReq.function_to_call,
             parametersHex: paramsHex,
             poexSecretDataPrefix: execReq.poex_secret_data_prefix || '0',
-            executionGasLimit: execReq.execution_gas_limit || '0',
+            executionGasLimit: effectiveExecGas,
             downloadGasLimit: execReq.download_gas_limit || '0',
             callMode: execReq.call_mode || 0,
           });
