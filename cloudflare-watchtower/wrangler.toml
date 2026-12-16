@@ -44,12 +44,10 @@ ALERT_ON_SHADOW_DEFICIT = "false"
 [observability]
 enabled = true
 
-# Optional persistent KV cursor for scan-gap detection (Hunt #6 M-2):
-# Create a KV namespace in Cloudflare Dashboard (Workers & Pages -> KV -> Create "WATCHTOWER_KV"),
-# then uncomment below with your real namespace id so `wrangler deploy` keeps it bound in git:
-# [[kv_namespaces]]
-# binding = "WATCHTOWER_KV"
-# id = "<your-cloudflare-kv-namespace-id>"
+# Persistent KV cursor for scan-gap detection & per-event alert deduplication (Hunt #6 M-2, Hunt #15 L-2):
+[[kv_namespaces]]
+binding = "WATCHTOWER_KV"
+id = "6694b8d3fda14956b1fbddbfdf57d4f3"
 
 # Secrets to add in Cloudflare Dashboard -> Worker -> Settings -> Variables and Secrets:
 #   BRIDGE_TELEGRAM_BOT_TOKEN
