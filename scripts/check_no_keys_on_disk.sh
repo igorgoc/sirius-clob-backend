@@ -16,7 +16,8 @@
 # ==============================================================================
 set -euo pipefail
 
-KEY_PATTERN='(BSC_BRIDGE_RELAYER_PK|SIRIUS_BRIDGE_HOT_FLOAT_PK|BSC_BRIDGE_SIGNER_PK|BSC_BRIDGE_VALIDATOR_[0-9]+_PK|BSC_SIGNER_PK|BSC_SIGNER_AUTH_TOKEN|SIRIUS_L1_MM_PRIVATE_KEY(_[0-9]+)?|SIRIUS_L1_MM_LADDER_KEYS)='
+KEY_PATTERN='(BSC_BRIDGE_RELAYER_PK|SIRIUS_BRIDGE_HOT_FLOAT_PK|BSC_BRIDGE_SIGNER_PK|BSC_BRIDGE_VALIDATOR_[0-9]+_PK|BSC_SIGNER_PK|BSC_SIGNER_AUTH_TOKEN|BSC_BRIDGE_ADMIN_PK|BSC_BRIDGE_UNPAUSER_PK|BSC_BRIDGE_GUARDIAN_PK|BSC_BRIDGE_DEPLOYER_PK|SIRIUS_KEYSTORE_PASSPHRASE(_NODE[0-9]+)?|SIRIUS_VM_AUTH_TOKEN|SIRIUS_L1_MM_PRIVATE_KEY(_[0-9]+)?|SIRIUS_L1_MM_LADDER_KEYS)='
+RAW_SECRET_PATTERN='AGE-SECRET-KEY-'
 IGNORE_CONTAINERS="${SIRIUS_AUDIT_IGNORE_CONTAINERS:-}"
 FOUND=0
 
@@ -26,9 +27,9 @@ echo "=== Zero-Keys-On-Disk Audit ==="
 if [ -d /etc/sirius-clob ]; then
   for envf in /etc/sirius-clob/*.env; do
     [ -f "$envf" ] || continue
-    if grep -qE "^[[:space:]]*${KEY_PATTERN}" "$envf"; then
-      echo "[FAIL] Plaintext key env var found on disk in $envf:"
-      grep -oE "^[[:space:]]*${KEY_PATTERN}" "$envf" | sed 's/^/  - /'
+    if grep -qE "^[[:space:]]*${KEY_PATTERN}" "$envf" || grep -qE "${RAW_SECRET_PATTERN}" "$envf"; then
+      echo "[FAIL] Plaintext key/secret found on disk in $envf:"
+      grep -oE "(^[[:space:]]*${KEY_PATTERN}|${RAW_SECRET_PATTERN})" "$envf" | sed 's/^/  - /'
       FOUND=1
     else
       echo "[OK]   $envf contains zero bridge private keys."

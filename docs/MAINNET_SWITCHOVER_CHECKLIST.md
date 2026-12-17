@@ -1,6 +1,6 @@
 # Sirius DEX & BSC Bridge — Mainnet Switchover Checklist
 
-> **Last Updated:** 2026-12-09
+> **Last Updated:** 2026-12-17 (`rc-7`)
 > Single source of truth showing **(A) what is already completed & verified on Testnet** and **(B) every single secret, variable, contract, domain, and config that MUST change when moving to Mainnet**.
 
 ---
@@ -9,7 +9,7 @@
 
 - [x] **Codebase & Automated Security:** `main` CI green (`backend-tests` 118/118, `bridge-contracts` Hardhat 28/28, `solidity-security` Foundry fuzz/8,192 invariants + Slither `--fail-medium`).
 - [x] **ThinkPad (`sirius-server`) Hardening:** Ubuntu 24.04, static LAN IP, Tailscale-only SSH (`ufw`), `fail2ban`, unattended-upgrades, lid-close sleep disabled, dual battery 75–80% cap, ~7–11W power draw.
-- [x] **RAM-Only Secrets (`Option B`) & Reboot Safety:** All hot keys delivered via Docker Compose `secrets:` from `/run/sirius-secrets` (`tmpfs`, UIDs `1001..1004`, mode `0400`), `restart: "no"`, `check_no_keys_on_disk.sh` `[PASS]`, real reboot-and-unlock verified.
+- [x] **RAM-Only Secrets (`Option B`) & Reboot Safety:** All hot keys delivered via Docker Compose `secrets:` from `/run/sirius-secrets` (`tmpfs`, UIDs `1001..1004` + `1011..1013` for isolated BSC signers, mode `0400`), `restart: "no"`, `check_no_keys_on_disk.sh` `[PASS]`, real reboot-and-unlock verified.
 - [x] **Safe Deploy Updater:** `scripts/update_sirius.sh` (shows commit list + changed files, requires `"yes"`, saves `:rollback` image, verifies health & zero keys on disk).
 - [x] **Live 2-of-3 Testnet Bridge Verified:** Vault v4 (`0x1602...60f3`) rotated to 2-of-3 via 300s `BridgeTimelock` (`0x8D06...9a0`), all 3 Testnet hot keys rotated, live deposits (`BSC -> Sirius`) and 2-of-3 withdrawals (`Sirius -> BSC`) verified end-to-end.
 - [x] **On-Chain Sirius Testnet 2 Mosaic Aliases:** `3CC1D3CE7447B6F9` → `wbnb`, `4430AEFEF7E15D0C` → `wusdt`.
@@ -24,7 +24,8 @@
 ### Remaining Before Mainnet Launch
 - [ ] **6C — Paper `age` Key Backup Restore Drill** (`scripts/verify_latest_r2_backup.sh` on Mac using printed paper key)
 - [ ] **5-Day Testnet Soak** (Days 1–5: 2026-12-09 → 2026-12-14, 5-min daily check + zero crashes/stuck txs)
-- [ ] *(Optional before raising Mainnet caps)* Implement `docs/LOCAL_BSC_SIGNER_SEPARATION_DESIGN.md` + external human audit
+- [x] **Isolated Local BSC EVM Signers (`bsc-signer-1..3`, mandatory fail-closed on Mainnet):** Implemented and verified on Testnet2 soak (`clob-api` holds ZERO validator keys; each signer verifies Sirius L1 finality via strict-majority multi-RPC consensus).
+- [ ] **Final Clean Pre-Mainnet Repo (`S-1`):** Fresh Mainnet git repo free of legacy Testnet cluster key history + external human audit before raising Mainnet caps.
 
 ---
 
@@ -51,8 +52,10 @@ Re-run `sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --seal` w
 - [ ] Create `/etc/sirius-clob/api.env` (ZERO `*_PK` lines!) containing:
   - `SIRIUS_NETWORK=mainnet`
   - `BRIDGE_MODE=single_host_capped`
+  - `BSC_MAINNET_BRIDGE_ENABLED=true` *(REQUIRED on Day 0 — server fails closed if Vault+Factory are set without this!)*
+  - `BSC_BRIDGE_THRESHOLD=2` *(must match deployed Vault threshold, e.g. `2` for 2-of-3 `bsc-signer-1..3`)*
   - `BRIDGE_WATCHTOWER_AUTO_PAUSE=true` *(MUST be `true` on Mainnet — never `false`!)*
-  - `TRUST_CLOUDFLARE_PROXY=true` *(after switching to Cloudflare Tunnel)*
+  - `TRUST_CLOUDFLARE_PROXY=false` *(flip to `true` ONLY after switching to Cloudflare Tunnel!)*
   - `BSC_MAINNET_RPC_URLS=<paid/dedicated BSC Mainnet HTTPS RPCs>`
   - `BSC_MAINNET_VAULT_ADDRESS=<new Mainnet Vault>`
   - `BSC_MAINNET_FACTORY_ADDRESS=<new Mainnet Factory>`
@@ -76,6 +79,11 @@ Re-run `sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --seal` w
 | **Variables** | `WATCHTOWER_API_BASE_URL` | `https://sirius-server.tail4843ae.ts.net` | **`https://api.siriusdex.com`** *(your Cloudflare Tunnel domain)* |
 | **Variables** | `BSC_MAINNET_VAULT_ADDRESS` | *(unset)* | **`<new Mainnet Vault 0x...>`** |
 | **Variables** | `BSC_MAINNET_TIMELOCK_ADDRESS` | *(unset)* | **`<new Mainnet Timelock 0x...>`** |
+| **Variables** | `SIRIUS_USDT_MOSAIC_ID` | *(unset)* | **`<new Mainnet wUSDT 16-hex mosaic>`** |
+| **Variables** | `SIRIUS_BNB_MOSAIC_ID` | *(unset)* | **`<new Mainnet wBNB 16-hex mosaic>`** |
+| **Variables** | `SIRIUS_MAINNET_BRIDGE_ADDRESS` | *(unset)* | **`<Sirius Mainnet bridge X... address>`** |
+| **Variables** | `SIRIUS_MAINNET_HOT_FLOAT_ADDRESS` | *(unset)* | **`<Sirius Mainnet hot-float X... address>`** |
+| **Variables** | `SIRIUS_MAINNET_COLD_ISSUER_ADDRESS` | *(unset)* | **`<Sirius Mainnet cold-issuer X... address>`** |
 | **Secrets** | `BSC_MAINNET_RPC_URLS` | *(unset)* | **`<paid/reliable BSC Mainnet HTTPS RPC URLs>`** |
 | **Secrets** | `WATCHTOWER_HEARTBEAT_URL` | `https://hc-ping.com/...` | *(Keep same or create a dedicated Mainnet check)* |
 | **Secrets** | `BRIDGE_TELEGRAM_BOT_TOKEN` & `CHAT_ID` | *(already set)* | *(Keep same — already tested!)* |
@@ -83,11 +91,16 @@ Re-run `sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --seal` w
 ### 5. Domain, Tunnel, Web Wallet UI & UptimeRobot
 - [ ] Register custom domain (e.g. `siriusdex.com`) on **Cloudflare Registrar**.
 - [ ] Switch from Tailscale Funnel (`sirius-server.tail4843ae.ts.net`) to **Cloudflare Tunnel (`cloudflared`)** (`https://api.siriusdex.com` → `http://127.0.0.1:8088`) following `docs/TUNNEL_SWITCH_CHECKLIST.md`.
-- [ ] Update **`web-wallet-exchange`**:
-  - `src/modules/services/submodule/clob/clobConfig.ts`, `public/_headers`, `ViewDelegatedHarvesting.vue` → point API URL to `https://api.siriusdex.com`.
-  - `public/guardian-pause.js` → set `NETWORKS['56'].defaultVault = '<new Mainnet Vault 0x...>'` and default dropdown to **BSC Mainnet (56)**.
+- [ ] Update **`web-wallet-exchange` build-time Mainnet pins** (Cloudflare Workers Builds → Environment Variables, ALL 6 REQUIRED — Mainnet fails closed without them!):
+  - `VITE_CLOB_MAINNET_API_URL=https://api.siriusdex.com` *(Vite build automatically injects its `https://` and `wss://` origins into `dist/_headers` CSP `connect-src`!)*
+  - `VITE_BSC_MAINNET_VAULT_ADDRESS=<new Mainnet Vault 0x...>` *(Vite build automatically injects this into `dist/guardian-pause.js` `NETWORKS['56'].defaultVault`!)*
+  - `VITE_BSC_MAINNET_FACTORY_ADDRESS=<new Mainnet Factory 0x...>`
+  - `VITE_SIRIUS_MAINNET_BRIDGE_ADDRESS=<Sirius Mainnet bridge X... address>`
+  - `VITE_SIRIUS_MAINNET_USDT_MOSAIC_ID=<new Mainnet wUSDT 16-hex mosaic>`
+  - `VITE_SIRIUS_MAINNET_BNB_MOSAIC_ID=<new Mainnet wBNB 16-hex mosaic>`
+  - Also update `public/guardian-pause.html` default `<select>` to **BSC Mainnet (56)** once live.
 - [ ] Update **UptimeRobot** monitor URL from `https://sirius-server.tail4843ae.ts.net/api/clob/health` → **`https://api.siriusdex.com/api/clob/health`**.
-- [ ] Update **Cloudflare External Watchtower (`sirius-external-watchtower` Worker)** variables in Cloudflare Dashboard (`Settings -> Variables and Secrets`): switch `SIRIUS_NETWORK=mainnet`, `WATCHTOWER_API_BASE_URL=https://api.siriusdex.com`, Mainnet `BSC_RPC_URLS` / `BSC_VAULT_ADDRESS` / `BSC_TIMELOCK_ADDRESS` / `BSC_USDT_ADDRESS`, Mainnet `SIRIUS_RPC_URLS` / `SIRIUS_BRIDGE_ADDRESS` / `SIRIUS_BNB_MOSAIC_ID` / `SIRIUS_USDT_MOSAIC_ID`, and `ALERT_ON_RESERVE_DEFICIT=true`.
+- [ ] Update **Cloudflare External Watchtower (`sirius-external-watchtower` Worker)** in `cloudflare-watchtower/wrangler.toml` + `npx wrangler deploy` (keeping `WATCHTOWER_KV` bound & all 3 Secrets encrypted): switch `SIRIUS_NETWORK=mainnet`, `WATCHTOWER_API_BASE_URL=https://api.siriusdex.com`, Mainnet `BSC_RPC_URLS` / `BSC_VAULT_ADDRESS` / `BSC_TIMELOCK_ADDRESS` / `BSC_USDT_ADDRESS`, Mainnet `SIRIUS_RPC_URLS` / `SIRIUS_BRIDGE_ADDRESS` / **`SIRIUS_HOT_FLOAT_ADDRESS`** / **`SIRIUS_COLD_ISSUER_ADDRESS`** / `SIRIUS_BNB_MOSAIC_ID` / `SIRIUS_USDT_MOSAIC_ID` (plus optional pinned `SIRIUS_*_PUBLIC_KEY`), and `ALERT_ON_RESERVE_DEFICIT=true`.
 - [ ] Update nightly backup script (`SQLITE_DB=/opt/sirius-clob/data/sqlite/clob_state.db`, `SECRETS_DIR=/opt/sirius-clob/secrets`) and run one `verify_latest_r2_backup.sh` drill after Mainnet Day 1.
 - [ ] Perform **$10–$20 Mainnet smoke test** (1 small deposit + 1 small withdrawal + 1 Guardian pause/unpause check) before announcing Capped Beta.
 

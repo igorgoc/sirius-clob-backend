@@ -76,11 +76,10 @@ async function main() {
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
-  // Mainnet launch config is 3-of-5 (5 distinct validators, threshold 3).
-  // On-chain invariant remains >= 3 validators and threshold >= 2 so emergencyRemoveValidator
-  // can safely remove up to 2 compromised validators from a 5-validator set without violating the floor.
+  // Mainnet launch config: 2-of-3 when 3 validators are provided (matching bsc-signer-1..3),
+  // or 3-of-5 when >= 5 validators are provided (never silently defaulting 3 validators to 3-of-3!).
   const defaultThreshold = isMainnet
-    ? 3
+    ? (rawValidators.length >= 5 ? 3 : 2)
     : (rawValidators.length <= 1 ? 1 : Math.min(2, rawValidators.length));
   const threshold = Number(process.env.BSC_BRIDGE_THRESHOLD || defaultThreshold);
 
@@ -107,6 +106,28 @@ async function main() {
   }
   if (!ethers.isAddress(preset.usdtAddress)) {
     throw new Error(`FAIL-CLOSED: invalid USDT contract address "${preset.usdtAddress}"`);
+  }
+
+  // rc-7 L-1: Pre-validate all token cap & 1e12 quantization invariants BEFORE spending gas on any contract deploy!
+  const SCALE_1E12 = 1_000_000_000_000n;
+  for (const [sym, tok] of [["BNB", preset.bnb], ["USDT", preset.usdt]]) {
+    for (const [fname, val] of [
+      ["minDepositWei", tok.minDepositWei],
+      ["maxSingleWithdrawWei", tok.maxSingleWithdrawWei],
+      ["maxDailyWithdrawWei", tok.maxDailyWithdrawWei],
+      ["maxTotalDepositWei", tok.maxTotalDepositWei],
+      ["minFeeWei", tok.minFeeWei],
+    ]) {
+      if (val < 0n || val % SCALE_1E12 !== 0n) {
+        throw new Error(`FAIL-CLOSED: ${sym}.${fname} (${val.toString()}) must be a non-negative multiple of 1e12 wei`);
+      }
+    }
+    if (tok.maxSingleWithdrawWei <= 0n || tok.maxSingleWithdrawWei > tok.maxDailyWithdrawWei) {
+      throw new Error(`FAIL-CLOSED: ${sym} maxSingleWithdrawWei (${tok.maxSingleWithdrawWei}) must be > 0 and <= maxDailyWithdrawWei (${tok.maxDailyWithdrawWei})`);
+    }
+    if (tok.maxTotalDepositWei > 0n && tok.maxDailyWithdrawWei > tok.maxTotalDepositWei) {
+      throw new Error(`FAIL-CLOSED: ${sym} maxDailyWithdrawWei (${tok.maxDailyWithdrawWei}) cannot exceed maxTotalDepositWei (${tok.maxTotalDepositWei})`);
+    }
   }
 
   if (isMainnet) {

@@ -151,12 +151,20 @@ for pair in "sirius-signer1:1001" "sirius-signer2:1002" "sirius-signer3:1003" "s
   fi
 done
 
+# Sync repo into /opt/sirius-clob BEFORE applying non-root container UID ownership (rc-7 M-4)
+mkdir -p "$APP_DIR"
+if [ "$REPO_DIR" != "$APP_DIR" ]; then
+  cp -a "$REPO_DIR/." "$APP_DIR/"
+fi
+
 mkdir -p "$APP_DIR/data/sqlite" "$APP_DIR/data/node1" "$APP_DIR/data/node2" "$APP_DIR/data/node3" \
          "$APP_DIR/data/bsc-signer-1" "$APP_DIR/data/bsc-signer-2" "$APP_DIR/data/bsc-signer-3" \
          "$APP_DIR/secrets/node1" "$APP_DIR/secrets/node2" "$APP_DIR/secrets/node3" \
          "$ETC_DIR/secrets" "$BACKUP_DIR"
+# Parent dirs must be traversable (0755) so non-root UIDs (1001..1013) & setpriv backups can access leaf dirs
+chmod 755 "$APP_DIR" "$APP_DIR/data"
 chmod 700 "$ETC_DIR" "$ETC_DIR/secrets" "$APP_DIR/secrets" "$BACKUP_DIR" \
-          "$APP_DIR/data/bsc-signer-1" "$APP_DIR/data/bsc-signer-2" "$APP_DIR/data/bsc-signer-3"
+          "$APP_DIR/data/sqlite" "$APP_DIR/data/bsc-signer-1" "$APP_DIR/data/bsc-signer-2" "$APP_DIR/data/bsc-signer-3"
 chown 1001:1001 "$APP_DIR/data/node1" "$APP_DIR/secrets/node1"
 chown 1002:1002 "$APP_DIR/data/node2" "$APP_DIR/secrets/node2"
 chown 1003:1003 "$APP_DIR/data/node3" "$APP_DIR/secrets/node3"
@@ -164,11 +172,6 @@ chown 1004:1004 "$APP_DIR/data/sqlite"
 chown 1011:1011 "$APP_DIR/data/bsc-signer-1"
 chown 1012:1012 "$APP_DIR/data/bsc-signer-2"
 chown 1013:1013 "$APP_DIR/data/bsc-signer-3"
-
-# Sync repo into /opt/sirius-clob if running from elsewhere
-if [ "$REPO_DIR" != "$APP_DIR" ]; then
-  cp -a "$REPO_DIR/." "$APP_DIR/"
-fi
 
 # -----------------------------------------------------------------------------
 # Step 3: Disable SSH password login (only if SSH key is confirmed present!)
@@ -235,7 +238,20 @@ BRIDGE_MODE=single_host_capped
 # Hunt #14 L-1: Keep false until Cloudflare Tunnel/Edge actually fronts port 8088 (prevents CF-Connecting-IP spoofing behind Tailscale Funnel!)
 TRUST_CLOUDFLARE_PROXY=false
 
-# Required Sirius Mainnet public addresses for isolated signer forbiddenBurnSenders (FILL IN before boot!)
+# Flip to true ONLY after deploying Mainnet SiriusBridgeVault + DepositForwarderFactory & filling addresses below!
+BSC_MAINNET_BRIDGE_ENABLED=false
+BSC_BRIDGE_THRESHOLD=2
+
+# Required BSC Mainnet contract addresses & RPCs (FILL IN after deploy.js!)
+BSC_MAINNET_VAULT_ADDRESS=
+BSC_MAINNET_FACTORY_ADDRESS=
+BSC_MAINNET_TIMELOCK_ADDRESS=
+BSC_MAINNET_USDT_CONTRACT=0x55d398326f99059fF775485246999027B3197955
+BSC_MAINNET_RPC_URLS=https://bsc-dataseed.binance.org,https://bsc-rpc.publicnode.com,https://bsc-dataseed1.defibit.io
+
+# Required Sirius Mainnet mosaic IDs & public addresses for isolated signer forbiddenBurnSenders (FILL IN before boot!)
+SIRIUS_USDT_MOSAIC_ID=
+SIRIUS_BNB_MOSAIC_ID=
 SIRIUS_MAINNET_BRIDGE_ADDRESS=
 SIRIUS_MAINNET_HOT_FLOAT_ADDRESS=
 SIRIUS_MAINNET_COLD_ISSUER_ADDRESS=

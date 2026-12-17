@@ -120,7 +120,8 @@ async function sweepWatchedForwarders({
   customDb = null,
 } = {}) {
   const cfg = overrideConfig || bridgeQuorum.getActiveBridgeConfig();
-  if (!cfg.contractsDeployed || bridgeQuorum.getBridgeCircuitBreakerStatus().tripped) {
+  const canSweepDeposits = cfg.isMainnet ? Boolean(cfg.ready) : Boolean(cfg.contractsDeployed);
+  if (!canSweepDeposits || bridgeQuorum.getBridgeCircuitBreakerStatus().tripped) {
     return { swept: 0, checked: 0, skipped: true };
   }
   const { signer, provider, paused } = await resolveHealthyRelayerBscSigner(cfg, overrideProvider, overrideSigner);
@@ -473,7 +474,8 @@ async function scanAndSettleBscDeposits({
   customDb = null,
 } = {}) {
   const cfg = overrideConfig || bridgeQuorum.getActiveBridgeConfig();
-  if (!cfg.contractsDeployed || bridgeQuorum.getBridgeCircuitBreakerStatus().tripped) {
+  const canIndexDeposits = cfg.isMainnet ? Boolean(cfg.ready) : Boolean(cfg.contractsDeployed);
+  if (!canIndexDeposits || bridgeQuorum.getBridgeCircuitBreakerStatus().tripped) {
     return { scannedBlocks: 0, settled: 0, skipped: true };
   }
 

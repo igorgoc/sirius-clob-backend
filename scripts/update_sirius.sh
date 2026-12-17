@@ -71,6 +71,38 @@ require_ram_unlocked() {
 BACKUP_DIR="${SIRIUS_BACKUP_DIR:-/var/backups/sirius-clob}"
 PRE_UPDATE_RETENTION="${SIRIUS_PRE_UPDATE_RETENTION:-10}"
 
+resolve_host_sqlite_db() {
+  # rc-7 M-2: Strictly isolate soak vs Mainnet paths so Mainnet updates never inspect/backup a stale Testnet soak DB!
+  local candidates=()
+  if [[ "$COMPOSE_FILE" == *soak* ]]; then
+    candidates=("$REPO_DIR/soak-data/sqlite/clob_state.db")
+  else
+    candidates=("$REPO_DIR/data/sqlite/clob_state.db" "$REPO_DIR/cluster/clob_state.db")
+  fi
+  for candidate in "${candidates[@]}"; do
+    if [ -f "$candidate" ]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+run_host_sqlite_as_owner() {
+  local src_db="$1"
+  shift
+  local db_uid="" db_gid=""
+  if [ "$(id -u)" -eq 0 ] && command -v setpriv >/dev/null 2>&1; then
+    db_uid="$(stat -c '%u' "$src_db" 2>/dev/null || true)"
+    db_gid="$(stat -c '%g' "$src_db" 2>/dev/null || true)"
+    if [ -n "$db_uid" ] && [ -n "$db_gid" ] && [ "$db_uid" -ne 0 ]; then
+      setpriv --reuid "$db_uid" --regid "$db_gid" --clear-groups "$@"
+      return $?
+    fi
+  fi
+  "$@"
+}
+
 check_in_flight_transfers_before_restart() {
   local container_name status_out non_term confirm2
   container_name="${SIRIUS_API_CONTAINER:-sirius-clob-clob-api-1}"
@@ -91,16 +123,11 @@ check_in_flight_transfers_before_restart() {
     ' 2>/dev/null || true)"
   else
     local host_db=""
-    for candidate in "$REPO_DIR/soak-data/sqlite/clob_state.db" "$REPO_DIR/data/sqlite/clob_state.db" "$REPO_DIR/cluster/clob_state.db"; do
-      if [ -f "$candidate" ]; then
-        host_db="$candidate"
-        break
-      fi
-    done
+    host_db="$(resolve_host_sqlite_db || true)"
     if [ -n "$host_db" ] && command -v python3 >/dev/null 2>&1; then
-      status_out="$(python3 -c '
+      status_out="$(run_host_sqlite_as_owner "$host_db" python3 -c '
 import sqlite3, sys
-c = sqlite3.connect(sys.argv[1])
+c = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 rows = c.execute("SELECT status, COUNT(*) FROM bridge_transfers GROUP BY status ORDER BY status").fetchall()
 nt = c.execute("SELECT COUNT(*) FROM bridge_transfers WHERE status NOT IN (\x27COMPLETED\x27,\x27FAILED\x27,\x27FAILED_PERMANENT\x27,\x27REFUNDED\x27)").fetchone()[0]
 c.close()
@@ -199,23 +226,38 @@ backup_sqlite_before_restart() {
       echo "[INFO] No live /app/cluster/clob_state.db found inside ${container_name}; skipping VACUUM INTO."
     fi
   else
-    # Fallback when clob-api is not running: look for host SQLite DB under soak-data or data
+    # Fallback when clob-api is not running: match COMPOSE_FILE and run as DB owner UID:GID so WAL files are never poisoned!
     local host_db=""
-    for candidate in "$REPO_DIR/soak-data/sqlite/clob_state.db" "$REPO_DIR/data/sqlite/clob_state.db" "$REPO_DIR/cluster/clob_state.db"; do
-      if [ -f "$candidate" ]; then
-        host_db="$candidate"
-        break
+    host_db="$(resolve_host_sqlite_db || true)"
+    if [ -n "$host_db" ] && (command -v sqlite3 >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1); then
+      local stage_dir db_uid="" db_gid=""
+      stage_dir="$(mktemp -d /tmp/sirius-sqlite-stage.XXXXXX)"
+      if [ "$(id -u)" -eq 0 ] && command -v setpriv >/dev/null 2>&1; then
+        db_uid="$(stat -c '%u' "$host_db" 2>/dev/null || true)"
+        db_gid="$(stat -c '%g' "$host_db" 2>/dev/null || true)"
+        if [ -n "$db_uid" ] && [ -n "$db_gid" ] && [ "$db_uid" -ne 0 ]; then
+          chown "$db_uid:$db_gid" "$stage_dir"
+          chmod 700 "$stage_dir"
+        fi
       fi
-    done
-    if [ -n "$host_db" ] && command -v sqlite3 >/dev/null 2>&1; then
-      sqlite3 "$host_db" "VACUUM INTO '${host_out}';"
+      if command -v sqlite3 >/dev/null 2>&1; then
+        if ! run_host_sqlite_as_owner "$host_db" sqlite3 "$host_db" "VACUUM INTO '${stage_dir}/snap.db';"; then
+          rm -rf "$stage_dir"
+          echo "ERROR: Pre-restart SQLite VACUUM INTO failed for ${host_db}." >&2
+          exit 1
+        fi
+      else
+        if ! run_host_sqlite_as_owner "$host_db" python3 -c 'import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); c.execute("VACUUM INTO ?", (sys.argv[2],)); c.close()' "$host_db" "${stage_dir}/snap.db"; then
+          rm -rf "$stage_dir"
+          echo "ERROR: Pre-restart SQLite VACUUM INTO failed for ${host_db}." >&2
+          exit 1
+        fi
+      fi
+      mv "${stage_dir}/snap.db" "$host_out"
+      rm -rf "$stage_dir"
+      chown 0:0 "$host_out" 2>/dev/null || true
       chmod 600 "$host_out"
       echo "[OK] Consistent SQLite backup (VACUUM INTO) saved: ${host_out} ($(du -h "$host_out" | cut -f1))"
-      prune_pre_update_backups
-    elif [ -n "$host_db" ] && command -v python3 >/dev/null 2>&1; then
-      python3 -c 'import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); c.execute("VACUUM INTO ?", (sys.argv[2],)); c.close()' "$host_db" "$host_out"
-      chmod 600 "$host_out"
-      echo "[OK] Consistent SQLite backup (VACUUM INTO via python3) saved: ${host_out} ($(du -h "$host_out" | cut -f1))"
       prune_pre_update_backups
     else
       echo "[INFO] ${container_name} not running and no host clob_state.db found; skipping pre-restart SQLite backup."
