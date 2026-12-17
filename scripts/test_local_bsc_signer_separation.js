@@ -654,6 +654,7 @@ async function run() {
 
       const baseMainnetEnv = {
         BRIDGE_MODE: 'single_host_capped',
+        BSC_MAINNET_BRIDGE_ENABLED: 'true',
         BSC_MAINNET_BNB_MAX_DAILY: '1',
         BSC_MAINNET_USDT_MAX_DAILY: '500',
         BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT: '5',

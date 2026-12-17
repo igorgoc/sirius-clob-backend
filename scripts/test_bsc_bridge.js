@@ -1068,6 +1068,7 @@ function createTempDb() {
     // Refuses Mainnet boot if admin, unpauser, or guardian PK is present in env
     const validCapsEnv = {
       BRIDGE_MODE: 'single_host_capped',
+      BSC_MAINNET_BRIDGE_ENABLED: 'true',
       BSC_MAINNET_BNB_MAX_SINGLE: '0.25',
       BSC_MAINNET_USDT_MAX_SINGLE: '100',
       BSC_MAINNET_BNB_MAX_DAILY: '1',
@@ -3468,6 +3469,43 @@ function createTempDb() {
       db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  await test('39. rc-7 Day-0 Mainnet & Ops Hardening: asymmetric Mainnet boot blocked, relayer gates Mainnet on ready, WAL-safe setpriv backup & expanded disk key audit', async () => {
+    const quorum = require('../dashboard/bsc_bridge_quorum');
+    const relayer = require('../dashboard/bridge_relayer');
+    const deployedMainnetCfg = { isMainnet: true, networkEnv: 'mainnet', threshold: 2, contractsDeployed: true, ready: false };
+    const fullMainnetEnv = {
+      BRIDGE_MODE: 'single_host_capped',
+      BSC_MAINNET_BNB_MAX_SINGLE: '0.25',
+      BSC_MAINNET_USDT_MAX_SINGLE: '100',
+      BSC_MAINNET_BNB_MAX_DAILY: '1',
+      BSC_MAINNET_USDT_MAX_DAILY: '500',
+      BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT: '5',
+      BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT: '2500',
+      SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT: '2',
+      SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT: '1000',
+      BSC_SIGNER_ENDPOINTS: 'http://bsc-signer-1:7001,http://bsc-signer-2:7002,http://bsc-signer-3:7003',
+    };
+    assert.throws(
+      () => quorum.assertMainnetSingleHostCappedBoot(deployedMainnetCfg, fullMainnetEnv),
+      /BSC_MAINNET_BRIDGE_ENABLED is not "true"/
+    );
+    const enabledRes = quorum.assertMainnetSingleHostCappedBoot(
+      { ...deployedMainnetCfg, ready: true },
+      { ...fullMainnetEnv, BSC_MAINNET_BRIDGE_ENABLED: 'true' }
+    );
+    assert.strictEqual(enabledRes.ok, true);
+
+    const swSkip = await relayer.sweepWatchedForwarders({ overrideConfig: deployedMainnetCfg });
+    assert.strictEqual(swSkip.skipped, true, 'Mainnet forwarder sweep must skip when ready=false');
+    const depSkip = await relayer.scanAndSettleBscDeposits({ overrideConfig: deployedMainnetCfg });
+    assert.strictEqual(depSkip.skipped, true, 'Mainnet deposit scan must skip when ready=false');
+
+    const backupSrc = fs.readFileSync(path.join(__dirname, 'backup_encrypted.sh'), 'utf8');
+    assert.ok(backupSrc.includes('sqlite_backup_as_owner') && backupSrc.includes('setpriv'), 'backup_encrypted.sh must run sqlite3 as DB owner UID:GID');
+    const auditSrc = fs.readFileSync(path.join(__dirname, 'check_no_keys_on_disk.sh'), 'utf8');
+    assert.ok(auditSrc.includes('BSC_BRIDGE_ADMIN_PK') && auditSrc.includes('AGE-SECRET-KEY-'), 'check_no_keys_on_disk.sh must catch offline governance & age private keys');
   });
 
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);

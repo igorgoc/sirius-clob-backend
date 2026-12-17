@@ -230,19 +230,26 @@ else
   warn "External watchtower runs outside this server (check healthchecks.io for heartbeat)"
 fi
 
-# 5. Telegram Alert Test (optional flag --test-telegram)
+# 5. Telegram Alert Test (optional flag --test-telegram; reads telegram.env then api.env, zero host node dependency!)
 if [ "$TEST_TG" -eq 1 ]; then
-  if [ -f /etc/sirius-clob/api.env ]; then
-    # Load ONLY Telegram vars (never any keys)
-    BRIDGE_TELEGRAM_BOT_TOKEN="$(grep '^BRIDGE_TELEGRAM_BOT_TOKEN=' /etc/sirius-clob/api.env | cut -d= -f2-)"
-    BRIDGE_TELEGRAM_CHAT_ID="$(grep '^BRIDGE_TELEGRAM_CHAT_ID=' /etc/sirius-clob/api.env | cut -d= -f2-)"
-    export BRIDGE_TELEGRAM_BOT_TOKEN BRIDGE_TELEGRAM_CHAT_ID
-  fi
-  if BRIDGE_TELEGRAM_BOT_TOKEN="${BRIDGE_TELEGRAM_BOT_TOKEN:-}" BRIDGE_TELEGRAM_CHAT_ID="${BRIDGE_TELEGRAM_CHAT_ID:-}" \
-     node "$REPO_DIR/scripts/external_watchtower.js" --test-alert >/dev/null 2>&1; then
+  for tg_file in /etc/sirius-clob/telegram.env /etc/sirius-clob/api.env; do
+    if [ -r "$tg_file" ]; then
+      if [ -z "${BRIDGE_TELEGRAM_BOT_TOKEN:-}" ]; then
+        BRIDGE_TELEGRAM_BOT_TOKEN="$(grep -E '^[[:space:]]*BRIDGE_TELEGRAM_BOT_TOKEN=' "$tg_file" | tail -n 1 | cut -d= -f2- | tr -d "'\"\r")"
+      fi
+      if [ -z "${BRIDGE_TELEGRAM_CHAT_ID:-}" ]; then
+        BRIDGE_TELEGRAM_CHAT_ID="$(grep -E '^[[:space:]]*BRIDGE_TELEGRAM_CHAT_ID=' "$tg_file" | tail -n 1 | cut -d= -f2- | tr -d "'\"\r")"
+      fi
+    fi
+  done
+  if [ -n "${BRIDGE_TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${BRIDGE_TELEGRAM_CHAT_ID:-}" ] && \
+     curl -sf --max-time 10 -X POST "https://api.telegram.org/bot${BRIDGE_TELEGRAM_BOT_TOKEN}/sendMessage" \
+       --data-urlencode "chat_id=${BRIDGE_TELEGRAM_CHAT_ID}" \
+       --data-urlencode "text=[Sirius Bridge] Test ping from status.sh ($(date -u '+%Y-%m-%d %H:%M UTC')) — Telegram alerts are working!" \
+       | grep -q '"ok":true'; then
     ok "Telegram test alert delivered! Check your phone."
   else
-    bad "Telegram test alert FAILED — check BRIDGE_TELEGRAM_BOT_TOKEN and BRIDGE_TELEGRAM_CHAT_ID"
+    bad "Telegram test alert FAILED — check BRIDGE_TELEGRAM_BOT_TOKEN and BRIDGE_TELEGRAM_CHAT_ID in /etc/sirius-clob/telegram.env"
   fi
 else
   ok "Telegram test skipped (run 'bash scripts/status.sh --test-telegram' to send a live test ping)"

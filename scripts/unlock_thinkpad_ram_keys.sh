@@ -106,6 +106,11 @@ write_secret_file() {
 write_ram_files_from_env_text() {
   local content="$1"
   umask 077
+  # Snapshot existing RAM auth token BEFORE clearing SECRET_FILES (rc-7 cold audit H-1)
+  local prev_signer_tok=""
+  if [ "${ROTATE_SIGNER_AUTH_TOKEN:-false}" != "true" ] && [ -s "$RAM_DIR/bsc_signer_auth_token_api" ]; then
+    prev_signer_tok="$(tr -d '\r\n' < "$RAM_DIR/bsc_signer_auth_token_api")"
+  fi
   # Ensure every expected secret file exists (empty if unused, owned by its service UID, 0400)
   for sf in "${SECRET_FILES[@]}"; do
     write_secret_file "$sf" ""
@@ -127,9 +132,13 @@ write_ram_files_from_env_text() {
     esac
   done <<< "$content"
 
-  # Auto-generate an ephemeral 256-bit RAM-only auth token for clob-api <-> bsc-signer-1..3
-  local signer_tok
-  signer_tok="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  # Reuse existing RAM auth token if already present (prevents breaking live bsc-signer-1..3 auth on re-run;
+  # pass ROTATE_SIGNER_AUTH_TOKEN=true to force rotation when restarting the full stack!)
+  local signer_tok="$prev_signer_tok"
+  unset prev_signer_tok
+  if [ -z "$signer_tok" ]; then
+    signer_tok="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  fi
   write_secret_file "bsc_signer_auth_token_api" "$signer_tok"
   write_secret_file "bsc_signer_auth_token_1"   "$signer_tok"
   write_secret_file "bsc_signer_auth_token_2"   "$signer_tok"
@@ -280,7 +289,14 @@ if [ "$START_COMPOSE" = true ]; then
   else
     DATA_ROOT="$COMPOSE_DIR/data"
   fi
-  mkdir -p "$DATA_ROOT/bsc-signer-1" "$DATA_ROOT/bsc-signer-2" "$DATA_ROOT/bsc-signer-3" "$DATA_ROOT/sqlite"
+  mkdir -p "$DATA_ROOT/node1" "$DATA_ROOT/node2" "$DATA_ROOT/node3" \
+           "$DATA_ROOT/bsc-signer-1" "$DATA_ROOT/bsc-signer-2" "$DATA_ROOT/bsc-signer-3" "$DATA_ROOT/sqlite"
+  # Parent dirs must be traversable (0755) so setpriv --reuid 1004/1011..1013 can reach SQLite DBs without EACCES
+  chmod 755 "$COMPOSE_DIR" "$DATA_ROOT" 2>/dev/null || true
+  chmod 700 "$DATA_ROOT/sqlite" "$DATA_ROOT/bsc-signer-1" "$DATA_ROOT/bsc-signer-2" "$DATA_ROOT/bsc-signer-3" 2>/dev/null || true
+  chown 1001:1001 "$DATA_ROOT/node1"
+  chown 1002:1002 "$DATA_ROOT/node2"
+  chown 1003:1003 "$DATA_ROOT/node3"
   chown 1011:1011 "$DATA_ROOT/bsc-signer-1"
   chown 1012:1012 "$DATA_ROOT/bsc-signer-2"
   chown 1013:1013 "$DATA_ROOT/bsc-signer-3"

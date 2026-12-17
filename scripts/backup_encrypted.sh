@@ -50,6 +50,38 @@ ENV_TEMPLATE="${ENV_TEMPLATE:-$REPO_DIR/env.template}"
 AGE_RECIPIENTS_FILE="${AGE_RECIPIENTS_FILE:-/etc/sirius-clob/backup_age_recipients.txt}"
 BACKUP_OUT_DIR="${BACKUP_OUT_DIR:-/var/backups/sirius-clob}"
 BACKUP_REMOTE="${BACKUP_REMOTE:-}" # e.g., r2:sirius-clob-backups or b2:sirius-clob-backups
+LOCAL_RETENTION_DAYS="${LOCAL_RETENTION_DAYS:-14}"
+LOCAL_MIN_KEEP="${LOCAL_MIN_KEEP:-3}"
+
+# rc-7 C-2: Run sqlite3 .backup as the DB file's actual owner UID:GID when invoked as root so WAL
+# sidecar files (-wal/-shm) are NEVER created/poisoned with root:root 0600 ownership!
+sqlite_backup_as_owner() {
+  local src_db="$1"
+  local dst_db="$2"
+  local db_uid="" db_gid=""
+  if [ "$(id -u)" -eq 0 ] && command -v setpriv >/dev/null 2>&1; then
+    db_uid="$(stat -c '%u' "$src_db" 2>/dev/null || true)"
+    db_gid="$(stat -c '%g' "$src_db" 2>/dev/null || true)"
+    if [ -n "$db_uid" ] && [ -n "$db_gid" ] && [ "$db_uid" -ne 0 ]; then
+      local stage_dir
+      stage_dir="$(mktemp -d /tmp/sirius-sqlite-stage.XXXXXX)"
+      chown "$db_uid:$db_gid" "$stage_dir"
+      chmod 700 "$stage_dir"
+      if setpriv --reuid "$db_uid" --regid "$db_gid" --clear-groups \
+        sqlite3 "$src_db" ".timeout 5000" ".backup '${stage_dir}/snap.db'"; then
+        mv "${stage_dir}/snap.db" "$dst_db"
+        chown 0:0 "$dst_db" 2>/dev/null || true
+        chmod 600 "$dst_db"
+        rm -rf "$stage_dir"
+        return 0
+      else
+        rm -rf "$stage_dir"
+        return 1
+      fi
+    fi
+  fi
+  sqlite3 "$src_db" ".timeout 5000" ".backup '${dst_db}'"
+}
 
 if ! command -v age >/dev/null 2>&1; then
   echo "ERROR: 'age' binary not found in PATH. Install age (apt install age / brew install age)." >&2
@@ -78,7 +110,7 @@ mkdir -p "$BACKUP_OUT_DIR" "$WORK_DIR/payload/keystores" "$WORK_DIR/payload/depl
 # 1. WAL-safe SQLite snapshot + exact per-table row-count manifest (Hunt #11 H-1: FAIL CLOSED if DB missing!)
 if [ -f "$SQLITE_DB" ]; then
   if command -v sqlite3 >/dev/null 2>&1; then
-    sqlite3 "$SQLITE_DB" ".timeout 5000" ".backup '$WORK_DIR/payload/clob_state.db'"
+    sqlite_backup_as_owner "$SQLITE_DB" "$WORK_DIR/payload/clob_state.db"
     # Record exact sorted table row counts for restore verification
     sqlite3 "$WORK_DIR/payload/clob_state.db" \
       "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;" | \
@@ -109,7 +141,7 @@ if command -v sqlite3 >/dev/null 2>&1; then
       sdb="$base_dir/bsc-signer-$idx/signer.db"
       if [ -f "$sdb" ]; then
         mkdir -p "$WORK_DIR/payload/signer-journals/$tag"
-        sqlite3 "$sdb" ".timeout 5000" ".backup '$WORK_DIR/payload/signer-journals/$tag/bsc-signer-$idx.db'"
+        sqlite_backup_as_owner "$sdb" "$WORK_DIR/payload/signer-journals/$tag/bsc-signer-$idx.db"
       fi
     done
   done
@@ -160,4 +192,19 @@ if [ -n "$BACKUP_REMOTE" ]; then
   echo "Uploaded encrypted backup to $BACKUP_REMOTE"
 else
   echo "WARN: BACKUP_REMOTE not set — backup kept locally only (configure R2/B2 for off-provider DR)."
+fi
+
+# 7. Prune old local encrypted archives beyond LOCAL_RETENTION_DAYS (always retaining >= LOCAL_MIN_KEEP newest)
+if [ "$LOCAL_RETENTION_DAYS" -gt 0 ] 2>/dev/null; then
+  PRUNE_IDX=0
+  while IFS= read -r arch; do
+    [ -z "$arch" ] && continue
+    PRUNE_IDX=$((PRUNE_IDX + 1))
+    if [ "$PRUNE_IDX" -le "$LOCAL_MIN_KEEP" ]; then
+      continue
+    fi
+    if [ -n "$(find "$arch" -mtime +"$LOCAL_RETENTION_DAYS" -print 2>/dev/null)" ]; then
+      rm -f "$arch"
+    fi
+  done < <(ls -1t "$BACKUP_OUT_DIR"/sirius-backup-*.tar.gz.age 2>/dev/null || true)
 fi

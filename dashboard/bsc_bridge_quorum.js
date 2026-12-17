@@ -255,7 +255,7 @@ function getActiveBridgeConfig() {
         ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_USDT_MAX_SINGLE || '100') || 100_000_000n
         : 1_000_000_000n,
       maxDailyWithdrawAtomic: isMainnet
-        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_USDT_MAX_DAILY || '1000') || 1_000_000_000n
+        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_USDT_MAX_DAILY || '500') || 500_000_000n
         : 5_000_000_000n,
       maxTotalDepositAtomic: isMainnet
         ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT || '0') || 0n
@@ -281,7 +281,7 @@ function getActiveBridgeConfig() {
         ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_BNB_MAX_SINGLE || '0.25') || 250_000n
         : 10_000_000n,
       maxDailyWithdrawAtomic: isMainnet
-        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_BNB_MAX_DAILY || '2') || 2_000_000n
+        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_BNB_MAX_DAILY || '1') || 1_000_000n
         : 50_000_000n,
       maxTotalDepositAtomic: isMainnet
         ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT || '0') || 0n
@@ -462,6 +462,15 @@ function assertMainnetSingleHostCappedBoot(overrideCfg = null, env = process.env
 
   // Enforce isolated BSC signers on Mainnet (no in-process validator signing inside clob-api)
   assertMainnetIsolatedSignersBoot(cfg, env, options);
+
+  // rc-7 C-1: Never allow an asymmetric Day-0 Mainnet boot where Vault+Factory are configured
+  // (deposits active) while BSC_MAINNET_BRIDGE_ENABLED !== 'true' (100% of withdrawals rejected)!
+  if (cfg.contractsDeployed && String(env.BSC_MAINNET_BRIDGE_ENABLED || '').trim() !== 'true') {
+    throw new Error(
+      'FAIL-CLOSED ON MAINNET: Vault & Factory addresses are configured, but BSC_MAINNET_BRIDGE_ENABLED is not "true". ' +
+        'Set BSC_MAINNET_BRIDGE_ENABLED=true in /etc/sirius-clob/api.env once ready to open both deposits & withdrawals.'
+    );
+  }
 
   const warning =
     '⚠️  [BRIDGE_MODE=single_host_capped] ALL VALIDATOR SIGNING KEYS RESIDE ON ONE HOST. ' +
