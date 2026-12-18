@@ -1286,14 +1286,17 @@ function compute2HopSweepPlan({
     },
   ];
 
-  // Optional transparent UI fee (always rounded UP to whole integer XPX, e.g. 1.60 XPX -> 2 XPX)
+  // Optional transparent UI fee (always rounded UP to whole integer XPX, capped at 10 XPX matching 1-hop & FE)
+  const MAX_UI_FEE_ATOMIC = 10n * ONE_XPX_ATOMIC;
   const safeFeeBps = Math.min(100, Math.max(0, Math.floor(Number(uiFeeBps) || 0)));
   let uiFeeDescriptor = null;
   let appliedFeeXpxAtomic = 0n;
   let feeAdjusted = false;
-  if (safeFeeBps > 0 && hop1XpxReceived > 0n && feeCollectorAddress) {
+  // rc-8 (Hunt #16 L-1 + cold audit): Apply both the >= 5 XPX waiver and 10 XPX hard cap matching 1-hop & frontend!
+  if (safeFeeBps > 0 && hop1XpxReceived >= 5n * ONE_XPX_ATOMIC && feeCollectorAddress) {
     const rawFeeXpxAtomic = (hop1XpxReceived * BigInt(safeFeeBps)) / 10000n;
-    const feeXpxAtomic = roundUpWholeXpxAtomic(rawFeeXpxAtomic);
+    const roundedFee = roundUpWholeXpxAtomic(rawFeeXpxAtomic);
+    const feeXpxAtomic = roundedFee > MAX_UI_FEE_ATOMIC ? MAX_UI_FEE_ATOMIC : roundedFee;
     if (feeXpxAtomic > 0n) {
       // F-07: Ensure Hop 1 XPX output covers BOTH Hop 2 XPX spend AND whole-XPX UI fee!
       if (hop1XpxReceived < hop2XpxSpent + feeXpxAtomic) {

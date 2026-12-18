@@ -3508,5 +3508,82 @@ function createTempDb() {
     assert.ok(auditSrc.includes('BSC_BRIDGE_ADMIN_PK') && auditSrc.includes('AGE-SECRET-KEY-'), 'check_no_keys_on_disk.sh must catch offline governance & age private keys');
   });
 
+  await test('40. rc-8 (Hunt #17 M-1/L-1/L-2/I-1 & Hunt #16 I-2): Strict Mainnet cap/threshold fail-closed, compose-aware backup, UFW IP guard & majority deploy threshold', async () => {
+    const quorum = require('../dashboard/bsc_bridge_quorum');
+    const savedKeys = [
+      'SIRIUS_NETWORK', 'BRIDGE_MODE', 'BSC_MAINNET_BRIDGE_ENABLED', 'BSC_BRIDGE_THRESHOLD',
+      'BSC_MAINNET_VAULT_ADDRESS', 'BSC_MAINNET_FACTORY_ADDRESS', 'BSC_MAINNET_RPC_URLS',
+      'SIRIUS_USDT_MOSAIC_ID', 'SIRIUS_BNB_MOSAIC_ID', 'SIRIUS_MAINNET_BRIDGE_ADDRESS',
+      'BSC_MAINNET_BNB_MAX_SINGLE', 'BSC_MAINNET_BNB_MAX_DAILY', 'BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT',
+      'SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT', 'BSC_MAINNET_USDT_MAX_SINGLE', 'BSC_MAINNET_USDT_MAX_DAILY',
+      'BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT', 'SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT', 'BSC_SIGNER_ENDPOINTS',
+    ];
+    const savedEnv = Object.fromEntries(savedKeys.map((k) => [k, process.env[k]]));
+    const canonicalMainnetEnv = {
+      SIRIUS_NETWORK: 'mainnet',
+      BRIDGE_MODE: 'single_host_capped',
+      BSC_MAINNET_BRIDGE_ENABLED: 'true',
+      BSC_BRIDGE_THRESHOLD: '2',
+      BSC_MAINNET_VAULT_ADDRESS: '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3',
+      BSC_MAINNET_FACTORY_ADDRESS: '0xE71D982122d597842aA8Bee924de26250DbA8132',
+      BSC_MAINNET_RPC_URLS: 'https://bsc-dataseed.binance.org',
+      SIRIUS_USDT_MOSAIC_ID: 'AAAAAAAAAAAAAAAA',
+      SIRIUS_BNB_MOSAIC_ID: 'BBBBBBBBBBBBBBBB',
+      SIRIUS_MAINNET_BRIDGE_ADDRESS: 'XC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV',
+      BSC_MAINNET_BNB_MAX_SINGLE: '0.25',
+      BSC_MAINNET_BNB_MAX_DAILY: '1',
+      BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT: '5',
+      SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT: '2',
+      BSC_MAINNET_USDT_MAX_SINGLE: '100',
+      BSC_MAINNET_USDT_MAX_DAILY: '500',
+      BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT: '2500',
+      SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT: '1000',
+      BSC_SIGNER_ENDPOINTS: 'http://bsc-signer-1:7001,http://bsc-signer-2:7002',
+    };
+    try {
+      // M-1: Non-canonical caps (".25", "1e0", "0,5", "0.0000001") MUST NOT inflate to defaults & MUST fail boot!
+      for (const badVal of ['.25', '1e0', '0,5', '0.0000001']) {
+        Object.assign(process.env, canonicalMainnetEnv, { BSC_MAINNET_USDT_MAX_SINGLE: badVal });
+        const cfgBad = quorum.getActiveBridgeConfig();
+        assert.strictEqual(cfgBad.tokens.USDT.maxSingleWithdrawAtomic, 0n, `Malformed cap "${badVal}" must parse to 0n (fail-closed), never 100 USDT default`);
+        assert.throws(
+          () => quorum.assertMainnetSingleHostCappedBoot(cfgBad, process.env, { secretsDir: null }),
+          /canonical decimal up to 6 decimals/,
+          `Boot guard must reject non-canonical cap "${badVal}"`
+        );
+      }
+      // L-1: Garbage or sub-2 BSC_BRIDGE_THRESHOLD MUST fail closed on Mainnet (threshold=0, ready=false, boot throws)
+      for (const badThresh of ['two', '1', '0', '2.5']) {
+        Object.assign(process.env, canonicalMainnetEnv, { BSC_BRIDGE_THRESHOLD: badThresh });
+        const cfgBadT = quorum.getActiveBridgeConfig();
+        assert.strictEqual(cfgBadT.threshold, 0, `Invalid Mainnet threshold "${badThresh}" must fail closed to 0`);
+        assert.strictEqual(cfgBadT.ready, false, `Invalid Mainnet threshold "${badThresh}" must keep ready=false`);
+        assert.throws(
+          () => quorum.assertMainnetSingleHostCappedBoot(cfgBadT, process.env, { secretsDir: null }),
+          /BSC_BRIDGE_THRESHOLD must be an integer >= 2/
+        );
+      }
+      // Canonical config passes cleanly
+      Object.assign(process.env, canonicalMainnetEnv);
+      const cfgOk = quorum.getActiveBridgeConfig();
+      assert.strictEqual(cfgOk.threshold, 2);
+      assert.strictEqual(cfgOk.ready, true);
+      assert.strictEqual(quorum.assertMainnetSingleHostCappedBoot(cfgOk, process.env, { secretsDir: null }).ok, true);
+    } finally {
+      for (const k of savedKeys) {
+        if (savedEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = savedEnv[k];
+      }
+    }
+
+    // L-2, I-1, Hunt #16 I-2 static invariants
+    const backupSrc = fs.readFileSync(path.join(__dirname, 'backup_encrypted.sh'), 'utf8');
+    assert.ok(backupSrc.includes('SIRIUS_COMPOSE_FILE') && backupSrc.includes('LIVE_DB_MOUNT'), 'backup_encrypted.sh must be compose/container-mount aware');
+    const setupSrc = fs.readFileSync(path.join(__dirname, 'setup_server.sh'), 'utf8');
+    assert.ok(setupSrc.includes('Refusing wildcard SSH IP'), 'setup_server.sh must reject wildcard OPERATOR_IP');
+    const deploySrc = fs.readFileSync(path.join(__dirname, '../contracts/bsc-bridge/scripts/deploy.js'), 'utf8');
+    assert.ok(deploySrc.includes('Math.floor(rawValidators.length / 2) + 1'), 'deploy.js must use strict majority threshold default on Mainnet');
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();

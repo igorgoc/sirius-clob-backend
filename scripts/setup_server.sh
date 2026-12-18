@@ -96,8 +96,29 @@ if [ -n "$DETECTED_IP" ]; then
 else
   read -r -p "   Enter your IP address for SSH (e.g. 203.0.113.10): " OPERATOR_IP
 fi
+OPERATOR_IP="$(echo "$OPERATOR_IP" | tr -d ' \t\r\n')"
 if [ -z "$OPERATOR_IP" ]; then
   echo -e "${RED}STOP: An SSH IP address is required so you don't lock yourself out or expose SSH to the world.${NC}"
+  exit 1
+fi
+# rc-8 (Hunt #17 I-1 + cold audit): Strictly validate IPv4/IPv6/CIDR and refuse wildcard/unspecified/overbroad specs!
+OPERATOR_IP_LOWER="$(echo "$OPERATOR_IP" | tr '[:upper:]' '[:lower:]')"
+if [ "$OPERATOR_IP_LOWER" = "any" ] || [[ "$OPERATOR_IP_LOWER" =~ ^0\.0\.0\.0(/|$) ]] || [[ "$OPERATOR_IP_LOWER" =~ ^[0:]+(/|$) ]] || [[ "$OPERATOR_IP_LOWER" =~ /0$ ]]; then
+  echo -e "${RED}STOP: Refusing wildcard SSH IP '$OPERATOR_IP' — enter a specific IPv4/IPv6 address or narrow CIDR (e.g. 203.0.113.10 or 100.64.0.0/10).${NC}"
+  exit 1
+fi
+if command -v python3 >/dev/null 2>&1; then
+  if ! python3 -c '
+import ipaddress, sys
+net = ipaddress.ip_network(sys.argv[1], strict=False)
+if net.is_unspecified or net.is_multicast or net.prefixlen < (8 if net.version == 4 else 16):
+    sys.exit(1)
+' "$OPERATOR_IP" 2>/dev/null; then
+    echo -e "${RED}STOP: Invalid or overly broad OPERATOR_IP '$OPERATOR_IP' — enter a valid IPv4/IPv6 address or narrow CIDR (IPv4 >= /8, IPv6 >= /16).${NC}"
+    exit 1
+  fi
+elif ! [[ "$OPERATOR_IP" =~ ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(/([89]|[12][0-9]|3[0-2]))?$ ]]; then
+  echo -e "${RED}STOP: Invalid OPERATOR_IP '$OPERATOR_IP' — expected a valid IPv4 address or CIDR (/8../32).${NC}"
   exit 1
 fi
 
@@ -255,6 +276,8 @@ SIRIUS_BNB_MOSAIC_ID=
 SIRIUS_MAINNET_BRIDGE_ADDRESS=
 SIRIUS_MAINNET_HOT_FLOAT_ADDRESS=
 SIRIUS_MAINNET_COLD_ISSUER_ADDRESS=
+# Public key (64-hex, NOT private key) of the Sirius Vault account (required by signer-1..3 if Instant-BFT Vault-anchor settlements are used)
+SIRIUS_VAULT_PUBLIC_KEY=
 
 BSC_MAINNET_BNB_MAX_SINGLE=${CAP_BNB_SINGLE}
 BSC_MAINNET_BNB_MAX_DAILY=${CAP_BNB_DAILY}
@@ -274,10 +297,14 @@ BRIDGE_TELEGRAM_CHAT_ID=${TG_CHAT_ID}
 EOF
 chmod 600 "$ETC_DIR/telegram.env"
 
+CRON_SQLITE_DB="$APP_DIR/data/sqlite/clob_state.db"
+if [[ "${SIRIUS_COMPOSE_FILE:-}" == *soak* ]]; then
+  CRON_SQLITE_DB="$APP_DIR/soak-data/sqlite/clob_state.db"
+fi
 cat >/etc/cron.d/sirius-backup <<EOF
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
-30 2 * * * root AGE_RECIPIENTS_FILE=$ETC_DIR/backup_age_recipients.txt BACKUP_REMOTE="$BACKUP_REMOTE" SQLITE_DB=$APP_DIR/data/sqlite/clob_state.db SECRETS_DIR=$APP_DIR/secrets $APP_DIR/scripts/backup_encrypted.sh >> /var/log/sirius-backup.log 2>&1
+30 2 * * * root AGE_RECIPIENTS_FILE=$ETC_DIR/backup_age_recipients.txt BACKUP_REMOTE="$BACKUP_REMOTE" SQLITE_DB=$CRON_SQLITE_DB SECRETS_DIR=$APP_DIR/secrets $APP_DIR/scripts/backup_encrypted.sh >> /var/log/sirius-backup.log 2>&1
 EOF
 chmod 644 /etc/cron.d/sirius-backup
 

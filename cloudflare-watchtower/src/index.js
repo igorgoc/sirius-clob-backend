@@ -524,6 +524,9 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
   if (parseList(env.BSC_RPC_URLS).length === 0) {
     missingBindings.push('BSC_RPC_URLS');
   }
+  if (parseList(env.SIRIUS_RPC_URLS).length === 0) {
+    missingBindings.push('SIRIUS_RPC_URLS');
+  }
   if (!String(env.BSC_VAULT_ADDRESS || '').trim()) {
     missingBindings.push('BSC_VAULT_ADDRESS');
   }
@@ -649,8 +652,10 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     let firstUnverifiedBlock = null;
     // Resolve forbidden burn sender pubkeys at most once per cycle (prevents Workers 50-subrequest exhaustion!)
     let cycleForbiddenPubkeys = null;
+    let cycleForbiddenFailed = false;
     const ensureCycleForbiddenPubkeys = async () => {
       if (cycleForbiddenPubkeys) return cycleForbiddenPubkeys;
+      if (cycleForbiddenFailed) return null;
       cycleForbiddenPubkeys = new Set(
         [
           env.SIRIUS_BRIDGE_PUBLIC_KEY,
@@ -684,11 +689,18 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
             if (/^[0-9A-F]{64}$/.test(fPub)) cycleForbiddenPubkeys.add(fPub);
           } catch (_) {
             allResolved = false;
+            break;
           }
         }
       }
       const resSet = cycleForbiddenPubkeys;
-      if (!allResolved) cycleForbiddenPubkeys = null; // Don't cache an incomplete forbidden set across the cycle!
+      if (!allResolved) {
+        // rc-8 (Hunt #16 I-1 + cold audit): Fail closed (inconclusive) AND memoize failure for the rest of
+        // this tick so repeated Withdrawn events cannot exhaust Cloudflare Workers' 50-subrequest limit!
+        cycleForbiddenPubkeys = null;
+        cycleForbiddenFailed = true;
+        return null;
+      }
       return resSet;
     };
 
@@ -714,12 +726,15 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
           const recipient = topicToAddress(log.topics?.[3]);
           const amountWei = readUint256Word(log.data, 0).toString();
           const forbiddenSet = await ensureCycleForbiddenPubkeys();
-          const verdict = await verifySiriusBurnMatchesWithdrawn(
-            env,
-            { siriusTxHash, token, recipient, amountWei },
-            fetchFn,
-            forbiddenSet
-          );
+          const verdict =
+            forbiddenSet === null
+              ? { valid: null, reason: 'FORBIDDEN_BURN_PUBKEY_RESOLUTION_FAILED' }
+              : await verifySiriusBurnMatchesWithdrawn(
+                  env,
+                  { siriusTxHash, token, recipient, amountWei },
+                  fetchFn,
+                  forbiddenSet
+                );
           if (verdict.valid === false) {
             const title = `CRITICAL: UNMATCHED BSC WITHDRAWAL (${network})`;
             const body =

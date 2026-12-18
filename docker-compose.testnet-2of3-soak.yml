@@ -16,6 +16,7 @@ services:
     environment:
       NODE_ENV: production
       SIRIUS_NETWORK: testnet2
+      SIRIUS_VAULT_PUBLIC_KEY: ${SIRIUS_VAULT_PUBLIC_KEY:-}
       SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node1_keystore_pass
     volumes:
       - ./soak-secrets/node1/validator_key.enc:/app/cluster/node1/validator_key.enc:ro
@@ -36,6 +37,7 @@ services:
     environment:
       NODE_ENV: production
       SIRIUS_NETWORK: testnet2
+      SIRIUS_VAULT_PUBLIC_KEY: ${SIRIUS_VAULT_PUBLIC_KEY:-}
       SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node2_keystore_pass
     volumes:
       - ./soak-secrets/node2/validator_key.enc:/app/cluster/node2/validator_key.enc:ro
@@ -56,6 +58,7 @@ services:
     environment:
       NODE_ENV: production
       SIRIUS_NETWORK: testnet2
+      SIRIUS_VAULT_PUBLIC_KEY: ${SIRIUS_VAULT_PUBLIC_KEY:-}
       SIRIUS_KEYSTORE_PASSPHRASE_FILE: /run/secrets/node3_keystore_pass
     volumes:
       - ./soak-secrets/node3/validator_key.enc:/app/cluster/node3/validator_key.enc:ro

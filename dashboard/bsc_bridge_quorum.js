@@ -235,9 +235,27 @@ function getActiveBridgeConfig() {
     !FORBIDDEN_MAINNET_MOSAICS.has(bnbSiriusMosaicId);
 
   const hasSingleSignerEnv = Boolean(readSecretEnv('BSC_BRIDGE_SIGNER_PK'));
-  const defaultThreshold = hasSingleSignerEnv ? 1 : (manifest.threshold || 2);
-  const parsedThreshold = Number(process.env.BSC_BRIDGE_THRESHOLD || defaultThreshold);
-  const threshold = Number.isInteger(parsedThreshold) && parsedThreshold >= 1 ? parsedThreshold : 1;
+  const defaultThreshold = isMainnet
+    ? Math.max(2, Number(manifest.threshold) || 2)
+    : (hasSingleSignerEnv ? 1 : (manifest.threshold || 2));
+  const rawThresholdStr = String(process.env.BSC_BRIDGE_THRESHOLD ?? '').trim();
+  const parsedThreshold = rawThresholdStr ? Number(rawThresholdStr) : defaultThreshold;
+  const minAllowedThreshold = isMainnet ? 2 : 1;
+  const thresholdValid =
+    (!rawThresholdStr || /^\d+$/.test(rawThresholdStr)) &&
+    Number.isInteger(parsedThreshold) &&
+    parsedThreshold >= minAllowedThreshold;
+  // rc-8 (Hunt #17 L-1): On Mainnet, invalid/sub-2 BSC_BRIDGE_THRESHOLD fails closed (0) instead of falling back to 1!
+  const threshold = thresholdValid ? parsedThreshold : (isMainnet ? 0 : 1);
+
+  // rc-8 (Hunt #17 M-1): Never silently replace a malformed explicit Mainnet cap env var (e.g. ".25", "1e0", "0,5")
+  // with a larger launch default via `|| FALLBACK`. Explicit malformed values parse to 0n (fail-closed) and are rejected at boot!
+  const parseMainnetCapOrDefault = (envVal, defaultStr) => {
+    const raw = String(envVal ?? '').trim();
+    if (!raw) return parseDecimalToSiriusAtomic(defaultStr);
+    const strict = parseStrictCanonicalPositiveSiriusAtomic(raw);
+    return strict.ok ? strict.atomic : 0n;
+  };
 
   const tokens = {
     USDT: {
@@ -252,16 +270,16 @@ function getActiveBridgeConfig() {
       minWithdrawFloat: 5,
       minWithdrawAtomic: 5_000_000n,
       maxSingleWithdrawAtomic: isMainnet
-        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_USDT_MAX_SINGLE || '100') || 100_000_000n
+        ? parseMainnetCapOrDefault(process.env.BSC_MAINNET_USDT_MAX_SINGLE, '100')
         : 1_000_000_000n,
       maxDailyWithdrawAtomic: isMainnet
-        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_USDT_MAX_DAILY || '500') || 500_000_000n
+        ? parseMainnetCapOrDefault(process.env.BSC_MAINNET_USDT_MAX_DAILY, '500')
         : 5_000_000_000n,
       maxTotalDepositAtomic: isMainnet
-        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT || '0') || 0n
+        ? parseMainnetCapOrDefault(process.env.BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT, '0')
         : parseDecimalToSiriusAtomic(process.env.BSC_TESTNET_USDT_MAX_TOTAL_DEPOSIT || '100000') || 100_000_000_000n,
       siriusHotFloatLimitAtomic: isMainnet
-        ? parseDecimalToSiriusAtomic(process.env.SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT || '0') || 0n
+        ? parseMainnetCapOrDefault(process.env.SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT, '0')
         : parseDecimalToSiriusAtomic(process.env.SIRIUS_TESTNET_USDT_HOT_FLOAT_LIMIT || '100000') || 100_000_000_000n,
       minFeeAtomic: 1_000_000n, // $1.00 USDT
       feeBps: 15, // 0.15%
@@ -278,16 +296,16 @@ function getActiveBridgeConfig() {
       minWithdrawFloat: 0.01,
       minWithdrawAtomic: 10_000n,
       maxSingleWithdrawAtomic: isMainnet
-        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_BNB_MAX_SINGLE || '0.25') || 250_000n
+        ? parseMainnetCapOrDefault(process.env.BSC_MAINNET_BNB_MAX_SINGLE, '0.25')
         : 10_000_000n,
       maxDailyWithdrawAtomic: isMainnet
-        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_BNB_MAX_DAILY || '1') || 1_000_000n
+        ? parseMainnetCapOrDefault(process.env.BSC_MAINNET_BNB_MAX_DAILY, '1')
         : 50_000_000n,
       maxTotalDepositAtomic: isMainnet
-        ? parseDecimalToSiriusAtomic(process.env.BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT || '0') || 0n
+        ? parseMainnetCapOrDefault(process.env.BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT, '0')
         : parseDecimalToSiriusAtomic(process.env.BSC_TESTNET_BNB_MAX_TOTAL_DEPOSIT || '500') || 500_000_000n,
       siriusHotFloatLimitAtomic: isMainnet
-        ? parseDecimalToSiriusAtomic(process.env.SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT || '0') || 0n
+        ? parseMainnetCapOrDefault(process.env.SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT, '0')
         : parseDecimalToSiriusAtomic(process.env.SIRIUS_TESTNET_BNB_HOT_FLOAT_LIMIT || '500') || 500_000_000n,
       minFeeAtomic: 2_000n, // 0.002 BNB
       feeBps: 15, // 0.15%
@@ -296,9 +314,20 @@ function getActiveBridgeConfig() {
 
   const mainnetExplicitEnabled = process.env.BSC_MAINNET_BRIDGE_ENABLED === 'true';
   const contractsDeployed = ethers.isAddress(vaultAddress) && ethers.isAddress(factoryAddress);
+  const mainnetCapsValid =
+    tokens.USDT.maxSingleWithdrawAtomic > 0n &&
+    tokens.USDT.maxDailyWithdrawAtomic > 0n &&
+    tokens.BNB.maxSingleWithdrawAtomic > 0n &&
+    tokens.BNB.maxDailyWithdrawAtomic > 0n &&
+    (!String(process.env.BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT ?? '').trim() || tokens.USDT.maxTotalDepositAtomic > 0n) &&
+    (!String(process.env.BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT ?? '').trim() || tokens.BNB.maxTotalDepositAtomic > 0n) &&
+    (!String(process.env.SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT ?? '').trim() || tokens.USDT.siriusHotFloatLimitAtomic > 0n) &&
+    (!String(process.env.SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT ?? '').trim() || tokens.BNB.siriusHotFloatLimitAtomic > 0n);
   const ready = isMainnet
     ? Boolean(
         mainnetExplicitEnabled &&
+          mainnetCapsValid &&
+          threshold >= 2 &&
           contractsDeployed &&
           ethers.isAddress(usdtContract) &&
           bscRpcUrls.length >= 1 &&
@@ -352,7 +381,23 @@ function assertMainnetIsolatedSignersBoot(overrideCfg = null, env = process.env,
     return { ok: true, mode: 'testnet', distinctEndpoints: 0 };
   }
 
-  const requiredThreshold = Math.max(2, Number(cfg.threshold) || 2);
+  // rc-8 (Hunt #17 L-1): Reject invalid/sub-2 BSC_BRIDGE_THRESHOLD explicitly on Mainnet!
+  const rawThresholdEnv = String(env.BSC_BRIDGE_THRESHOLD ?? '').trim();
+  if (rawThresholdEnv) {
+    const parsedEnvThresh = Number(rawThresholdEnv);
+    if (!/^\d+$/.test(rawThresholdEnv) || !Number.isInteger(parsedEnvThresh) || parsedEnvThresh < 2) {
+      throw new Error(
+        `FAIL-CLOSED ON MAINNET: BSC_BRIDGE_THRESHOLD must be an integer >= 2 (got "${rawThresholdEnv}").`
+      );
+    }
+  }
+  const cfgThreshold = Number(cfg.threshold);
+  if (!Number.isInteger(cfgThreshold) || cfgThreshold < 2) {
+    throw new Error(
+      `FAIL-CLOSED ON MAINNET: Bridge quorum threshold must be an integer >= 2 (got ${String(cfg.threshold)}).`
+    );
+  }
+  const requiredThreshold = rawThresholdEnv ? Math.max(cfgThreshold, Number(rawThresholdEnv)) : cfgThreshold;
   const rawEndpoints = String(env.BSC_SIGNER_ENDPOINTS || '')
     .split(',')
     .map((s) => s.trim().replace(/\/+$/, ''))
@@ -441,22 +486,25 @@ function assertMainnetSingleHostCappedBoot(overrideCfg = null, env = process.env
     'SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT',
   ];
   const missingOrInvalid = [];
+  const parsedCaps = {};
   for (const k of requiredCapVars) {
     const raw = String(env[k] || '').trim();
-    const num = Number(raw);
-    if (!raw || !Number.isFinite(num) || num <= 0) {
-      missingOrInvalid.push(k);
+    const parsed = parseStrictCanonicalPositiveSiriusAtomic(raw);
+    if (!parsed.ok) {
+      missingOrInvalid.push(`${k}="${raw || '(unset)'}"`);
+    } else {
+      parsedCaps[k] = parsed.atomic;
     }
   }
   if (missingOrInvalid.length > 0) {
     throw new Error(
-      `FAIL-CLOSED ON MAINNET: BRIDGE_MODE=single_host_capped requires explicit positive caps for: ${missingOrInvalid.join(', ')}`
+      `FAIL-CLOSED ON MAINNET: BRIDGE_MODE=single_host_capped requires explicit positive caps (canonical decimal up to 6 decimals, e.g. "0.25", no leading dot/exponent/comma) for: ${missingOrInvalid.join(', ')}`
     );
   }
-  if (Number(env.BSC_MAINNET_BNB_MAX_SINGLE) > Number(env.BSC_MAINNET_BNB_MAX_DAILY)) {
+  if (parsedCaps.BSC_MAINNET_BNB_MAX_SINGLE > parsedCaps.BSC_MAINNET_BNB_MAX_DAILY) {
     throw new Error('FAIL-CLOSED ON MAINNET: BSC_MAINNET_BNB_MAX_SINGLE cannot exceed BSC_MAINNET_BNB_MAX_DAILY');
   }
-  if (Number(env.BSC_MAINNET_USDT_MAX_SINGLE) > Number(env.BSC_MAINNET_USDT_MAX_DAILY)) {
+  if (parsedCaps.BSC_MAINNET_USDT_MAX_SINGLE > parsedCaps.BSC_MAINNET_USDT_MAX_DAILY) {
     throw new Error('FAIL-CLOSED ON MAINNET: BSC_MAINNET_USDT_MAX_SINGLE cannot exceed BSC_MAINNET_USDT_MAX_DAILY');
   }
 
@@ -596,6 +644,24 @@ function parseDecimalToSiriusAtomic(amountInput) {
   const [intPart, fracPart = ''] = s.split('.');
   const paddedFrac = (fracPart + '000000').slice(0, 6);
   return BigInt(intPart) * 1_000_000n + BigInt(paddedFrac);
+}
+
+/**
+ * Strict canonical decimal parser for Mainnet bridge caps (rc-8 / Hunt #17 M-1).
+ * Accepts ONLY non-empty canonical decimals with at most 6 fractional digits (e.g. "0.25", "100")
+ * that convert to a strictly positive Sirius atomic BigInt (> 0n).
+ * Rejects leading-dot (".25"), scientific notation ("1e0"), commas ("0,5"), and sub-atomic ("0.0000001").
+ */
+function parseStrictCanonicalPositiveSiriusAtomic(amountInput) {
+  const s = String(amountInput ?? '').trim();
+  if (!/^\d+(?:\.\d{1,6})?$/.test(s)) {
+    return { ok: false, atomic: 0n };
+  }
+  const atomic = parseDecimalToSiriusAtomic(s);
+  if (atomic <= 0n) {
+    return { ok: false, atomic: 0n };
+  }
+  return { ok: true, atomic };
 }
 
 function quoteWithdrawal({ token, amount, overrideConfig = null }) {
@@ -906,6 +972,10 @@ async function signWithdrawalQuorum(
   const cfg = overrideConfig || getActiveBridgeConfig();
   if (cfg.isMainnet && !cfg.ready) {
     return { ok: false, code: 'MAINNET_BRIDGE_DISABLED', error: 'BSC Mainnet bridge is not enabled yet.' };
+  }
+  const minReqThresh = cfg.isMainnet ? 2 : 1;
+  if (!Number.isInteger(cfg.threshold) || cfg.threshold < minReqThresh) {
+    return { ok: false, code: 'INVALID_THRESHOLD', error: `Invalid bridge quorum threshold (${String(cfg.threshold)})` };
   }
   if (!ethers.isAddress(cfg.vaultAddress)) {
     return { ok: false, code: 'VAULT_NOT_CONFIGURED', error: 'BSC bridge vaultAddress is not configured' };

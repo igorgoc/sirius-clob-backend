@@ -106,6 +106,9 @@ const mockFetch = async (url, opts = {}) => {
   if (s.includes('/transactions/confirmed/' + forgedHash)) {
     return { ok: false, status: 404 };
   }
+  if (s.includes('/account/' + bridgeAddr)) {
+    return { ok: true, status: 200, json: async () => ({ account: { publicKey: 'CC'.repeat(32) } }) };
+  }
   if (s.includes('bsc-rpc.test')) {
     const body = JSON.parse(opts.body);
     if (body.method === 'eth_blockNumber') {
@@ -584,5 +587,52 @@ function makeSolvencyMockFetch({
   assert.ok(sentAfterTick1 >= 2, 'Tick 1 should send alerts for unverifiable withdrawals + paused');
   await runWatchtowerCycle({ ...env, WATCHTOWER_KV: mockKv10 }, fetch10c);
   assert.strictEqual(tg10c.length, sentAfterTick1, 'Tick 2 with held KV cursor must dedupe already-sent alerts instead of spamming Telegram');
-  console.log('  [PASS] 10. Hunt #12 L-3 & Hunt #15 L-2/L-3 (rc-6): config fail-closed, BSC RPC outage alert, and KV alert deduplication\n');
+  console.log('  [PASS] 10. Hunt #12 L-3 & Hunt #15 L-2/L-3 (rc-6): config fail-closed, BSC RPC outage alert, and KV alert deduplication');
+}
+
+// 11. Hunt #16 I-1 (rc-8): Missing SIRIUS_RPC_URLS fails closed & failed forbidden-sender pubkey resolution marks tick inconclusive (cursor held + alert)
+{
+  const rNoSiriusRpc = await runWatchtowerCycle(
+    { ...env, SIRIUS_RPC_URLS: '' },
+    async (u, o) => {
+      if (String(u).includes('api.telegram.org')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      return mockFetch(u, o);
+    }
+  );
+  assert.strictEqual(rNoSiriusRpc.ok, false);
+  assert.strictEqual(rNoSiriusRpc.error, 'WATCHTOWER_CONFIG_INCOMPLETE');
+  assert.ok(rNoSiriusRpc.missingBindings.includes('SIRIUS_RPC_URLS'));
+
+  // Simulate /account/<forbiddenAddr> throwing 503 on ALL Sirius RPCs while /transactions/confirmed succeeds
+  const kv11 = new Map();
+  const mockKv11 = { get: async (k) => kv11.get(k) ?? null, put: async (k, v) => { kv11.set(k, v); } };
+  let accountFetchCalls11 = 0;
+  const rForbiddenErr = await runWatchtowerCycle(
+    { ...env, WATCHTOWER_KV: mockKv11 },
+    async (u, o) => {
+      const s = String(u);
+      if (s.includes('/account/')) {
+        accountFetchCalls11 += 1;
+        throw new Error('Sirius /account 503 outage');
+      }
+      if (s.includes('api.telegram.org')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      if (s.includes('hc-ping.com')) return { ok: true, status: 200 };
+      return mockFetch(u, o);
+    }
+  );
+  assert.strictEqual(
+    accountFetchCalls11,
+    1,
+    `Failed /account/ resolution must memoize failure within the tick (not retry per withdrawal); saw ${accountFetchCalls11}`
+  );
+  assert.ok(
+    rForbiddenErr.alerts.some((a) => a.type === 'unverifiable_withdrawal' && a.reason === 'FORBIDDEN_BURN_PUBKEY_RESOLUTION_FAILED'),
+    'Failed forbidden-sender pubkey resolution must treat withdrawal as inconclusive instead of accepting best-effort'
+  );
+  assert.strictEqual(
+    kv11.get(`last_verified_block:testnet2:${env.BSC_VAULT_ADDRESS.toLowerCase()}`),
+    '4989',
+    'KV cursor must hold before unverified withdrawal block 4990'
+  );
+  console.log('  [PASS] 11. Hunt #16 I-1 (rc-8): Missing SIRIUS_RPC_URLS fails closed & failed forbidden-sender pubkey resolution holds cursor\n');
 }
