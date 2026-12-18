@@ -21,12 +21,28 @@ umask 077
 
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 if [ -z "${SQLITE_DB:-}" ]; then
-  if [ -f "/opt/sirius-clob/data/sqlite/clob_state.db" ]; then
-    SQLITE_DB="/opt/sirius-clob/data/sqlite/clob_state.db"
-  elif [ -f "/opt/sirius-clob/soak-data/sqlite/clob_state.db" ]; then
-    SQLITE_DB="/opt/sirius-clob/soak-data/sqlite/clob_state.db"
+  # rc-8 (Hunt #17 L-2): Respect SIRIUS_COMPOSE_FILE (and running clob-api container mount if unset)
+  # so a stale data/sqlite/clob_state.db can NEVER shadow a live soak-data/sqlite/clob_state.db!
+  if [ -n "${SIRIUS_COMPOSE_FILE:-}" ]; then
+    if [[ "$SIRIUS_COMPOSE_FILE" == *soak* ]]; then
+      SQLITE_DB="/opt/sirius-clob/soak-data/sqlite/clob_state.db"
+    else
+      SQLITE_DB="/opt/sirius-clob/data/sqlite/clob_state.db"
+    fi
   else
-    SQLITE_DB="/opt/sirius-clob/data/sqlite/clob_state.db"
+    LIVE_DB_MOUNT=""
+    if command -v docker >/dev/null 2>&1; then
+      LIVE_DB_MOUNT="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/cluster"}}{{.Source}}{{end}}{{end}}' "${SIRIUS_API_CONTAINER:-sirius-clob-clob-api-1}" 2>/dev/null || true)"
+    fi
+    if [ -n "$LIVE_DB_MOUNT" ] && [ -f "${LIVE_DB_MOUNT}/clob_state.db" ]; then
+      SQLITE_DB="${LIVE_DB_MOUNT}/clob_state.db"
+    elif [ -f "/opt/sirius-clob/data/sqlite/clob_state.db" ]; then
+      SQLITE_DB="/opt/sirius-clob/data/sqlite/clob_state.db"
+    elif [ -f "/opt/sirius-clob/soak-data/sqlite/clob_state.db" ]; then
+      SQLITE_DB="/opt/sirius-clob/soak-data/sqlite/clob_state.db"
+    else
+      SQLITE_DB="/opt/sirius-clob/data/sqlite/clob_state.db"
+    fi
   fi
 elif [ ! -f "$SQLITE_DB" ] && [[ "$SQLITE_DB" == */clob.db ]]; then
   # Hunt #11 rc-5 deploy compat: pre-rc-5 /etc/cron.d/sirius-backup passed legacy clob.db path;

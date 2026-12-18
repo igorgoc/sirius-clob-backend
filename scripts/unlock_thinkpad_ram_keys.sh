@@ -301,7 +301,17 @@ if [ "$START_COMPOSE" = true ]; then
   chown 1012:1012 "$DATA_ROOT/bsc-signer-2"
   chown 1013:1013 "$DATA_ROOT/bsc-signer-3"
   chown 1004:1004 "$DATA_ROOT/sqlite"
+  # rc-8 (Hunt #16 H-1): Propagate public SIRIUS_VAULT_PUBLIC_KEY from active env file to signer-1..3 if unset in shell
+  if [ -z "${SIRIUS_VAULT_PUBLIC_KEY:-}" ]; then
+    ACTIVE_ENV_FILE="/etc/sirius-clob/api.env"
+    if [[ "$COMPOSE_FILE" == *"soak"* ]]; then
+      ACTIVE_ENV_FILE="/etc/sirius-clob/testnet2-soak.env"
+    fi
+    if [ -r "$ACTIVE_ENV_FILE" ]; then
+      SIRIUS_VAULT_PUBLIC_KEY="$(grep -E '^[[:space:]]*SIRIUS_VAULT_PUBLIC_KEY=' "$ACTIVE_ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d "'\"\r" || true)"
+    fi
+  fi
   echo "Starting bridge stack ($COMPOSE_FILE)..."
-  SIRIUS_SECRETS_DIR="$RAM_DIR" docker compose -f "$COMPOSE_FILE" up -d
+  SIRIUS_SECRETS_DIR="$RAM_DIR" SIRIUS_VAULT_PUBLIC_KEY="${SIRIUS_VAULT_PUBLIC_KEY:-}" docker compose -f "$COMPOSE_FILE" up -d
   echo "[OK] Containers started (restart: no; Docker metadata contains ZERO plaintext keys)."
 fi

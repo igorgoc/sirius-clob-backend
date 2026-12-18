@@ -1598,6 +1598,89 @@ async function main() {
     assert.ok(setupSrc.includes('TRUST_CLOUDFLARE_PROXY=false'), 'setup_server.sh must default TRUST_CLOUDFLARE_PROXY=false');
   });
 
+  await test('Hunt #16 (rc-8): SIRIUS_VAULT_PUBLIC_KEY wired into signer-1..3 compose/scripts + Vault-anchor settlement test + 2-hop <5 XPX fee waiver', async () => {
+    const prodCompose = fs.readFileSync(path.join(__dirname, '../docker-compose.prod.yml'), 'utf8');
+    const soakCompose = fs.readFileSync(path.join(__dirname, '../docker-compose.testnet-2of3-soak.yml'), 'utf8');
+    assert.strictEqual((prodCompose.match(/^\s+SIRIUS_VAULT_PUBLIC_KEY:/gm) || []).length, 3, 'docker-compose.prod.yml must pass SIRIUS_VAULT_PUBLIC_KEY to all 3 signers');
+    assert.strictEqual((soakCompose.match(/^\s+SIRIUS_VAULT_PUBLIC_KEY:/gm) || []).length, 3, 'docker-compose.testnet-2of3-soak.yml must pass SIRIUS_VAULT_PUBLIC_KEY to all 3 signers');
+    const updateSrc = fs.readFileSync(path.join(__dirname, '../scripts/update_sirius.sh'), 'utf8');
+    const unlockSrc = fs.readFileSync(path.join(__dirname, '../scripts/unlock_thinkpad_ram_keys.sh'), 'utf8');
+    assert.ok(updateSrc.includes('resolve_vault_pubkey_for_compose'), 'update_sirius.sh must propagate SIRIUS_VAULT_PUBLIC_KEY');
+    assert.ok(unlockSrc.includes('SIRIUS_VAULT_PUBLIC_KEY='), 'unlock_thinkpad_ram_keys.sh must propagate SIRIUS_VAULT_PUBLIC_KEY');
+    const l1Src = fs.readFileSync(path.join(__dirname, '../dashboard/native_l1_exchange.js'), 'utf8');
+    assert.ok(l1Src.includes('hop1XpxReceived >= 5n * ONE_XPX_ATOMIC'), '2-hop UI fee must apply >= 5 XPX waiver matching 1-hop & FE');
+
+    // Functional check: Vault-anchor inner leg fails closed when SIRIUS_VAULT_PUBLIC_KEY is unset and passes when set!
+    const vmServer = require('../executor/grpc_vm_server');
+    const {
+      Account, AggregateTransaction, ModifyMultisigAccountTransaction,
+      MultisigCosignatoryModification, MultisigCosignatoryModificationType,
+      TransferTransaction, Deadline, Mosaic, MosaicId, UInt64, PlainMessage,
+    } = require('tsjs-xpx-chain-sdk');
+    const netType = 168;
+    const genHash = '56D112C98F7A7E34D1AEDC4BD01BC06CA2276DD546A93E36690B785E82439CA9';
+    const xpxHex = '13BFC518E40549D7';
+    const usdtHex = '4430AEFEF7E15D0C';
+    const clusterAcc = Account.generateNewAccount(netType);
+    const vaultAcc = Account.generateNewAccount(netType);
+    const feeCollector = Account.generateNewAccount(netType);
+    const mkOwner = Account.generateNewAccount(netType);
+    const mkTrade = Account.generateNewAccount(netType);
+    const tkOwner = Account.generateNewAccount(netType);
+    const tkTrade = Account.generateNewAccount(netType);
+    const activatePair = async (owner, trade) => {
+      const mod = ModifyMultisigAccountTransaction.create(
+        Deadline.create(), 1, 1,
+        [new MultisigCosignatoryModification(MultisigCosignatoryModificationType.Add, clusterAcc.publicAccount)],
+        netType
+      );
+      const anc = TransferTransaction.create(Deadline.create(), trade.address, [], PlainMessage.create(`SiriusCLOB:ACTIVATE_BFT:${owner.publicKey}`), netType);
+      const a = AggregateTransaction.createCompleteV1(Deadline.create(), [mod.toAggregateV1(trade.publicAccount), anc.toAggregateV1(owner.publicAccount)], netType, [], UInt64.fromUint(250000));
+      const s = owner.sign(a, genHash);
+      await vmServer.verifyAndCosignOnNode('node1', {
+        action: 'ACTIVATE_TRADING_ACCOUNT',
+        aggregate_payload_hex: s.payload,
+        generation_hash: genHash,
+        caller_public_key: owner.publicKey,
+        trading_account_public_key: trade.publicKey,
+        validator_cluster_public_key: clusterAcc.publicKey,
+        metadata_json: JSON.stringify({}),
+      });
+    };
+    await activatePair(mkOwner, mkTrade);
+    await activatePair(tkOwner, tkTrade);
+    const now = Date.now();
+    const mkNonce = now * 1000 + 31;
+    const tkNonce = now * 1000 + 41;
+    const exp = now + 120_000;
+    const mkCtx = { pair: 'XPX/USDT', side: 'sell', type: 'Limit', price: '0.000100', amount: '10', nonce: mkNonce, expiry: exp, signature: mkOwner.signData(`${netType}:SiriusCLOB-v1:ORDER:XPX/USDT:sell:Limit:0.000100:10:${mkNonce}:${exp}`), publicKey: mkOwner.publicKey.toLowerCase() };
+    const tkCtx = { pair: 'XPX/USDT', side: 'buy', type: 'Limit', price: '0.000100', amount: '4', nonce: tkNonce, expiry: exp, signature: tkOwner.signData(`${netType}:SiriusCLOB-v1:ORDER:XPX/USDT:buy:Limit:0.000100:4:${tkNonce}:${exp}`), publicKey: tkOwner.publicKey.toLowerCase() };
+    const t1 = TransferTransaction.create(Deadline.create(), tkTrade.address, [new Mosaic(new MosaicId(xpxHex), UInt64.fromUint(4_000_000))], PlainMessage.create('CLOB_P2P_SETTLE:R8'), netType).toAggregateV1(mkTrade.publicAccount);
+    const t2 = TransferTransaction.create(Deadline.create(), mkTrade.address, [new Mosaic(new MosaicId(usdtHex), UInt64.fromUint(400))], PlainMessage.create('CLOB_P2P_SETTLE:R8'), netType).toAggregateV1(tkTrade.publicAccount);
+    const vAnc = TransferTransaction.create(Deadline.create(), feeCollector.address, [new Mosaic(new MosaicId(xpxHex), UInt64.fromUint(1))], PlainMessage.create('CLOB_P2P_SPONSOR:R8'), netType).toAggregateV1(vaultAcc.publicAccount);
+    const agg = AggregateTransaction.createCompleteV1(Deadline.create(), [t1, t2, vAnc], netType, [], UInt64.fromUint(250000));
+    const signedAgg = vaultAcc.sign(agg, genHash);
+    const metaJson = JSON.stringify({
+      allowedSigners: [mkTrade.publicKey.toUpperCase(), tkTrade.publicKey.toUpperCase(), vaultAcc.publicKey.toUpperCase()],
+      participantTradingMap: { [mkTrade.publicKey.toUpperCase()]: mkOwner.publicKey.toUpperCase(), [tkTrade.publicKey.toUpperCase()]: tkOwner.publicKey.toUpperCase() },
+      orderContext: { ...tkCtx, participantContexts: { [mkOwner.publicKey.toLowerCase()]: mkCtx, [tkOwner.publicKey.toLowerCase()]: tkCtx } },
+    });
+    const prevVaultPub = process.env.SIRIUS_VAULT_PUBLIC_KEY;
+    try {
+      delete process.env.SIRIUS_VAULT_PUBLIC_KEY;
+      await assert.rejects(
+        () => vmServer.verifyAndCosignOnNode('node1', { action: 'SETTLEMENT', aggregate_payload_hex: signedAgg.payload, generation_hash: genHash, caller_public_key: tkOwner.publicKey, trading_account_public_key: tkTrade.publicKey, metadata_json: metaJson }),
+        /missing signed participantContext/
+      );
+      process.env.SIRIUS_VAULT_PUBLIC_KEY = vaultAcc.publicKey;
+      const okRes = await vmServer.verifyAndCosignOnNode('node1', { action: 'SETTLEMENT', aggregate_payload_hex: signedAgg.payload, generation_hash: genHash, caller_public_key: tkOwner.publicKey, trading_account_public_key: tkTrade.publicKey, metadata_json: metaJson });
+      assert.strictEqual(okRes.approved, true, 'Vault-anchor settlement must succeed when SIRIUS_VAULT_PUBLIC_KEY is configured');
+    } finally {
+      if (prevVaultPub === undefined) delete process.env.SIRIUS_VAULT_PUBLIC_KEY;
+      else process.env.SIRIUS_VAULT_PUBLIC_KEY = prevVaultPub;
+    }
+  });
+
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
 
   if (failed > 0 || process.exitCode) {

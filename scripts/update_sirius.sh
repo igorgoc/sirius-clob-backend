@@ -265,6 +265,19 @@ backup_sqlite_before_restart() {
   fi
 }
 
+resolve_vault_pubkey_for_compose() {
+  # rc-8 (Hunt #16 H-1): Propagate public SIRIUS_VAULT_PUBLIC_KEY from active env file to signer-1..3 if unset in shell
+  if [ -z "${SIRIUS_VAULT_PUBLIC_KEY:-}" ]; then
+    local env_file="/etc/sirius-clob/api.env"
+    if [[ "$COMPOSE_FILE" == *soak* ]]; then
+      env_file="/etc/sirius-clob/testnet2-soak.env"
+    fi
+    if [ -r "$env_file" ]; then
+      SIRIUS_VAULT_PUBLIC_KEY="$(grep -E '^[[:space:]]*SIRIUS_VAULT_PUBLIC_KEY=' "$env_file" | tail -n 1 | cut -d= -f2- | tr -d "'\"\r" || true)"
+    fi
+  fi
+}
+
 ensure_signer_data_dirs() {
   # Hunt #11 M-8: Ensure isolated bsc-signer-1..3 bind dirs exist with UIDs 1011..1013 so SQLite never hits SQLITE_CANTOPEN
   local data_root="$REPO_DIR/data"
@@ -341,7 +354,8 @@ if [ "$MODE" = "rollback" ]; then
   backup_sqlite_before_restart
   ensure_signer_data_dirs
   docker tag "$ROLLBACK_IMAGE" "$IMAGE_NAME"
-  SIRIUS_SECRETS_DIR="$RAM_DIR" docker compose -f "$COMPOSE_FILE" up -d --force-recreate
+  resolve_vault_pubkey_for_compose
+  SIRIUS_SECRETS_DIR="$RAM_DIR" SIRIUS_VAULT_PUBLIC_KEY="${SIRIUS_VAULT_PUBLIC_KEY:-}" docker compose -f "$COMPOSE_FILE" up -d --force-recreate
   verify_post_start
   echo "[OK] Rollback complete."
   exit 0
@@ -394,7 +408,8 @@ echo "=== 4. Pre-restart transfer check, SQLite snapshot & Recreating Compose st
 check_in_flight_transfers_before_restart
 backup_sqlite_before_restart
 ensure_signer_data_dirs
-SIRIUS_SECRETS_DIR="$RAM_DIR" docker compose -f "$COMPOSE_FILE" up -d --force-recreate
+resolve_vault_pubkey_for_compose
+SIRIUS_SECRETS_DIR="$RAM_DIR" SIRIUS_VAULT_PUBLIC_KEY="${SIRIUS_VAULT_PUBLIC_KEY:-}" docker compose -f "$COMPOSE_FILE" up -d --force-recreate
 
 verify_post_start
 echo ""

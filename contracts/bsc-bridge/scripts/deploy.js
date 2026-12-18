@@ -76,10 +76,10 @@ async function main() {
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
-  // Mainnet launch config: 2-of-3 when 3 validators are provided (matching bsc-signer-1..3),
-  // or 3-of-5 when >= 5 validators are provided (never silently defaulting 3 validators to 3-of-3!).
+  // Mainnet launch config: strict majority Math.floor(N/2)+1 (3->2, 4->3, 5->3, 7->4)
+  // so 3 validators default to 2-of-3 and 4 validators never silently default to 2-of-4 (Hunt #16 I-2).
   const defaultThreshold = isMainnet
-    ? (rawValidators.length >= 5 ? 3 : 2)
+    ? Math.max(2, Math.floor(rawValidators.length / 2) + 1)
     : (rawValidators.length <= 1 ? 1 : Math.min(2, rawValidators.length));
   const threshold = Number(process.env.BSC_BRIDGE_THRESHOLD || defaultThreshold);
 
