@@ -587,6 +587,28 @@ function makeSolvencyMockFetch({
   assert.ok(sentAfterTick1 >= 2, 'Tick 1 should send alerts for unverifiable withdrawals + paused');
   await runWatchtowerCycle({ ...env, WATCHTOWER_KV: mockKv10 }, fetch10c);
   assert.strictEqual(tg10c.length, sentAfterTick1, 'Tick 2 with held KV cursor must dedupe already-sent alerts instead of spamming Telegram');
+
+  // Verify bsc_scan_error (e.g. HTTP 429) also obeys KV 1h cooldown instead of spamming every 10 minutes
+  const kv10d = new Map();
+  const mockKv10d = { get: async (k) => kv10d.get(k) ?? null, put: async (k, v) => { kv10d.set(k, v); } };
+  const tg10d = [];
+  const fetch10d = async (u, o) => {
+    const s = String(u);
+    if (s.includes('/api/clob/health')) return { ok: true, status: 200, json: async () => ({ ok: true, network: 'testnet2' }) };
+    if (s.includes('api.telegram.org')) {
+      tg10d.push(JSON.parse(o.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (s.includes('bsc-rpc.test')) return { ok: false, status: 429, json: async () => ({}) };
+    return mockFetch(u, o);
+  };
+  const r429a = await runWatchtowerCycle({ ...env, WATCHTOWER_KV: mockKv10d }, fetch10d);
+  assert.strictEqual(r429a.heartbeatOk, false);
+  const sentAfter429 = tg10d.length;
+  assert.strictEqual(sentAfter429, 1, 'First HTTP 429 scan error should alert Telegram once');
+  const r429b = await runWatchtowerCycle({ ...env, WATCHTOWER_KV: mockKv10d }, fetch10d);
+  assert.strictEqual(r429b.heartbeatOk, false, 'Repeated HTTP 429 must still suppress heartbeat');
+  assert.strictEqual(tg10d.length, sentAfter429, 'Repeated HTTP 429 inside 1h cooldown must NOT re-spam Telegram');
   console.log('  [PASS] 10. Hunt #12 L-3 & Hunt #15 L-2/L-3 (rc-6): config fail-closed, BSC RPC outage alert, and KV alert deduplication');
 }
 

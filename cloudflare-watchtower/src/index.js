@@ -802,11 +802,14 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     }
     } catch (scanErr) {
       // Hunt #12 / Hunt #13 Info: Never crash silently on BSC RPC outage — alert Telegram and suppress heartbeat!
+      // Pass a KV dedupeKey so repeated CRITICAL scan errors (e.g. public RPC HTTP 429) alert at most once/hour
+      // instead of spamming every 10-minute cron tick, while still suppressing the dead-man's-switch heartbeat.
       scanOk = false;
+      const errSlug = String(scanErr?.message || 'unknown').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 32) || 'unknown';
       const title = `CRITICAL: WATCHTOWER BSC RPC SCAN FAILED (${network})`;
       const body = `Watchtower could not scan BSC Vault/Timelock logs on ${network}: ${scanErr.message}`;
       alerts.push({ type: 'bsc_scan_error', title, body });
-      await trackTelegram(title, body);
+      await trackTelegram(title, body, `bsc_scan_error:${errSlug}`);
     }
   }
 
