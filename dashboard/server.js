@@ -69,12 +69,12 @@ function getOrInitAdminKey() {
   }
 }
 
-// Log admin key status at startup (without leaking full key if configured via env)
-const initialAdminKey = getOrInitAdminKey();
+// Log admin key status at startup (rc-9 L-3: never write key material fragments to stdout/logs)
+getOrInitAdminKey();
 if (process.env.CLOB_ADMIN_KEY) {
   console.log('[SECURITY] CLOB Admin Key initialized from environment variable CLOB_ADMIN_KEY');
 } else {
-  console.log(`[SECURITY] CLOB Admin Key initialized: ${initialAdminKey.slice(0, 8)}...${initialAdminKey.slice(-6)} (Saved to cluster/admin_secret.key)`);
+  console.log('[SECURITY] CLOB Admin Key initialized from cluster/admin_secret.key');
 }
 
 function verifyAdminAuth(req, body = null, expectedAction = null) {
@@ -636,7 +636,15 @@ const server = http.createServer((req, res) => {
     pathname.startsWith('/api/logs') ||
     pathname.startsWith('/api/action');
   if (!isAdminRoute) {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    if (process.env.CLOB_CORS_ALLOWED_ORIGINS) {
+      const allowedPublic = process.env.CLOB_CORS_ALLOWED_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean);
+      if (req.headers.origin && allowedPublic.includes(req.headers.origin)) {
+        res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
+        res.setHeader('Vary', 'Origin');
+      }
+    } else {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    }
   } else if (process.env.ALLOWED_ADMIN_ORIGINS && req.headers.origin) {
     const allowed = process.env.ALLOWED_ADMIN_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean);
     if (allowed.includes(req.headers.origin)) {
@@ -2091,8 +2099,13 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // SiriusCLOB DEX Endpoint: Inspect Pending Batch Settlements
+  // SiriusCLOB DEX Endpoint: Inspect Pending Batch Settlements (rc-9 M-4: telemetry-gated)
   if ((pathname === '/api/clob/batch/pending' || pathname === '/api/clob/batch/status') && req.method === 'GET') {
+    if (!isTelemetryAllowed(req)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Forbidden: telemetry authorization required' }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       ok: true,
@@ -3147,6 +3160,11 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === '/api/swap/history' || pathname === '/api/swap/bsc/history') {
+    if (!isTelemetryAllowed(req)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Forbidden: telemetry authorization required' }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(swapApi.getSwapHistory()));
     return;
@@ -3414,7 +3432,13 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === '/api/bridge/transfers' && req.method === 'GET') {
-    const address = parsedUrl.searchParams.get('address') || null;
+    const rawAddr = String(parsedUrl.searchParams.get('address') || '').trim();
+    const address = rawAddr || null;
+    if (!address && !isTelemetryAllowed(req)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Query parameter "address" is required for public transfer queries' }));
+      return;
+    }
     const direction = parsedUrl.searchParams.get('direction') || null;
     const rawLimit = parseInt(parsedUrl.searchParams.get('limit') || '50', 10);
     const limit = Math.min(200, Math.max(1, Number.isFinite(rawLimit) ? rawLimit : 50));

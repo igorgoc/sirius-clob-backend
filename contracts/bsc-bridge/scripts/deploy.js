@@ -2,6 +2,23 @@ const fs = require("fs");
 const path = require("path");
 const { ethers, network } = require("hardhat");
 
+// rc-9 (Hunt #18 I-1): Match runtime clob-api strict canonical decimal cap parser (no ".25", "1e0", commas, or >6 decimals)
+function parseStrictCanonicalPositiveEther(rawVal, envName, defaultStr = null) {
+  const raw = rawVal !== undefined && rawVal !== null && String(rawVal) !== "" ? String(rawVal) : defaultStr;
+  if (raw === null) return 0n;
+  const trimmed = String(raw).trim();
+  if (!/^(0|[1-9]\d*)(\.\d{1,6})?$/.test(trimmed)) {
+    throw new Error(
+      `FAIL-CLOSED: ${envName}="${raw}" is not a canonical positive decimal (up to 6 decimals, e.g. "0.25", no leading dot/exponent/comma)`
+    );
+  }
+  const wei = ethers.parseEther(trimmed);
+  if (wei <= 0n) {
+    throw new Error(`FAIL-CLOSED: ${envName}="${raw}" must be > 0`);
+  }
+  return wei;
+}
+
 const NETWORK_DEFAULTS = {
   bscTestnet: {
     chainId: 97,
@@ -11,7 +28,7 @@ const NETWORK_DEFAULTS = {
       minDepositWei: ethers.parseEther("0.01"),
       maxSingleWithdrawWei: ethers.parseEther("10"),
       maxDailyWithdrawWei: ethers.parseEther("50"),
-      maxTotalDepositWei: ethers.parseEther(process.env.BSC_TESTNET_BNB_MAX_TOTAL_DEPOSIT || "500"),
+      maxTotalDepositWei: parseStrictCanonicalPositiveEther(process.env.BSC_TESTNET_BNB_MAX_TOTAL_DEPOSIT, "BSC_TESTNET_BNB_MAX_TOTAL_DEPOSIT", "500"),
       minFeeWei: ethers.parseEther("0.002"),
       feeBps: 15, // 0.15%
     },
@@ -19,7 +36,7 @@ const NETWORK_DEFAULTS = {
       minDepositWei: ethers.parseEther("10"),
       maxSingleWithdrawWei: ethers.parseEther("1000"),
       maxDailyWithdrawWei: ethers.parseEther("5000"),
-      maxTotalDepositWei: ethers.parseEther(process.env.BSC_TESTNET_USDT_MAX_TOTAL_DEPOSIT || "100000"),
+      maxTotalDepositWei: parseStrictCanonicalPositiveEther(process.env.BSC_TESTNET_USDT_MAX_TOTAL_DEPOSIT, "BSC_TESTNET_USDT_MAX_TOTAL_DEPOSIT", "100000"),
       minFeeWei: ethers.parseEther("1"),
       feeBps: 15, // 0.15%
     },
@@ -32,21 +49,17 @@ const NETWORK_DEFAULTS = {
     // only after sustained production monitoring and Proof-of-Reserves stability.
     bnb: {
       minDepositWei: ethers.parseEther("0.01"),
-      maxSingleWithdrawWei: ethers.parseEther(process.env.BSC_MAINNET_BNB_MAX_SINGLE || "0.25"),
-      maxDailyWithdrawWei: ethers.parseEther(process.env.BSC_MAINNET_BNB_MAX_DAILY || "1"),
-      maxTotalDepositWei: process.env.BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT
-        ? ethers.parseEther(process.env.BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT)
-        : 0n,
+      maxSingleWithdrawWei: parseStrictCanonicalPositiveEther(process.env.BSC_MAINNET_BNB_MAX_SINGLE, "BSC_MAINNET_BNB_MAX_SINGLE", "0.25"),
+      maxDailyWithdrawWei: parseStrictCanonicalPositiveEther(process.env.BSC_MAINNET_BNB_MAX_DAILY, "BSC_MAINNET_BNB_MAX_DAILY", "1"),
+      maxTotalDepositWei: parseStrictCanonicalPositiveEther(process.env.BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT, "BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT", null),
       minFeeWei: ethers.parseEther("0.002"),
       feeBps: 15,
     },
     usdt: {
       minDepositWei: ethers.parseEther("10"),
-      maxSingleWithdrawWei: ethers.parseEther(process.env.BSC_MAINNET_USDT_MAX_SINGLE || "100"),
-      maxDailyWithdrawWei: ethers.parseEther(process.env.BSC_MAINNET_USDT_MAX_DAILY || "500"),
-      maxTotalDepositWei: process.env.BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT
-        ? ethers.parseEther(process.env.BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT)
-        : 0n,
+      maxSingleWithdrawWei: parseStrictCanonicalPositiveEther(process.env.BSC_MAINNET_USDT_MAX_SINGLE, "BSC_MAINNET_USDT_MAX_SINGLE", "100"),
+      maxDailyWithdrawWei: parseStrictCanonicalPositiveEther(process.env.BSC_MAINNET_USDT_MAX_DAILY, "BSC_MAINNET_USDT_MAX_DAILY", "500"),
+      maxTotalDepositWei: parseStrictCanonicalPositiveEther(process.env.BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT, "BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT", null),
       minFeeWei: ethers.parseEther("1"),
       feeBps: 15,
     },

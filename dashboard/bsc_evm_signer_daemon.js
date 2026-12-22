@@ -137,7 +137,11 @@ async function defaultFetchSiriusTxAndHeight(rpcUrlsInput, cleanHash, { minAgree
     }
   }
 
-  const requiredAgreement = Math.max(1, Math.min(urls.length, Math.floor(Number(minAgreement) || 1)));
+  const parsedMinAgreement = Number(minAgreement);
+  if (!Number.isInteger(parsedMinAgreement) || parsedMinAgreement < 1) {
+    throw new Error(`FAIL-CLOSED: Invalid Sirius signer minAgreement (${String(minAgreement)})`);
+  }
+  const requiredAgreement = Math.min(urls.length, parsedMinAgreement);
   const results = await Promise.all(
     urls.map(async (base) => {
       try {
@@ -291,12 +295,59 @@ function createBscEvmSignerServer(options = {}) {
       );
     }
   }
-  const minRpcAgreement =
-    options.minRpcAgreement !== undefined
-      ? Math.max(1, Number(options.minRpcAgreement))
-      : process.env.SIRIUS_SIGNER_MIN_RPC_AGREEMENT
-        ? Math.max(1, Number(process.env.SIRIUS_SIGNER_MIN_RPC_AGREEMENT))
-        : (cfg.isMainnet ? 2 : 1);
+  // rc-9 (Hunt #19 L-1 / Review M-1): Strictly validate SIRIUS_SIGNER_MIN_RPC_AGREEMENT at startup!
+  // Never coerce typos ("abc", "2x"), whitespace, or "0" down to 1 via Number(...) || 1.
+  const minAllowedAgreement = cfg.isMainnet ? Math.min(2, Math.max(2, distinctRpcUrls.length)) : 1;
+  let minRpcAgreement;
+  if (options.minRpcAgreement !== undefined) {
+    const optParsed = bridgeQuorum.parseStrictCanonicalPositiveInt(String(options.minRpcAgreement));
+    if (!optParsed.ok || !optParsed.present || (cfg.isMainnet && optParsed.value < 2)) {
+      throw new Error(
+        `[${nodeName}] FAIL-CLOSED: Invalid options.minRpcAgreement (${JSON.stringify(options.minRpcAgreement)}; Mainnet requires integer >= 2)`
+      );
+    }
+    minRpcAgreement = optParsed.value;
+  } else {
+    const rawAgreeEnv = process.env.SIRIUS_SIGNER_MIN_RPC_AGREEMENT;
+    const envParsed = bridgeQuorum.parseStrictCanonicalPositiveInt(rawAgreeEnv);
+    if (!envParsed.ok) {
+      throw new Error(
+        `[${nodeName}] FAIL-CLOSED: Invalid SIRIUS_SIGNER_MIN_RPC_AGREEMENT (${JSON.stringify(rawAgreeEnv)}; expected canonical positive integer)`
+      );
+    }
+    if (envParsed.present) {
+      if (cfg.isMainnet && envParsed.value < 2) {
+        throw new Error(
+          `[${nodeName}] FAIL-CLOSED: Mainnet SIRIUS_SIGNER_MIN_RPC_AGREEMENT must be >= 2 (got ${envParsed.value})`
+        );
+      }
+      minRpcAgreement = envParsed.value;
+    } else {
+      minRpcAgreement = cfg.isMainnet ? 2 : 1;
+    }
+  }
+  if (!options.fetchSiriusTxAndHeight && minRpcAgreement > distinctRpcUrls.length) {
+    throw new Error(
+      `[${nodeName}] FAIL-CLOSED: SIRIUS_SIGNER_MIN_RPC_AGREEMENT (${minRpcAgreement}) exceeds distinct configured RPC count (${distinctRpcUrls.length})`
+    );
+  }
+
+  // rc-9 (Hunt #18 M-1 / Review M-2): Strictly validate minSiriusConfirmations at signer startup too!
+  const minAllowedSiriusConf = cfg.isMainnet ? 2 : 1;
+  const siriusConfEnvParsed = bridgeQuorum.parseStrictCanonicalPositiveInt(process.env.SIRIUS_BRIDGE_MIN_CONFIRMATIONS);
+  if (
+    !siriusConfEnvParsed.ok ||
+    (siriusConfEnvParsed.present && siriusConfEnvParsed.value < minAllowedSiriusConf) ||
+    cfg.siriusConfirmationsValid === false ||
+    !Number.isInteger(cfg.minSiriusConfirmations) ||
+    cfg.minSiriusConfirmations < minAllowedSiriusConf ||
+    cfg.minSiriusConfirmations >= Number.MAX_SAFE_INTEGER
+  ) {
+    throw new Error(
+      `[${nodeName}] FAIL-CLOSED: Invalid SIRIUS_BRIDGE_MIN_CONFIRMATIONS (${JSON.stringify(process.env.SIRIUS_BRIDGE_MIN_CONFIRMATIONS)}; resolved=${String(cfg.minSiriusConfirmations)}, min=${minAllowedSiriusConf})`
+    );
+  }
+  void minAllowedAgreement;
 
   const fetchSiriusTxAndHeight =
     options.fetchSiriusTxAndHeight ||
@@ -469,15 +520,21 @@ function createBscEvmSignerServer(options = {}) {
 
     const txHeight = Number(uint64PairToBigInt(txWrap.meta.height));
     const confirmations = txHeight > 0 && chainHeight >= txHeight ? chainHeight - txHeight + 1 : 0;
-    if (txHeight <= 0 || confirmations < cfg.minSiriusConfirmations) {
+    const minReqSiriusConf =
+      Number.isInteger(cfg.minSiriusConfirmations) &&
+      cfg.minSiriusConfirmations >= (cfg.isMainnet ? 2 : 1) &&
+      cfg.minSiriusConfirmations < Number.MAX_SAFE_INTEGER
+        ? cfg.minSiriusConfirmations
+        : Number.MAX_SAFE_INTEGER;
+    if (!(txHeight > 0) || !(confirmations >= minReqSiriusConf)) {
       return {
         statusCode: 409,
         body: {
           ok: false,
           code: 'PENDING_FINALITY',
-          error: `Burn has ${confirmations}/${cfg.minSiriusConfirmations} Sirius confirmations`,
+          error: `Burn has ${confirmations}/${minReqSiriusConf} Sirius confirmations`,
           confirmations,
-          requiredConfirmations: cfg.minSiriusConfirmations,
+          requiredConfirmations: minReqSiriusConf,
         },
       };
     }

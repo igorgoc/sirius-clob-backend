@@ -740,7 +740,7 @@ function createTempDb() {
             BSC_MAINNET_VAULT_ADDRESS: '0x1111111111111111111111111111111111111111',
             BSC_MAINNET_FACTORY_ADDRESS: '0x2222222222222222222222222222222222222222',
             BSC_MAINNET_USDT_CONTRACT: '0x55d398326f99059fF775485246999027B3197955',
-            BSC_MAINNET_RPC_URLS: 'https://bsc-dataseed.binance.org',
+            BSC_MAINNET_RPC_URLS: 'https://bsc-dataseed.binance.org,https://bsc-rpc.publicnode.com',
             SIRIUS_MAINNET_BRIDGE_ADDRESS: 'XAEKLE3WB6XJLFW75JGJJ7Y3DVQWCWX775NQNWPP',
             ...extraEnv,
           },
@@ -3474,9 +3474,19 @@ function createTempDb() {
   await test('39. rc-7 Day-0 Mainnet & Ops Hardening: asymmetric Mainnet boot blocked, relayer gates Mainnet on ready, WAL-safe setpriv backup & expanded disk key audit', async () => {
     const quorum = require('../dashboard/bsc_bridge_quorum');
     const relayer = require('../dashboard/bridge_relayer');
-    const deployedMainnetCfg = { isMainnet: true, networkEnv: 'mainnet', threshold: 2, contractsDeployed: true, ready: false };
+    const deployedMainnetCfg = {
+      isMainnet: true,
+      networkEnv: 'mainnet',
+      threshold: 2,
+      contractsDeployed: true,
+      ready: false,
+      minBscConfirmations: 20,
+      minSiriusConfirmations: 4,
+      bscRpcUrls: ['https://bsc-dataseed.binance.org', 'https://bsc-rpc.publicnode.com'],
+    };
     const fullMainnetEnv = {
       BRIDGE_MODE: 'single_host_capped',
+      BSC_MAINNET_RPC_URLS: 'https://bsc-dataseed.binance.org,https://bsc-rpc.publicnode.com',
       BSC_MAINNET_BNB_MAX_SINGLE: '0.25',
       BSC_MAINNET_USDT_MAX_SINGLE: '100',
       BSC_MAINNET_BNB_MAX_DAILY: '1',
@@ -3526,7 +3536,7 @@ function createTempDb() {
       BSC_BRIDGE_THRESHOLD: '2',
       BSC_MAINNET_VAULT_ADDRESS: '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3',
       BSC_MAINNET_FACTORY_ADDRESS: '0xE71D982122d597842aA8Bee924de26250DbA8132',
-      BSC_MAINNET_RPC_URLS: 'https://bsc-dataseed.binance.org',
+      BSC_MAINNET_RPC_URLS: 'https://bsc-dataseed.binance.org,https://bsc-rpc.publicnode.com',
       SIRIUS_USDT_MOSAIC_ID: 'AAAAAAAAAAAAAAAA',
       SIRIUS_BNB_MOSAIC_ID: 'BBBBBBBBBBBBBBBB',
       SIRIUS_MAINNET_BRIDGE_ADDRESS: 'XC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV',
@@ -3583,6 +3593,221 @@ function createTempDb() {
     assert.ok(setupSrc.includes('Refusing wildcard SSH IP'), 'setup_server.sh must reject wildcard OPERATOR_IP');
     const deploySrc = fs.readFileSync(path.join(__dirname, '../contracts/bsc-bridge/scripts/deploy.js'), 'utf8');
     assert.ok(deploySrc.includes('Math.floor(rawValidators.length / 2) + 1'), 'deploy.js must use strict majority threshold default on Mainnet');
+    assert.ok(deploySrc.includes('parseStrictCanonicalPositiveEther'), 'deploy.js must use strict canonical decimal cap parser matching runtime');
+  });
+
+  await test('41. rc-9 (Hunt #18/#19 & Review H-1/H-2/M-1..M-5/L-3): Multi-RPC Mainnet deposits, strict confirmations & signer agreement, 3-miss watchtower streak & hygiene', async () => {
+    const quorum = require('../dashboard/bsc_bridge_quorum');
+    const daemon = require('../dashboard/bsc_evm_signer_daemon');
+    const relayer = require('../dashboard/bridge_relayer');
+    const watchtower = require('../dashboard/bridge_watchtower');
+    const bridgeAlerts = require('../dashboard/bridge_alerts');
+
+    const savedKeys = [
+      'SIRIUS_NETWORK', 'BRIDGE_MODE', 'BSC_MAINNET_BRIDGE_ENABLED', 'BSC_BRIDGE_THRESHOLD',
+      'BSC_MAINNET_VAULT_ADDRESS', 'BSC_MAINNET_FACTORY_ADDRESS', 'BSC_MAINNET_RPC_URLS',
+      'SIRIUS_USDT_MOSAIC_ID', 'SIRIUS_BNB_MOSAIC_ID', 'SIRIUS_MAINNET_BRIDGE_ADDRESS',
+      'SIRIUS_MAINNET_HOT_FLOAT_ADDRESS', 'SIRIUS_MAINNET_COLD_ISSUER_ADDRESS',
+      'BSC_MAINNET_BNB_MAX_SINGLE', 'BSC_MAINNET_BNB_MAX_DAILY', 'BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT',
+      'SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT', 'BSC_MAINNET_USDT_MAX_SINGLE', 'BSC_MAINNET_USDT_MAX_DAILY',
+      'BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT', 'SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT', 'BSC_SIGNER_ENDPOINTS',
+      'BSC_BRIDGE_MIN_CONFIRMATIONS', 'SIRIUS_BRIDGE_MIN_CONFIRMATIONS', 'SIRIUS_SIGNER_MIN_RPC_AGREEMENT',
+      'SIRIUS_SIGNER_RPC_URLS',
+    ];
+    const savedEnv = Object.fromEntries(savedKeys.map((k) => [k, process.env[k]]));
+    const baseMainnet = {
+      SIRIUS_NETWORK: 'mainnet',
+      BRIDGE_MODE: 'single_host_capped',
+      BSC_MAINNET_BRIDGE_ENABLED: 'true',
+      BSC_BRIDGE_THRESHOLD: '2',
+      BSC_MAINNET_VAULT_ADDRESS: '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3',
+      BSC_MAINNET_FACTORY_ADDRESS: '0xE71D982122d597842aA8Bee924de26250DbA8132',
+      BSC_MAINNET_RPC_URLS: 'https://bsc-dataseed.binance.org,https://bsc-rpc.publicnode.com',
+      SIRIUS_USDT_MOSAIC_ID: 'AAAAAAAAAAAAAAAA',
+      SIRIUS_BNB_MOSAIC_ID: 'BBBBBBBBBBBBBBBB',
+      SIRIUS_MAINNET_BRIDGE_ADDRESS: 'XC4BBFQOAJNFV6BGQPRAXSPIT62FFSMXQ2YPRBAY',
+      SIRIUS_MAINNET_HOT_FLOAT_ADDRESS: 'XC4BBFQOAJNFV6BGQPRAXSPIT62FFSMXQ2YPRBAY',
+      SIRIUS_MAINNET_COLD_ISSUER_ADDRESS: 'XC4BBFQOAJNFV6BGQPRAXSPIT62FFSMXQ2YPRBAY',
+      BSC_MAINNET_BNB_MAX_SINGLE: '0.25',
+      BSC_MAINNET_BNB_MAX_DAILY: '1',
+      BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT: '5',
+      SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT: '2',
+      BSC_MAINNET_USDT_MAX_SINGLE: '100',
+      BSC_MAINNET_USDT_MAX_DAILY: '500',
+      BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT: '2500',
+      SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT: '1000',
+      BSC_SIGNER_ENDPOINTS: 'http://bsc-signer-1:7001,http://bsc-signer-2:7002',
+      SIRIUS_SIGNER_RPC_URLS: 'https://arcturus.xpxsirius.io,https://aldebaran.xpxsirius.io,https://betelgeuse.xpxsirius.io',
+    };
+    const tmpDbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc9-test-'));
+    try {
+      // 1. H-1: Plaintext http:// or single BSC RPC fails closed on Mainnet
+      for (const badRpc of ['http://rpc.attacker.example', 'https://bsc-dataseed.binance.org', 'https://user:pass@bsc-rpc.publicnode.com,https://bsc-dataseed.binance.org']) {
+        Object.assign(process.env, baseMainnet, { BSC_MAINNET_RPC_URLS: badRpc });
+        delete process.env.BSC_BRIDGE_MIN_CONFIRMATIONS;
+        delete process.env.SIRIUS_BRIDGE_MIN_CONFIRMATIONS;
+        const c = quorum.getActiveBridgeConfig();
+        assert.strictEqual(c.ready, false, `Bad Mainnet RPC "${badRpc}" must keep ready=false`);
+        assert.throws(() => quorum.assertMainnetSingleHostCappedBoot(c, process.env, { secretsDir: null }), /BSC_MAINNET_RPC_URLS/);
+      }
+
+      // 2. M-2 (Hunt #18 M-1): Bad confirmation env vars fail closed (finite MAX_SAFE_INTEGER, ready=false, boot throws)
+      for (const which of ['BSC_BRIDGE_MIN_CONFIRMATIONS', 'SIRIUS_BRIDGE_MIN_CONFIRMATIONS']) {
+        for (const badVal of ['0', ' ', '-5', 'abc', '5x']) {
+          Object.assign(process.env, baseMainnet);
+          delete process.env.BSC_BRIDGE_MIN_CONFIRMATIONS;
+          delete process.env.SIRIUS_BRIDGE_MIN_CONFIRMATIONS;
+          process.env[which] = badVal;
+          const c = quorum.getActiveBridgeConfig();
+          assert.strictEqual(c.ready, false, `${which}=${JSON.stringify(badVal)} must keep ready=false`);
+          assert.strictEqual(Number.isFinite(c.minBscConfirmations), true);
+          assert.strictEqual(Number.isFinite(c.minSiriusConfirmations), true);
+          assert.strictEqual(1 >= c.minBscConfirmations, false);
+          assert.strictEqual(0 < c.minSiriusConfirmations, true);
+          assert.throws(() => quorum.assertMainnetSingleHostCappedBoot(c, process.env, { secretsDir: null }));
+        }
+      }
+
+      // 3. H-1: Multi-RPC deposit verification refuses single forged provider on Mainnet, succeeds when 2 agree
+      Object.assign(process.env, baseMainnet);
+      delete process.env.BSC_BRIDGE_MIN_CONFIRMATIONS;
+      delete process.env.SIRIUS_BRIDGE_MIN_CONFIRMATIONS;
+      const validMainCfg = quorum.getActiveBridgeConfig();
+      assert.strictEqual(validMainCfg.ready, true);
+      const db = clobDb.getDb(path.join(tmpDbDir, 'dep.db'));
+      const iface = new ethers.Interface(quorum.BRIDGE_ABI.vaultAbi);
+      const fakeHash = '0x' + 'ef'.repeat(32);
+      const evLog = iface.encodeEventLog('Deposited', [
+        999001n,
+        validMainCfg.tokens.USDT.bscTokenAddress,
+        '0x71c8363837918a02b9131939994522411a8373b0',
+        100_000_000n * 1_000_000_000_000n,
+        100_000_000n,
+        'XC4BBFQOAJNFV6BGQPRAXSPIT62FFSMXQ2YPRBAY',
+      ]);
+      const logEntry = {
+        address: validMainCfg.vaultAddress,
+        transactionHash: fakeHash,
+        blockNumber: 999500,
+        logIndex: 0,
+        topics: evLog.topics,
+        data: evLog.data,
+      };
+      const rogueProv = {
+        getBlockNumber: async () => 1000000,
+        getTransactionReceipt: async () => ({ status: 1, blockNumber: 999500, blockHash: '0x' + '11'.repeat(32), logs: [logEntry] }),
+      };
+      const honestMissingProv = {
+        getBlockNumber: async () => 1000000,
+        getTransactionReceipt: async () => null,
+      };
+      const singleRefused = await quorum.verifyAndIndexBscVaultDeposit(fakeHash, {
+        overrideProvider: rogueProv,
+        overrideConfig: { ...validMainCfg, siriusNetworkType: 184 },
+        customDb: db,
+      });
+      assert.strictEqual(singleRefused.ok, false);
+      assert.strictEqual(singleRefused.code, 'INSUFFICIENT_BSC_RPC_AGREEMENT');
+
+      const rogueVsHonest = await quorum.verifyAndIndexBscVaultDeposit(fakeHash, {
+        overrideProviders: [rogueProv, honestMissingProv],
+        overrideConfig: { ...validMainCfg, siriusNetworkType: 184 },
+        customDb: db,
+      });
+      assert.strictEqual(rogueVsHonest.ok, false);
+      assert.strictEqual(rogueVsHonest.code, 'INSUFFICIENT_BSC_RPC_AGREEMENT');
+
+      const twoAgree = await quorum.verifyAndIndexBscVaultDeposit(fakeHash, {
+        overrideProviders: [rogueProv, rogueProv],
+        overrideConfig: { ...validMainCfg, siriusNetworkType: 184 },
+        customDb: db,
+      });
+      assert.strictEqual(twoAgree.ok, true);
+      assert.strictEqual(twoAgree.finalConfirmed, true);
+
+      // 4. M-1 (Hunt #19 L-1): Signer daemon rejects invalid/sub-2 SIRIUS_SIGNER_MIN_RPC_AGREEMENT on Mainnet
+      for (const badAgree of ['abc', '0', '1', '2x', ' ']) {
+        process.env.SIRIUS_SIGNER_MIN_RPC_AGREEMENT = badAgree;
+        assert.throws(
+          () =>
+            daemon.createBscEvmSignerServer({
+              nodeName: 'rc9-test-signer',
+              overrideConfig: validMainCfg,
+              privateKey: '0x' + '11'.repeat(32),
+              authToken: 'rc9-test-auth-token-1234567890',
+              dbPath: path.join(tmpDbDir, `s-${badAgree.replace(/[^a-z0-9]/gi, '_')}.db`),
+              quietStartup: true,
+            }),
+          /SIRIUS_SIGNER_MIN_RPC_AGREEMENT/
+        );
+      }
+      delete process.env.SIRIUS_SIGNER_MIN_RPC_AGREEMENT;
+
+      // 5. M-3 (Hunt #19 L-2): On-host PoR watchtower requires 3 consecutive missing-telemetry misses on Mainnet
+      watchtower.resetMissingTelemetryStreakForTests();
+      quorum.setBridgeCircuitBreaker(false, null, { networkEnv: 'mainnet', customDb: db });
+      const vaultIface = new ethers.Interface(quorum.BRIDGE_ABI.vaultAbi);
+      const snapEncoded = vaultIface.encodeFunctionResult('getReserveSnapshot', [
+        ethers.parseEther('1000'), 0n, ethers.parseEther('1000'), 1_000_000_000_000n, 1_000_000_000_000n, false,
+      ]);
+      const mockBscProv = { call: async () => snapEncoded, getBlockNumber: async () => 10_000_000 };
+      const missingBnbCfg = {
+        ...validMainCfg,
+        tokens: {
+          ...validMainCfg.tokens,
+          BNB: { ...validMainCfg.tokens.BNB, siriusMosaicId: '' },
+        },
+      };
+      const miss1 = await watchtower.runReservesAudit({
+        overrideConfig: missingBnbCfg,
+        overrideBscProvider: mockBscProv,
+        overrideSiriusSupply: { USDT: 500_000_000n },
+        overrideSiriusInventory: { USDT: 0n },
+        autoPauseOnDeficit: true,
+        customDb: db,
+      });
+      assert.strictEqual(miss1.circuitBreaker.tripped, false, '1st transient miss must NOT trip persistent breaker');
+      assert.strictEqual(miss1.consecutiveMissingStreak, 1);
+
+      const miss2 = await watchtower.runReservesAudit({
+        overrideConfig: missingBnbCfg,
+        overrideBscProvider: mockBscProv,
+        overrideSiriusSupply: { USDT: 500_000_000n },
+        overrideSiriusInventory: { USDT: 0n },
+        autoPauseOnDeficit: true,
+        customDb: db,
+      });
+      assert.strictEqual(miss2.circuitBreaker.tripped, false, '2nd transient miss must NOT trip persistent breaker');
+      assert.strictEqual(miss2.consecutiveMissingStreak, 2);
+
+      const miss3 = await watchtower.runReservesAudit({
+        overrideConfig: missingBnbCfg,
+        overrideBscProvider: mockBscProv,
+        overrideSiriusSupply: { USDT: 500_000_000n },
+        overrideSiriusInventory: { USDT: 0n },
+        autoPauseOnDeficit: true,
+        customDb: db,
+      });
+      assert.strictEqual(miss3.circuitBreaker.tripped, true, '3rd consecutive miss MUST trip persistent Mainnet breaker');
+      assert.strictEqual(miss3.consecutiveMissingStreak, 3);
+      quorum.setBridgeCircuitBreaker(false, null, { networkEnv: 'mainnet', customDb: db });
+      watchtower.resetMissingTelemetryStreakForTests();
+
+      // 6. H-2 / M-4 / M-5 / L-3 static assertions
+      assert.strictEqual(fs.existsSync(path.join(__dirname, '../deploy/validator-node/executor/grpc_vm_server.js')), false, 'Stale deploy/validator-node/executor must be removed');
+      assert.strictEqual(bridgeAlerts.maskAddressForAlert('XC4BBFQOAJNFV6BGQPRAXSPIT62FFSMXQ2YPRBAY'), 'XC4BBF...RBAY');
+      const serverSrc = fs.readFileSync(path.join(__dirname, '../dashboard/server.js'), 'utf8');
+      assert.strictEqual(serverSrc.includes('initialAdminKey.slice(0, 8)'), false, 'Must not log partial admin_secret.key to stdout');
+      assert.ok(serverSrc.includes('Query parameter "address" is required'), '/api/bridge/transfers must require address for public callers');
+      db.close();
+      void relayer;
+    } finally {
+      for (const k of savedKeys) {
+        if (savedEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = savedEnv[k];
+      }
+      try { fs.rmSync(tmpDbDir, { recursive: true, force: true }); } catch (_) {}
+    }
   });
 
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
