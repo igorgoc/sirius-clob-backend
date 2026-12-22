@@ -46,7 +46,7 @@ const TOPIC_NAMES = {
 };
 
 const LOOKBACK_BLOCKS = 4800; // Hunt #11 M-4: Covers ~36-60 min on fast 0.45s-0.75s BSC blocks with safety overlap
-const CHUNK_SIZE = 500;
+const CHUNK_SIZE = 1000; // Supported by publicnode & thirdweb (cuts eth_getLogs burst volume by 50%)
 const BSC_TO_SIRIUS_SCALE = 1_000_000_000_000n; // 1e12 (18 dec -> 6 dec)
 const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
 
@@ -126,7 +126,7 @@ export async function sendTelegramAlert(env, title, body, fetchFn = fetch) {
 }
 
 async function bscRpcCall(rpcUrls, method, params, fetchFn = fetch) {
-  let lastErr = null;
+  const errors = [];
   for (const url of rpcUrls) {
     try {
       const res = await fetchFn(url, {
@@ -139,10 +139,12 @@ async function bscRpcCall(rpcUrls, method, params, fetchFn = fetch) {
       if (json.error) throw new Error(json.error.message || 'RPC error');
       return json.result;
     } catch (err) {
-      lastErr = err;
+      let host = url;
+      try { host = new URL(url).host; } catch (_) {}
+      errors.push(`${host}: ${err?.message || err}`);
     }
   }
-  throw lastErr || new Error(`All BSC RPC URLs failed for ${method}`);
+  throw new Error(errors.length > 0 ? errors.join('; ') : `All BSC RPC URLs failed for ${method}`);
 }
 
 export async function checkApiHealth(env, fetchFn = fetch) {
