@@ -312,6 +312,6 @@ if [ "$START_COMPOSE" = true ]; then
     fi
   fi
   echo "Starting bridge stack ($COMPOSE_FILE)..."
-  SIRIUS_SECRETS_DIR="$RAM_DIR" SIRIUS_VAULT_PUBLIC_KEY="${SIRIUS_VAULT_PUBLIC_KEY:-}" docker compose -f "$COMPOSE_FILE" up -d
+  SIRIUS_SECRETS_DIR="$RAM_DIR" SIRIUS_VAULT_PUBLIC_KEY="${SIRIUS_VAULT_PUBLIC_KEY:-}" docker compose -f "$COMPOSE_FILE" up -d --remove-orphans
   echo "[OK] Containers started (restart: no; Docker metadata contains ZERO plaintext keys)."
 fi

@@ -62,7 +62,7 @@ require_ram_unlocked() {
     echo "            sudo bash $REPO_DIR/scripts/unlock_thinkpad_ram_keys.sh" >&2
     exit 1
   fi
-  if [ ! -f "$RAM_DIR/node1_keystore_pass" ] || [ ! -f "$RAM_DIR/bsc_bridge_relayer_pk" ]; then
+  if [ ! -f "$RAM_DIR/bsc_bridge_relayer_pk" ] || [ ! -f "$RAM_DIR/bsc_bridge_validator_1_pk" ]; then
     echo "[REFUSED] RAM secret files are missing in $RAM_DIR. Run unlock_thinkpad_ram_keys.sh first." >&2
     exit 1
   fi
@@ -355,7 +355,7 @@ if [ "$MODE" = "rollback" ]; then
   ensure_signer_data_dirs
   docker tag "$ROLLBACK_IMAGE" "$IMAGE_NAME"
   resolve_vault_pubkey_for_compose
-  SIRIUS_SECRETS_DIR="$RAM_DIR" SIRIUS_VAULT_PUBLIC_KEY="${SIRIUS_VAULT_PUBLIC_KEY:-}" docker compose -f "$COMPOSE_FILE" up -d --force-recreate
+  SIRIUS_SECRETS_DIR="$RAM_DIR" SIRIUS_VAULT_PUBLIC_KEY="${SIRIUS_VAULT_PUBLIC_KEY:-}" docker compose -f "$COMPOSE_FILE" up -d --force-recreate --remove-orphans
   verify_post_start
   echo "[OK] Rollback complete."
   exit 0
@@ -409,7 +409,7 @@ check_in_flight_transfers_before_restart
 backup_sqlite_before_restart
 ensure_signer_data_dirs
 resolve_vault_pubkey_for_compose
-SIRIUS_SECRETS_DIR="$RAM_DIR" SIRIUS_VAULT_PUBLIC_KEY="${SIRIUS_VAULT_PUBLIC_KEY:-}" docker compose -f "$COMPOSE_FILE" up -d --force-recreate
+SIRIUS_SECRETS_DIR="$RAM_DIR" SIRIUS_VAULT_PUBLIC_KEY="${SIRIUS_VAULT_PUBLIC_KEY:-}" docker compose -f "$COMPOSE_FILE" up -d --force-recreate --remove-orphans
 
 verify_post_start
 echo ""
