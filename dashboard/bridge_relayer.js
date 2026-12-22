@@ -168,7 +168,10 @@ async function sweepWatchedForwarders({
           relayerMetrics.forwardersSwept += 1;
           clobDb.markForwarderSwept(siriusAddr, customDb);
           await bridgeQuorum
-            .verifyAndIndexBscVaultDeposit(rec.hash, { overrideProvider: provider, overrideConfig: cfg, customDb })
+            .verifyAndIndexBscVaultDeposit(
+              rec.hash,
+              cfg.isMainnet ? { overrideConfig: cfg, customDb } : { overrideProvider: provider, overrideConfig: cfg, customDb }
+            )
             .catch(() => {});
         }
       }
@@ -300,26 +303,25 @@ async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn 
     throw makePreBroadcastError(`Non-positive transfer.amount_atomic for deposit delivery: ${rawAmountAtomic}`);
   }
   // Exact BigInt SQL aggregate scoped by networkEnv (NO 200-row pagination cap).
-  // Because SiriusBridgeVault already enforces maxTotalDepositWei on-chain BEFORE emitting Deposited,
-  // an off-chain drift here fires a high-priority Telegram alert instead of stranding already-accepted funds.
+  // rc-9 (Hunt #19 M-1 / Review H-1): Hard-stop Sirius delivery if off-chain net outstanding exceeds
+  // configured maxTotalDepositAtomic so a drifted or forged log can never drain hot-float beyond cap.
   if (tok.maxTotalDepositAtomic && tok.maxTotalDepositAtomic > 0n && typeof clobDb.getBridgeNetOutstandingAtomic === 'function') {
-    try {
-      const netOutstanding = clobDb.getBridgeNetOutstandingAtomic(
-        {
-          token: tok.symbol,
-          networkEnv: cfg.networkEnv,
-          excludeTransferId: transfer.transfer_id,
-        },
-        customDb
-      );
-      if (netOutstanding + amountAtomic > tok.maxTotalDepositAtomic) {
-        const msg = `Off-chain net outstanding exceeds configured cap for ${tok.symbol}: projected=${(netOutstanding + amountAtomic).toString()} > cap=${tok.maxTotalDepositAtomic.toString()} (on-chain vault already accepted tx=${transfer.source_tx_hash})`;
-        console.warn(`[BridgeRelayer] ⚠️ ${msg}`);
-        bridgeAlerts
-          .sendBridgeAlert(`DEPOSIT CAP DRIFT ALERT (${cfg.networkEnv})`, msg, { key: `depcap:${tok.symbol}`, cooldownMs: 120_000 })
-          .catch(() => {});
-      }
-    } catch (_) {}
+    const netOutstanding = clobDb.getBridgeNetOutstandingAtomic(
+      {
+        token: tok.symbol,
+        networkEnv: cfg.networkEnv,
+        excludeTransferId: transfer.transfer_id,
+      },
+      customDb
+    );
+    if (netOutstanding + amountAtomic > tok.maxTotalDepositAtomic) {
+      const msg = `Off-chain net outstanding exceeds configured cap for ${tok.symbol}: projected=${(netOutstanding + amountAtomic).toString()} > cap=${tok.maxTotalDepositAtomic.toString()} (halted delivery for tx=${transfer.source_tx_hash})`;
+      console.error(`[BridgeRelayer] 🚨 ${msg}`);
+      bridgeAlerts
+        .sendBridgeAlert(`DEPOSIT CAP EXCEEDED — DELIVERY HALTED (${cfg.networkEnv})`, msg, { key: `depcap:${tok.symbol}`, cooldownMs: 120_000 })
+        .catch(() => {});
+      throw makePreBroadcastError(`DEPOSIT_CAP_EXCEEDED: ${msg}`);
+    }
   }
   const memo = `BRIDGE:IN:${transfer.transfer_id}:${String(transfer.source_tx_hash).slice(0, 14)}`;
   const broadcastFn = overrideBroadcastFn || l1Client.broadcastVaultTransfer;
@@ -441,6 +443,9 @@ async function findUnconfirmedSiriusDepositDelivery(destAddress, transferId, opt
  * the `'finalized'` block tag (e.g., some public test endpoints or mock providers).
  */
 async function resolveSafeFinalizedBscBlock(provider, latestBlock, minConfirmations) {
+  if (!Number.isInteger(minConfirmations) || minConfirmations < 1 || minConfirmations >= Number.MAX_SAFE_INTEGER) {
+    throw new Error(`Invalid minConfirmations (${String(minConfirmations)}) for BSC finality window`);
+  }
   const confSafe = latestBlock - minConfirmations + 1;
   if (confSafe < 0) return confSafe;
   if (provider && typeof provider.getBlock === 'function') {
@@ -461,10 +466,13 @@ async function resolveSafeFinalizedBscBlock(provider, latestBlock, minConfirmati
  * Worker 2: Scan finalized BSC SiriusBridgeVault Deposited(...) events and settle onto Sirius L1.
  * Crash-safe two-phase settlement: transitions to QUORUM_SIGNED before Sirius broadcast and
  * reconciles against on-chain Sirius incoming transfers on crash-recovery to eliminate double-mint.
+ * rc-9 (Hunt #19 M-1 / Review H-1): On Mainnet, requires multi-RPC agreement (>= 2 BSC RPCs)
+ * for both finalized block height and individual Deposited receipt verification.
  */
 async function scanAndSettleBscDeposits({
   overrideConfig = null,
   overrideProvider = null,
+  overrideProviders = null,
   overrideDeliverSiriusFn = null,
   overrideFindExistingDeliveryFn = null,
   overrideFindUnconfirmedDeliveryFn = null,
@@ -475,7 +483,7 @@ async function scanAndSettleBscDeposits({
 } = {}) {
   const cfg = overrideConfig || bridgeQuorum.getActiveBridgeConfig();
   const canIndexDeposits = cfg.isMainnet ? Boolean(cfg.ready) : Boolean(cfg.contractsDeployed);
-  if (!canIndexDeposits || bridgeQuorum.getBridgeCircuitBreakerStatus().tripped) {
+  if (!canIndexDeposits || bridgeQuorum.getBridgeCircuitBreakerStatus(cfg.networkEnv, customDb).tripped) {
     return { scannedBlocks: 0, settled: 0, skipped: true };
   }
 
@@ -485,56 +493,115 @@ async function scanAndSettleBscDeposits({
   let toBlock = 0;
   let events = [];
 
-  const candidateProviders = overrideProvider
-    ? [overrideProvider]
-    : (cfg.bscRpcUrls || []).map((u) => new ethers.JsonRpcProvider(u, cfg.bscChainId, { staticNetwork: true }));
-  if (candidateProviders.length === 0) return { scannedBlocks: 0, settled: 0, skipped: true };
+  const requiredBscAgreement = cfg.isMainnet ? Math.max(2, Number(cfg.minBscRpcAgreement) || 2) : 1;
+  const candidateProviders = Array.isArray(overrideProviders)
+    ? overrideProviders.filter(Boolean)
+    : overrideProvider
+      ? [overrideProvider]
+      : (cfg.bscRpcUrls || []).map((u) => new ethers.JsonRpcProvider(u, cfg.bscChainId, { staticNetwork: true }));
+  if (candidateProviders.length < requiredBscAgreement) {
+    return { scannedBlocks: 0, settled: 0, skipped: true, reason: 'INSUFFICIENT_BSC_RPC_AGREEMENT' };
+  }
 
   const cursorKey = `bsc_deposits:${cfg.networkEnv}:${cfg.vaultAddress.toLowerCase()}`;
   const savedCursor = clobDb.getBridgeCursor(cursorKey, customDb);
 
-  let scanErr = null;
-  for (const cand of candidateProviders) {
-    try {
-      const lb = Number(await cand.getBlockNumber());
-      const safeLatest = await resolveSafeFinalizedBscBlock(cand, lb, cfg.minBscConfirmations);
-      if (safeLatest < 0) return { scannedBlocks: 0, settled: 0, skipped: false };
+  if (requiredBscAgreement === 1) {
+    let scanErr = null;
+    for (const cand of candidateProviders) {
+      try {
+        const lb = Number(await cand.getBlockNumber());
+        const safeLatest = await resolveSafeFinalizedBscBlock(cand, lb, cfg.minBscConfirmations);
+        if (safeLatest < 0) return { scannedBlocks: 0, settled: 0, skipped: false };
 
-      let fb;
-      if (savedCursor === null) {
-        fb = Math.max(0, safeLatest - Math.min(200, MAX_BSC_LOG_SPAN));
-      } else if (safeLatest < savedCursor - BSC_REORG_LOOKBACK) {
-        console.warn(`[BridgeRelayer] ⚠️ safeLatest (${safeLatest}) < savedCursor (${savedCursor}) - ${BSC_REORG_LOOKBACK}; rescanning from ${Math.max(0, safeLatest - Math.min(200, MAX_BSC_LOG_SPAN))}`);
-        fb = Math.max(0, safeLatest - Math.min(200, MAX_BSC_LOG_SPAN));
-      } else {
-        fb = Math.max(0, savedCursor - BSC_REORG_LOOKBACK);
-      }
-      const tb = Math.min(safeLatest, fb + MAX_BSC_LOG_SPAN);
-      if (tb < fb) {
+        let fb;
+        if (savedCursor === null) {
+          fb = Math.max(0, safeLatest - Math.min(200, MAX_BSC_LOG_SPAN));
+        } else if (safeLatest < savedCursor - BSC_REORG_LOOKBACK) {
+          console.warn(`[BridgeRelayer] ⚠️ safeLatest (${safeLatest}) < savedCursor (${savedCursor}) - ${BSC_REORG_LOOKBACK}; rescanning from ${Math.max(0, safeLatest - Math.min(200, MAX_BSC_LOG_SPAN))}`);
+          fb = Math.max(0, safeLatest - Math.min(200, MAX_BSC_LOG_SPAN));
+        } else {
+          fb = Math.max(0, savedCursor - BSC_REORG_LOOKBACK);
+        }
+        const tb = Math.min(safeLatest, fb + MAX_BSC_LOG_SPAN);
+        if (tb < fb) {
+          provider = cand;
+          latestBlock = lb;
+          fromBlock = fb;
+          toBlock = tb;
+          events = [];
+          scanErr = null;
+          break;
+        }
+
+        const vault = new ethers.Contract(cfg.vaultAddress, bridgeQuorum.BRIDGE_ABI.vaultAbi, cand);
+        const evs = await vault.queryFilter(vault.filters.Deposited(), fb, tb);
         provider = cand;
         latestBlock = lb;
         fromBlock = fb;
         toBlock = tb;
-        events = [];
+        events = evs;
         scanErr = null;
         break;
+      } catch (err) {
+        scanErr = err;
       }
-
-      const vault = new ethers.Contract(cfg.vaultAddress, bridgeQuorum.BRIDGE_ABI.vaultAbi, cand);
-      const evs = await vault.queryFilter(vault.filters.Deposited(), fb, tb);
-      provider = cand;
-      latestBlock = lb;
-      fromBlock = fb;
-      toBlock = tb;
-      events = evs;
-      scanErr = null;
-      break;
-    } catch (err) {
-      scanErr = err;
     }
-  }
-  if (scanErr && !provider) {
-    throw scanErr;
+    if (scanErr && !provider) {
+      throw scanErr;
+    }
+  } else {
+    // Mainnet multi-RPC deposit scan: require >= requiredBscAgreement healthy providers,
+    // use conservative minimum safeLatest across them, and union candidate txHashes for multi-RPC verification.
+    const heightResults = await Promise.allSettled(
+      candidateProviders.map(async (cand) => {
+        const lb = Number(await cand.getBlockNumber());
+        const sl = await resolveSafeFinalizedBscBlock(cand, lb, cfg.minBscConfirmations);
+        return { cand, lb, sl };
+      })
+    );
+    const healthyHeights = heightResults
+      .filter((r) => r.status === 'fulfilled' && Number.isInteger(r.value.sl))
+      .map((r) => r.value);
+    if (healthyHeights.length < requiredBscAgreement) {
+      throw new Error(
+        `INSUFFICIENT_BSC_RPC_AGREEMENT: Only ${healthyHeights.length}/${requiredBscAgreement} BSC RPC endpoints returned valid finalized height`
+      );
+    }
+    const safeLatest = healthyHeights.reduce((min, x) => Math.min(min, x.sl), healthyHeights[0].sl);
+    latestBlock = healthyHeights.reduce((min, x) => Math.min(min, x.lb), healthyHeights[0].lb);
+    if (safeLatest < 0) return { scannedBlocks: 0, settled: 0, skipped: false };
+
+    let fb;
+    if (savedCursor === null) {
+      fb = Math.max(0, safeLatest - Math.min(200, MAX_BSC_LOG_SPAN));
+    } else if (safeLatest < savedCursor - BSC_REORG_LOOKBACK) {
+      console.warn(`[BridgeRelayer] ⚠️ safeLatest (${safeLatest}) < savedCursor (${savedCursor}) - ${BSC_REORG_LOOKBACK}; rescanning from ${Math.max(0, safeLatest - Math.min(200, MAX_BSC_LOG_SPAN))}`);
+      fb = Math.max(0, safeLatest - Math.min(200, MAX_BSC_LOG_SPAN));
+    } else {
+      fb = Math.max(0, savedCursor - BSC_REORG_LOOKBACK);
+    }
+    const tb = Math.min(safeLatest, fb + MAX_BSC_LOG_SPAN);
+    fromBlock = fb;
+    toBlock = tb;
+    if (tb >= fb) {
+      const scanResults = await Promise.allSettled(
+        healthyHeights.map(async ({ cand }) => {
+          const vault = new ethers.Contract(cfg.vaultAddress, bridgeQuorum.BRIDGE_ABI.vaultAbi, cand);
+          return await vault.queryFilter(vault.filters.Deposited(), fb, tb);
+        })
+      );
+      const okScans = scanResults.filter((r) => r.status === 'fulfilled');
+      if (okScans.length < requiredBscAgreement) {
+        throw new Error(
+          `INSUFFICIENT_BSC_RPC_AGREEMENT: Only ${okScans.length}/${requiredBscAgreement} BSC RPC endpoints completed Deposited log scan`
+        );
+      }
+      events = okScans.flatMap((r) => r.value || []);
+    } else {
+      events = [];
+    }
+    provider = healthyHeights[0].cand;
   }
 
   // Also include any pending/indexed BSC_TO_SIRIUS deposits already in SQLite (e.g. from /deposit/verify or Worker 1 sweeps)
@@ -601,7 +668,7 @@ async function scanAndSettleBscDeposits({
     bridgeAlerts
       .sendBridgeAlert(
         `Deposit Settled (${cfg.networkEnv})`,
-        `+${amtFloat} ${tokSym} -> ${existingRow.dest_address}\nTransfer: ${existingRow.transfer_id}\nSirius Tx: ${cleanSirHash}`,
+        `+${amtFloat} ${tokSym} -> ${bridgeAlerts.maskAddressForAlert(existingRow.dest_address)}\nTransfer: ${existingRow.transfer_id}\nSirius Tx: ${cleanSirHash}`,
         { key: `dep:${existingRow.transfer_id}`, cooldownMs: 300_000 }
       )
       .catch(() => {});
@@ -612,7 +679,8 @@ async function scanAndSettleBscDeposits({
     let verified;
     try {
       verified = await bridgeQuorum.verifyAndIndexBscVaultDeposit(bscTxHash, {
-        overrideProvider: provider,
+        overrideProviders: requiredBscAgreement > 1 ? candidateProviders : null,
+        overrideProvider: requiredBscAgreement === 1 ? provider : null,
         overrideConfig: cfg,
         customDb,
       });
@@ -620,6 +688,15 @@ async function scanAndSettleBscDeposits({
       allEventsIndexed = false;
       relayerMetrics.lastError = `indexDeposit(${bscTxHash.slice(0, 10)}): ${err.message}`;
       continue;
+    }
+    if (!verified.ok && verified.code === 'BSC_RPC_DEPOSIT_MISMATCH') {
+      bridgeAlerts
+        .sendBridgeAlert(
+          `CRITICAL: BSC RPC DEPOSIT MISMATCH (${cfg.networkEnv})`,
+          `Independent BSC RPC endpoints disagreed on deposit tx ${bscTxHash.slice(0, 14)}... — cursor held and delivery refused.`,
+          { key: `bsc_dep_mismatch:${bscTxHash}`, cooldownMs: 300_000 }
+        )
+        .catch(() => {});
     }
     const badDeposits = Array.isArray(verified.invalidDeposits)
       ? verified.invalidDeposits
@@ -1227,7 +1304,7 @@ async function relaySignedBscWithdrawals({
         bridgeAlerts
           .sendBridgeAlert(
             `Withdrawal Paid on BSC (${cfg.networkEnv})`,
-            `${netFloat} ${row.token} -> ${row.dest_address}\nBSC Tx: ${rec.hash}`,
+            `${netFloat} ${row.token} -> ${bridgeAlerts.maskAddressForAlert(row.dest_address)}\nBSC Tx: ${rec.hash}`,
             { key: `wd:${siriusHash}`, cooldownMs: 300_000 }
           )
           .catch(() => {});

@@ -54,6 +54,13 @@ async function sendBridgeAlert(title, message, { key = null, cooldownMs = DEFAUL
   }
 }
 
+function maskAddressForAlert(addr) {
+  const s = String(addr || '').trim();
+  if (!s) return '?';
+  if (s.length <= 12) return s;
+  return `${s.slice(0, 6)}...${s.slice(-4)}`;
+}
+
 function resetAlertCooldownsForTests() {
   lastAlertSentByKey.clear();
 }
@@ -61,5 +68,6 @@ function resetAlertCooldownsForTests() {
 module.exports = {
   isTelegramConfigured,
   sendBridgeAlert,
+  maskAddressForAlert,
   resetAlertCooldownsForTests,
 };

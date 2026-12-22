@@ -394,11 +394,15 @@ async function runReservesAudit({
   const allowAutoPause = cfg.isMainnet
     ? Boolean(autoPauseOnDeficit) // Mainnet ALWAYS enforces auto-pause when enabled (cannot be disabled via env)
     : Boolean(autoPauseOnDeficit && String(process.env.BRIDGE_WATCHTOWER_AUTO_PAUSE || 'true').toLowerCase() !== 'false');
-  if (bscVaultReachable && (!allSolvent || (cfg.isMainnet && anyDataMissing)) && allowAutoPause) {
+  // rc-9 (Hunt #19 L-2 / Review M-3): Immediate trip on confirmed insolvency (!allSolvent),
+  // but require MAINNET_MISSING_TELEMETRY_PAUSE_STREAK (3) consecutive misses before halting on transient RPC blips.
+  const missingTelemetryTripReached =
+    cfg.isMainnet && anyDataMissing && consecutiveMissingStreak >= MAINNET_MISSING_TELEMETRY_PAUSE_STREAK;
+  if (bscVaultReachable && (!allSolvent || missingTelemetryTripReached) && allowAutoPause) {
     const reason = !allSolvent
       ? `Proof-of-Reserves deficit detected on ${cfg.networkEnv} — halting bridge`
-      : `Proof-of-Reserves supply telemetry unavailable on ${cfg.networkEnv} (streak=${consecutiveMissingStreak}) — fail-closed halt`;
-    bridgeQuorum.setBridgeCircuitBreaker(true, reason);
+      : `Proof-of-Reserves supply telemetry unavailable on ${cfg.networkEnv} (streak=${consecutiveMissingStreak}/${MAINNET_MISSING_TELEMETRY_PAUSE_STREAK}) — fail-closed halt`;
+    bridgeQuorum.setBridgeCircuitBreaker(true, reason, { networkEnv: cfg.networkEnv, customDb });
     console.error(`[Watchtower] 🚨 ${reason}`);
     bridgeAlerts
       .sendBridgeAlert(`WATCHTOWER ALERT (${cfg.networkEnv})`, reason, { key: `wt:${cfg.networkEnv}`, cooldownMs: 120_000 })
@@ -407,6 +411,11 @@ async function runReservesAudit({
     // Item 4c & 4f: Server Watchtower is strictly ALERT-ONLY + local circuit-breaker halt.
     // The guardian key NEVER resides on the VPS; on-chain vault.pause() is executed manually
     // by the guardian from a hardware or mobile wallet upon receiving the Telegram alert.
+  } else if (bscVaultReachable && cfg.isMainnet && anyDataMissing && allowAutoPause) {
+    console.warn(
+      `[Watchtower] ⚠️ Proof-of-Reserves supply telemetry unavailable on ${cfg.networkEnv} ` +
+        `(streak=${consecutiveMissingStreak}/${MAINNET_MISSING_TELEMETRY_PAUSE_STREAK}; awaiting streak threshold before breaker trip)`
+    );
   }
 
   const report = {
@@ -425,8 +434,9 @@ async function runReservesAudit({
     bscVaultReachable,
     confirmedSolvent,
     allSolvent: bscVaultReachable && !anyDataMissing ? allSolvent : null,
+    consecutiveMissingStreak,
     pausedOnBsc: anyPausedOnBsc,
-    circuitBreaker: bridgeQuorum.getBridgeCircuitBreakerStatus(),
+    circuitBreaker: bridgeQuorum.getBridgeCircuitBreakerStatus(cfg.networkEnv, customDb),
     autoPauseTxHash,
     assets,
   };
@@ -936,7 +946,12 @@ function stopWatchtower() {
   }
 }
 
+function resetMissingTelemetryStreakForTests() {
+  consecutiveMissingStreak = 0;
+}
+
 module.exports = {
+  MAINNET_MISSING_TELEMETRY_PAUSE_STREAK,
   u64DtoToBigInt,
   fetchSiriusMosaicSupplyAtomic,
   fetchSiriusAccountMosaicBalances,
@@ -949,4 +964,5 @@ module.exports = {
   getPublicReservesReport,
   startWatchtower,
   stopWatchtower,
+  resetMissingTelemetryStreakForTests,
 };

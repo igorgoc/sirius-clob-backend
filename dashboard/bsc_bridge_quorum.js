@@ -91,6 +91,47 @@ function loadDeploymentManifest(networkKey) {
   return null;
 }
 
+const MAINNET_MIN_BSC_CONFIRMATIONS = 15;
+const MAINNET_MIN_SIRIUS_CONFIRMATIONS = 2;
+
+function isAllowedMainnetBscRpcUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return false;
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    if (!parsed.hostname) return false;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function canonicalRpcUrlKey(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    return `${parsed.origin.toLowerCase()}${parsed.pathname.replace(/\/+$/, '')}`;
+  } catch (_) {
+    return String(rawUrl || '').trim().toLowerCase().replace(/\/+$/, '');
+  }
+}
+
+function parseStrictCanonicalPositiveInt(rawVal) {
+  if (rawVal === undefined || rawVal === null || rawVal === '') {
+    return { present: false, ok: true, value: null };
+  }
+  const s = String(rawVal);
+  if (!/^[1-9]\d*$/.test(s)) {
+    return { present: true, ok: false, value: null };
+  }
+  const n = Number(s);
+  if (!Number.isSafeInteger(n) || n < 1) {
+    return { present: true, ok: false, value: null };
+  }
+  return { present: true, ok: true, value: n };
+}
+
 function getActiveBridgeConfig() {
   const isMainnet =
     config.NETWORK_TYPE === 184 ||
@@ -107,16 +148,38 @@ function getActiveBridgeConfig() {
   const rpcEnv = isMainnet
     ? String(process.env.BSC_MAINNET_RPC_URLS || process.env.BSC_MAINNET_RPC_URL || '')
     : String(process.env.BSC_TESTNET_RPC_URLS || process.env.BSC_TESTNET_RPC_URL || '');
-  const bscRpcUrls = rpcEnv
-    ? rpcEnv.split(',').map((s) => s.trim()).filter((s) => s.startsWith('http'))
+  const rawRpcEntries = rpcEnv
+    ? rpcEnv.split(',').map((s) => s.trim()).filter(Boolean)
+    : [];
+  const invalidMainnetBscRpcUrls = [];
+  const dedupedRpcUrls = [];
+  const seenRpcKeys = new Set();
+  const candidateRpcList = rawRpcEntries.length > 0
+    ? rawRpcEntries
     : isMainnet
-      ? [] // Mainnet MUST explicitly provide paid/independent HTTPS RPC URLs
+      ? [] // Mainnet MUST explicitly provide >= 2 distinct independent HTTPS RPC URLs
       : [
           'https://bsc-testnet-rpc.publicnode.com',
           'https://data-seed-prebsc-1-s1.binance.org:8545/',
           'https://data-seed-prebsc-2-s1.binance.org:8545/',
           'https://data-seed-prebsc-1-s2.binance.org:8545/',
         ];
+  for (const u of candidateRpcList) {
+    if (isMainnet) {
+      if (!isAllowedMainnetBscRpcUrl(u)) {
+        invalidMainnetBscRpcUrls.push(u);
+        continue;
+      }
+    } else if (!/^https?:\/\//i.test(u)) {
+      continue;
+    }
+    const key = canonicalRpcUrlKey(u);
+    if (!seenRpcKeys.has(key)) {
+      seenRpcKeys.add(key);
+      dedupedRpcUrls.push(u);
+    }
+  }
+  const bscRpcUrls = dedupedRpcUrls;
 
   const vaultAddress = String(
     (isMainnet ? process.env.BSC_MAINNET_VAULT_ADDRESS : process.env.BSC_TESTNET_VAULT_ADDRESS) ||
@@ -323,18 +386,44 @@ function getActiveBridgeConfig() {
     (!String(process.env.BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT ?? '').trim() || tokens.BNB.maxTotalDepositAtomic > 0n) &&
     (!String(process.env.SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT ?? '').trim() || tokens.USDT.siriusHotFloatLimitAtomic > 0n) &&
     (!String(process.env.SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT ?? '').trim() || tokens.BNB.siriusHotFloatLimitAtomic > 0n);
+  // rc-9 (Hunt #18 M-1): Strictly parse confirmation thresholds — never accept 0, whitespace, negative, or NaN!
+  // On invalid input, fail closed to Number.MAX_SAFE_INTEGER (finite, never NaN: 1>=MAX is false, 0<MAX is true) & ready=false.
+  const bscConfParsed = parseStrictCanonicalPositiveInt(process.env.BSC_BRIDGE_MIN_CONFIRMATIONS);
+  const siriusConfParsed = parseStrictCanonicalPositiveInt(process.env.SIRIUS_BRIDGE_MIN_CONFIRMATIONS);
+  const minAllowedBscConf = isMainnet ? MAINNET_MIN_BSC_CONFIRMATIONS : 1;
+  const minAllowedSiriusConf = isMainnet ? MAINNET_MIN_SIRIUS_CONFIRMATIONS : 1;
+  const bscConfirmationsValid =
+    bscConfParsed.ok && (!bscConfParsed.present || bscConfParsed.value >= minAllowedBscConf);
+  const siriusConfirmationsValid =
+    siriusConfParsed.ok && (!siriusConfParsed.present || siriusConfParsed.value >= minAllowedSiriusConf);
+  const minBscConfirmations = bscConfirmationsValid
+    ? (bscConfParsed.present ? bscConfParsed.value : (isMainnet ? 20 : 15))
+    : Number.MAX_SAFE_INTEGER;
+  const minSiriusConfirmations = siriusConfirmationsValid
+    ? (siriusConfParsed.present ? siriusConfParsed.value : (isMainnet ? 4 : 2))
+    : Number.MAX_SAFE_INTEGER;
+
+  const mainnetBscRpcsValid = bscRpcUrls.length >= 2 && invalidMainnetBscRpcUrls.length === 0;
   const ready = isMainnet
     ? Boolean(
         mainnetExplicitEnabled &&
           mainnetCapsValid &&
+          bscConfirmationsValid &&
+          siriusConfirmationsValid &&
+          mainnetBscRpcsValid &&
           threshold >= 2 &&
           contractsDeployed &&
           ethers.isAddress(usdtContract) &&
-          bscRpcUrls.length >= 1 &&
           siriusBridgeAddress.startsWith('X') &&
           mainnetMosaicsConfigured
       )
-    : Boolean(contractsDeployed && siriusBridgeAddress.startsWith('V') && bscRpcUrls.length >= 1);
+    : Boolean(
+        contractsDeployed &&
+          siriusBridgeAddress.startsWith('V') &&
+          bscRpcUrls.length >= 1 &&
+          bscConfirmationsValid &&
+          siriusConfirmationsValid
+      );
 
   return {
     isMainnet,
@@ -355,8 +444,12 @@ function getActiveBridgeConfig() {
     timelockAddress: ethers.isAddress(timelockAddress) ? ethers.getAddress(timelockAddress) : '',
     usdtContract: ethers.isAddress(usdtContract) ? ethers.getAddress(usdtContract) : '',
     bscRpcUrls,
-    minBscConfirmations: Number(process.env.BSC_BRIDGE_MIN_CONFIRMATIONS || (isMainnet ? 20 : 15)),
-    minSiriusConfirmations: Number(process.env.SIRIUS_BRIDGE_MIN_CONFIRMATIONS || (isMainnet ? 4 : 2)),
+    invalidMainnetBscRpcUrls,
+    minBscRpcAgreement: isMainnet ? 2 : 1,
+    minBscConfirmations,
+    minSiriusConfirmations,
+    bscConfirmationsValid,
+    siriusConfirmationsValid,
     threshold,
     bridgeMode: String(process.env.BRIDGE_MODE || '').trim(),
     contractsDeployed,
@@ -506,6 +599,62 @@ function assertMainnetSingleHostCappedBoot(overrideCfg = null, env = process.env
   }
   if (parsedCaps.BSC_MAINNET_USDT_MAX_SINGLE > parsedCaps.BSC_MAINNET_USDT_MAX_DAILY) {
     throw new Error('FAIL-CLOSED ON MAINNET: BSC_MAINNET_USDT_MAX_SINGLE cannot exceed BSC_MAINNET_USDT_MAX_DAILY');
+  }
+
+  // rc-9 (Hunt #19 M-1 / Review H-1): Mainnet requires >= 2 distinct HTTPS-only BSC RPC URLs (no plaintext http:// or userinfo)
+  const rawMainnetBscRpcs = String(env.BSC_MAINNET_RPC_URLS || env.BSC_MAINNET_RPC_URL || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const rpcListToCheck = rawMainnetBscRpcs.length > 0 ? rawMainnetBscRpcs : (Array.isArray(cfg.bscRpcUrls) ? cfg.bscRpcUrls : []);
+  const invalidRpcs = [
+    ...(Array.isArray(cfg.invalidMainnetBscRpcUrls) ? cfg.invalidMainnetBscRpcUrls : []),
+    ...rpcListToCheck.filter((u) => !isAllowedMainnetBscRpcUrl(u)),
+  ];
+  if (invalidRpcs.length > 0) {
+    throw new Error(
+      `FAIL-CLOSED ON MAINNET: BSC_MAINNET_RPC_URLS contains insecure or invalid non-HTTPS URL(s): ${Array.from(new Set(invalidRpcs)).join(', ')}. Only HTTPS URLs without userinfo are allowed.`
+    );
+  }
+  const distinctMainnetRpcs = Array.from(new Set(rpcListToCheck.map(canonicalRpcUrlKey)));
+  if (distinctMainnetRpcs.length < 2) {
+    throw new Error(
+      `FAIL-CLOSED ON MAINNET: BSC_MAINNET_RPC_URLS must configure at least 2 distinct HTTPS BSC RPC endpoints for multi-RPC deposit agreement (got ${distinctMainnetRpcs.length}).`
+    );
+  }
+
+  // rc-9 (Hunt #18 M-1 / Review M-2): Strictly validate confirmation thresholds at Mainnet boot (never accept 0, whitespace, negative, NaN, or sub-floor values)
+  const bscConfCheck = parseStrictCanonicalPositiveInt(env.BSC_BRIDGE_MIN_CONFIRMATIONS);
+  if (!bscConfCheck.ok || (bscConfCheck.present && bscConfCheck.value < MAINNET_MIN_BSC_CONFIRMATIONS)) {
+    throw new Error(
+      `FAIL-CLOSED ON MAINNET: BSC_BRIDGE_MIN_CONFIRMATIONS must be a canonical integer >= ${MAINNET_MIN_BSC_CONFIRMATIONS} (got ${JSON.stringify(env.BSC_BRIDGE_MIN_CONFIRMATIONS)}).`
+    );
+  }
+  if (
+    cfg.bscConfirmationsValid === false ||
+    !Number.isInteger(cfg.minBscConfirmations) ||
+    cfg.minBscConfirmations < MAINNET_MIN_BSC_CONFIRMATIONS ||
+    cfg.minBscConfirmations >= Number.MAX_SAFE_INTEGER
+  ) {
+    throw new Error(
+      `FAIL-CLOSED ON MAINNET: Resolved minBscConfirmations (${String(cfg.minBscConfirmations)}) is invalid or below ${MAINNET_MIN_BSC_CONFIRMATIONS}.`
+    );
+  }
+  const siriusConfCheck = parseStrictCanonicalPositiveInt(env.SIRIUS_BRIDGE_MIN_CONFIRMATIONS);
+  if (!siriusConfCheck.ok || (siriusConfCheck.present && siriusConfCheck.value < MAINNET_MIN_SIRIUS_CONFIRMATIONS)) {
+    throw new Error(
+      `FAIL-CLOSED ON MAINNET: SIRIUS_BRIDGE_MIN_CONFIRMATIONS must be a canonical integer >= ${MAINNET_MIN_SIRIUS_CONFIRMATIONS} (got ${JSON.stringify(env.SIRIUS_BRIDGE_MIN_CONFIRMATIONS)}).`
+    );
+  }
+  if (
+    cfg.siriusConfirmationsValid === false ||
+    !Number.isInteger(cfg.minSiriusConfirmations) ||
+    cfg.minSiriusConfirmations < MAINNET_MIN_SIRIUS_CONFIRMATIONS ||
+    cfg.minSiriusConfirmations >= Number.MAX_SAFE_INTEGER
+  ) {
+    throw new Error(
+      `FAIL-CLOSED ON MAINNET: Resolved minSiriusConfirmations (${String(cfg.minSiriusConfirmations)}) is invalid or below ${MAINNET_MIN_SIRIUS_CONFIRMATIONS}.`
+    );
   }
 
   // Enforce isolated BSC signers on Mainnet (no in-process validator signing inside clob-api)
@@ -1288,8 +1437,14 @@ function buildDepositTransferId(bscChainId, vaultAddress, depositId) {
 
 /**
  * Verifies a BSC Vault Deposited(...) event from tx receipt and persists state in bridge_transfers.
+ * rc-9 (Hunt #19 M-1 / Review H-1): On Mainnet, enforces multi-RPC agreement (>= 2 distinct providers
+ * agreeing on receipt status, blockNumber, blockHash, and canonical Deposited log tuple) before
+ * indexing or confirming any deposit!
  */
-async function verifyAndIndexBscVaultDeposit(bscTxHash, { overrideProvider = null, overrideConfig = null, customDb = null } = {}) {
+async function verifyAndIndexBscVaultDeposit(
+  bscTxHash,
+  { overrideProvider = null, overrideProviders = null, overrideConfig = null, customDb = null, minAgreement = null } = {}
+) {
   const cfg = overrideConfig || getActiveBridgeConfig();
   const cleanHash = String(bscTxHash || '').trim().toLowerCase();
   if (!/^0x[0-9a-f]{64}$/.test(cleanHash)) {
@@ -1298,17 +1453,49 @@ async function verifyAndIndexBscVaultDeposit(bscTxHash, { overrideProvider = nul
   if (!ethers.isAddress(cfg.vaultAddress)) {
     return { ok: false, code: 'VAULT_NOT_CONFIGURED', error: 'BSC Vault contract address not configured' };
   }
+  if (cfg.isMainnet && !cfg.ready) {
+    return { ok: false, code: 'MAINNET_BRIDGE_DISABLED', error: 'BSC Mainnet bridge is not ready/configured' };
+  }
 
-  const runWithProvider = async (provider) => {
-    const [receipt, latestBlock] = await Promise.all([
+  const requiredAgreement =
+    minAgreement !== null && minAgreement !== undefined
+      ? Number(minAgreement)
+      : (cfg.isMainnet ? Math.max(2, Number(cfg.minBscRpcAgreement) || 2) : 1);
+  if (!Number.isInteger(requiredAgreement) || requiredAgreement < (cfg.isMainnet ? 2 : 1)) {
+    return { ok: false, code: 'INVALID_BSC_RPC_AGREEMENT', error: 'Invalid BSC RPC agreement requirement' };
+  }
+
+  const providers = Array.isArray(overrideProviders)
+    ? overrideProviders.filter(Boolean)
+    : overrideProvider
+      ? [overrideProvider]
+      : (cfg.bscRpcUrls || []).map((url) => new ethers.JsonRpcProvider(url, cfg.bscChainId, { staticNetwork: true }));
+
+  if (providers.length < requiredAgreement) {
+    return {
+      ok: false,
+      code: 'INSUFFICIENT_BSC_RPC_AGREEMENT',
+      error: `Need at least ${requiredAgreement} independent BSC RPC provider(s) for deposit verification (got ${providers.length})`,
+    };
+  }
+
+  const iface = new ethers.Interface(BRIDGE_ABI.vaultAbi);
+
+  const queryProvider = async (provider) => {
+    const [receipt, latestBlockRaw] = await Promise.all([
       provider.getTransactionReceipt(cleanHash),
       provider.getBlockNumber(),
     ]);
-    if (!receipt) return { ok: false, code: 'TX_NOT_FOUND', error: 'BSC transaction not yet mined' };
-    if (receipt.status !== 1) return { ok: false, code: 'TX_REVERTED', error: 'BSC transaction reverted on-chain' };
-
-    const confirmations = Math.max(0, Number(latestBlock) - Number(receipt.blockNumber) + 1);
-    const iface = new ethers.Interface(BRIDGE_ABI.vaultAbi);
+    const latestBlock = Number(latestBlockRaw);
+    if (!Number.isSafeInteger(latestBlock) || latestBlock < 0) {
+      return { status: 'error', error: new Error('Invalid BSC latestBlock') };
+    }
+    if (!receipt) {
+      return { status: 'not_found', latestBlock };
+    }
+    if (receipt.status !== 1) {
+      return { status: 'reverted', latestBlock };
+    }
 
     const matchedDeposits = [];
     for (const log of receipt.logs || []) {
@@ -1316,139 +1503,271 @@ async function verifyAndIndexBscVaultDeposit(bscTxHash, { overrideProvider = nul
       try {
         const parsed = iface.parseLog(log);
         if (parsed && parsed.name === 'Deposited') {
-          matchedDeposits.push(parsed.args);
+          matchedDeposits.push({
+            logIndex: Number(log.index ?? log.logIndex ?? 0),
+            depositId: parsed.args.depositId.toString(),
+            token: String(parsed.args.token || '').toLowerCase(),
+            sender: String(parsed.args.sender || '').toLowerCase(),
+            amountWei: BigInt(parsed.args.amountWei).toString(),
+            siriusAtomic: BigInt(parsed.args.siriusAtomic).toString(),
+            siriusAddress: String(parsed.args.siriusAddress || '').trim(),
+            args: parsed.args,
+          });
         }
       } catch (_) {}
     }
     if (matchedDeposits.length === 0) {
-      return { ok: false, code: 'NO_DEPOSIT_EVENT', error: 'No Deposited event emitted by official SiriusBridgeVault' };
+      return { status: 'no_deposit_event', latestBlock };
     }
 
-    const finalConfirmed = confirmations >= cfg.minBscConfirmations;
-    const savedTransfers = [];
-    const invalidDeposits = [];
-    let firstError = null;
-
-    for (const matched of matchedDeposits) {
-      const depositId = matched.depositId.toString();
-      const tokenAddr = String(matched.token).toLowerCase();
-      const tokenSym =
-        tokenAddr === ethers.ZeroAddress.toLowerCase()
-          ? 'BNB'
-          : tokenAddr === cfg.usdtContract.toLowerCase()
-            ? 'USDT'
-            : null;
-      if (!tokenSym) {
-        if (!firstError) firstError = { ok: false, code: 'UNRECOGNIZED_TOKEN', error: `Unsupported deposit token ${matched.token}` };
-        continue;
-      }
-
-      const siriusCheck = validateSiriusAddress(matched.siriusAddress, cfg.siriusNetworkType);
-      if (!siriusCheck.valid) {
-        // Hunt #12 M-2 / Hunt #14 M-5: Never drop a typo'd on-chain BSC deposit silently — record a terminal
-        // FAILED_PERMANENT operator-review row in SQLite and return invalidDeposit metadata for immediate alert!
-        const rawBadAddr = String(matched.siriusAddress || '').trim().slice(0, 64);
-        const badAmtWei = matched.amountWei !== undefined ? String(matched.amountWei) : '0';
-        const badAmtAtomic = matched.siriusAtomic !== undefined ? String(matched.siriusAtomic) : '0';
-        const badSender = String(matched.sender || receipt.from || '');
-        const badTransferId = `DEP_INVALID_${cleanHash}_${depositId}`;
-        try {
-          clobDb.upsertBridgeTransfer(
-            {
-              transferId: badTransferId,
-              direction: 'BSC_TO_SIRIUS',
-              networkEnv: cfg.networkEnv,
-              token: tokenSym,
-              amountAtomic: badAmtAtomic,
-              amountWei: badAmtWei,
-              feeWei: '0',
-              netPayoutWei: badAmtWei,
-              sourceTxHash: cleanHash,
-              sourceBlock: Number(receipt.blockNumber),
-              confirmations,
-              sourceAddress: badSender.toLowerCase(),
-              destAddress: rawBadAddr || 'INVALID_SIRIUS_ADDRESS',
-              status: 'FAILED_PERMANENT',
-              errorMessage: `INVALID_SIRIUS_ADDRESS: ${siriusCheck.error || 'checksum failed'}`,
-            },
-            customDb
-          );
-        } catch (_) {}
-        const invEntry = {
-          transferId: badTransferId,
-          depositId,
-          token: tokenSym,
-          amountWei: badAmtWei,
-          amountAtomic: badAmtAtomic,
-          siriusAddress: rawBadAddr,
-          depositor: badSender,
-          bscTxHash: cleanHash,
-          blockNumber: Number(receipt.blockNumber),
-          error: siriusCheck.error,
-        };
-        invalidDeposits.push(invEntry);
-        if (!firstError) {
-          firstError = {
-            ok: false,
-            code: 'INVALID_SIRIUS_ADDRESS',
-            error: siriusCheck.error,
-            invalidDeposit: invEntry,
-            invalidDeposits,
-          };
-        }
-        continue;
-      }
-
-      const amountWei = BigInt(matched.amountWei);
-      const amountAtomic = BigInt(matched.siriusAtomic);
-      if (amountAtomic * BSC_TO_SIRIUS_SCALE !== amountWei || amountAtomic <= 0n) {
-        if (!firstError) firstError = { ok: false, code: 'QUANTIZATION_MISMATCH', error: 'Event amountWei / siriusAtomic invariant mismatch' };
-        continue;
-      }
-
-      const transferId = buildDepositTransferId(cfg.bscChainId, cfg.vaultAddress, depositId);
-      const existingRow = clobDb.getBridgeTransferById(transferId, customDb);
-      const nextStatus = preserveOrAdvanceTransferStatus(existingRow, finalConfirmed ? 'CONFIRMING' : 'DETECTED');
-
-      const saved = clobDb.upsertBridgeTransfer(
-        {
-          transferId,
-          direction: 'BSC_TO_SIRIUS',
-          networkEnv: cfg.networkEnv,
-          token: tokenSym,
-          amountAtomic: amountAtomic.toString(),
-          amountWei: amountWei.toString(),
-          feeWei: '0',
-          netPayoutWei: amountWei.toString(),
-          sourceTxHash: cleanHash,
-          sourceBlock: Number(receipt.blockNumber),
-          confirmations,
-          sourceAddress: ethers.getAddress(matched.sender),
-          destAddress: siriusCheck.address,
-          status: nextStatus,
-        },
-        customDb
-      );
-      savedTransfers.push(saved);
-    }
-
-    if (savedTransfers.length === 0) {
-      return firstError || { ok: false, code: 'NO_VALID_DEPOSIT_EVENT', error: 'No valid Deposited event found in receipt' };
-    }
+    const fingerprint = JSON.stringify({
+      txHash: cleanHash,
+      status: Number(receipt.status),
+      blockNumber: Number(receipt.blockNumber),
+      blockHash: receipt.blockHash ? String(receipt.blockHash).toLowerCase() : '',
+      deposits: matchedDeposits.map((d) => ({
+        logIndex: d.logIndex,
+        depositId: d.depositId,
+        token: d.token,
+        sender: d.sender,
+        amountWei: d.amountWei,
+        siriusAtomic: d.siriusAtomic,
+        siriusAddress: d.siriusAddress,
+      })),
+    });
 
     return {
-      ok: true,
-      finalConfirmed,
-      confirmations,
-      requiredConfirmations: cfg.minBscConfirmations,
-      transfer: savedTransfers[0],
-      transfers: savedTransfers,
-      invalidDeposits,
+      status: 'ok',
+      receipt,
+      latestBlock,
+      matchedDeposits,
+      fingerprint,
     };
   };
 
-  if (overrideProvider) return await runWithProvider(overrideProvider);
-  return await withBscRpcFailover(runWithProvider, cfg);
+  let agreedResult = null;
+  let conservativeLatestBlock = 0;
+
+  if (requiredAgreement === 1) {
+    // Testnet single-RPC failover mode (preserves fast failover when agreement=1)
+    let lastErr = null;
+    for (const provider of providers) {
+      try {
+        const res = await queryProvider(provider);
+        if (res.status === 'ok') {
+          agreedResult = res;
+          conservativeLatestBlock = res.latestBlock;
+          break;
+        }
+        if (res.status === 'not_found') return { ok: false, code: 'TX_NOT_FOUND', error: 'BSC transaction not yet mined' };
+        if (res.status === 'reverted') return { ok: false, code: 'TX_REVERTED', error: 'BSC transaction reverted on-chain' };
+        if (res.status === 'no_deposit_event') {
+          return { ok: false, code: 'NO_DEPOSIT_EVENT', error: 'No Deposited event emitted by official SiriusBridgeVault' };
+        }
+        lastErr = res.error || new Error('BSC RPC deposit query failed');
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (!agreedResult) {
+      throw lastErr || new Error('All BSC RPC endpoints failed');
+    }
+  } else {
+    // Mainnet multi-RPC consensus mode: require >= requiredAgreement providers with identical deposit receipt fingerprint
+    const settled = await Promise.allSettled(providers.map((p) => queryProvider(p)));
+    const okByFingerprint = new Map();
+    let notFoundCount = 0;
+    let revertedCount = 0;
+    let noEventCount = 0;
+    let lastErr = null;
+
+    for (const s of settled) {
+      if (s.status !== 'fulfilled') {
+        lastErr = s.reason;
+        continue;
+      }
+      const r = s.value;
+      if (r.status === 'ok') {
+        if (!okByFingerprint.has(r.fingerprint)) okByFingerprint.set(r.fingerprint, []);
+        okByFingerprint.get(r.fingerprint).push(r);
+      } else if (r.status === 'not_found') {
+        notFoundCount += 1;
+      } else if (r.status === 'reverted') {
+        revertedCount += 1;
+      } else if (r.status === 'no_deposit_event') {
+        noEventCount += 1;
+      } else if (r.error) {
+        lastErr = r.error;
+      }
+    }
+
+    if (okByFingerprint.size > 0) {
+      const groups = Array.from(okByFingerprint.values()).sort((a, b) => b.length - a.length);
+      const best = groups[0];
+      const secondBest = groups[1] || null;
+      if (best.length >= requiredAgreement && (!secondBest || best.length > secondBest.length)) {
+        agreedResult = best[0];
+        conservativeLatestBlock = best.reduce((min, item) => Math.min(min, item.latestBlock), best[0].latestBlock);
+      } else if (groups.length > 1) {
+        return {
+          ok: false,
+          code: 'BSC_RPC_DEPOSIT_MISMATCH',
+          error: `Independent BSC RPC endpoints returned conflicting Deposited receipts for ${cleanHash}`,
+        };
+      } else {
+        return {
+          ok: false,
+          code: 'INSUFFICIENT_BSC_RPC_AGREEMENT',
+          error: `Only ${best.length}/${requiredAgreement} BSC RPC endpoint(s) confirmed identical Deposited receipt for ${cleanHash}`,
+        };
+      }
+    } else if (revertedCount >= requiredAgreement) {
+      return { ok: false, code: 'TX_REVERTED', error: 'BSC transaction reverted on-chain' };
+    } else if (noEventCount >= requiredAgreement) {
+      return { ok: false, code: 'NO_DEPOSIT_EVENT', error: 'No Deposited event emitted by official SiriusBridgeVault' };
+    } else if (notFoundCount >= requiredAgreement) {
+      return { ok: false, code: 'TX_NOT_FOUND', error: 'BSC transaction not yet mined' };
+    } else {
+      return {
+        ok: false,
+        code: 'INSUFFICIENT_BSC_RPC_AGREEMENT',
+        error: lastErr ? `BSC RPC deposit consensus unavailable: ${lastErr.message}` : `Fewer than ${requiredAgreement} BSC RPC endpoints agreed for ${cleanHash}`,
+      };
+    }
+  }
+
+  const receipt = agreedResult.receipt;
+  const confirmations = Math.max(0, Number(conservativeLatestBlock) - Number(receipt.blockNumber) + 1);
+  const matchedDeposits = agreedResult.matchedDeposits.map((d) => d.args);
+
+  // NaN-safe & floor-safe confirmation gate (Hunt #18 M-1)
+  const minRequiredBscConf =
+    Number.isInteger(cfg.minBscConfirmations) &&
+    cfg.minBscConfirmations >= (cfg.isMainnet ? MAINNET_MIN_BSC_CONFIRMATIONS : 1) &&
+    cfg.minBscConfirmations < Number.MAX_SAFE_INTEGER
+      ? cfg.minBscConfirmations
+      : Number.MAX_SAFE_INTEGER;
+  const finalConfirmed = confirmations >= minRequiredBscConf;
+  const savedTransfers = [];
+  const invalidDeposits = [];
+  let firstError = null;
+
+  for (const matched of matchedDeposits) {
+    const depositId = matched.depositId.toString();
+    const tokenAddr = String(matched.token).toLowerCase();
+    const tokenSym =
+      tokenAddr === ethers.ZeroAddress.toLowerCase()
+        ? 'BNB'
+        : tokenAddr === cfg.usdtContract.toLowerCase()
+          ? 'USDT'
+          : null;
+    if (!tokenSym) {
+      if (!firstError) firstError = { ok: false, code: 'UNRECOGNIZED_TOKEN', error: `Unsupported deposit token ${matched.token}` };
+      continue;
+    }
+
+    const siriusCheck = validateSiriusAddress(matched.siriusAddress, cfg.siriusNetworkType);
+    if (!siriusCheck.valid) {
+      // Hunt #12 M-2 / Hunt #14 M-5: Never drop a typo'd on-chain BSC deposit silently — record a terminal
+      // FAILED_PERMANENT operator-review row in SQLite and return invalidDeposit metadata for immediate alert!
+      const rawBadAddr = String(matched.siriusAddress || '').trim().slice(0, 64);
+      const badAmtWei = matched.amountWei !== undefined ? String(matched.amountWei) : '0';
+      const badAmtAtomic = matched.siriusAtomic !== undefined ? String(matched.siriusAtomic) : '0';
+      const badSender = String(matched.sender || receipt.from || '');
+      const badTransferId = `DEP_INVALID_${cleanHash}_${depositId}`;
+      try {
+        clobDb.upsertBridgeTransfer(
+          {
+            transferId: badTransferId,
+            direction: 'BSC_TO_SIRIUS',
+            networkEnv: cfg.networkEnv,
+            token: tokenSym,
+            amountAtomic: badAmtAtomic,
+            amountWei: badAmtWei,
+            feeWei: '0',
+            netPayoutWei: badAmtWei,
+            sourceTxHash: cleanHash,
+            sourceBlock: Number(receipt.blockNumber),
+            confirmations,
+            sourceAddress: badSender.toLowerCase(),
+            destAddress: rawBadAddr || 'INVALID_SIRIUS_ADDRESS',
+            status: 'FAILED_PERMANENT',
+            errorMessage: `INVALID_SIRIUS_ADDRESS: ${siriusCheck.error || 'checksum failed'}`,
+          },
+          customDb
+        );
+      } catch (_) {}
+      const invEntry = {
+        transferId: badTransferId,
+        depositId,
+        token: tokenSym,
+        amountWei: badAmtWei,
+        amountAtomic: badAmtAtomic,
+        siriusAddress: rawBadAddr,
+        depositor: badSender,
+        bscTxHash: cleanHash,
+        blockNumber: Number(receipt.blockNumber),
+        error: siriusCheck.error,
+      };
+      invalidDeposits.push(invEntry);
+      if (!firstError) {
+        firstError = {
+          ok: false,
+          code: 'INVALID_SIRIUS_ADDRESS',
+          error: siriusCheck.error,
+          invalidDeposit: invEntry,
+          invalidDeposits,
+        };
+      }
+      continue;
+    }
+
+    const amountWei = BigInt(matched.amountWei);
+    const amountAtomic = BigInt(matched.siriusAtomic);
+    if (amountAtomic * BSC_TO_SIRIUS_SCALE !== amountWei || amountAtomic <= 0n) {
+      if (!firstError) firstError = { ok: false, code: 'QUANTIZATION_MISMATCH', error: 'Event amountWei / siriusAtomic invariant mismatch' };
+      continue;
+    }
+
+    const transferId = buildDepositTransferId(cfg.bscChainId, cfg.vaultAddress, depositId);
+    const existingRow = clobDb.getBridgeTransferById(transferId, customDb);
+    const nextStatus = preserveOrAdvanceTransferStatus(existingRow, finalConfirmed ? 'CONFIRMING' : 'DETECTED');
+
+    const saved = clobDb.upsertBridgeTransfer(
+      {
+        transferId,
+        direction: 'BSC_TO_SIRIUS',
+        networkEnv: cfg.networkEnv,
+        token: tokenSym,
+        amountAtomic: amountAtomic.toString(),
+        amountWei: amountWei.toString(),
+        feeWei: '0',
+        netPayoutWei: amountWei.toString(),
+        sourceTxHash: cleanHash,
+        sourceBlock: Number(receipt.blockNumber),
+        confirmations,
+        sourceAddress: ethers.getAddress(matched.sender),
+        destAddress: siriusCheck.address,
+        status: nextStatus,
+      },
+      customDb
+    );
+    savedTransfers.push(saved);
+  }
+
+  if (savedTransfers.length === 0) {
+    return firstError || { ok: false, code: 'NO_VALID_DEPOSIT_EVENT', error: 'No valid Deposited event found in receipt' };
+  }
+
+  return {
+    ok: true,
+    finalConfirmed,
+    confirmations,
+    requiredConfirmations: minRequiredBscConf,
+    transfer: savedTransfers[0],
+    transfers: savedTransfers,
+    invalidDeposits,
+  };
 }
 
 const inFlightWithdrawals = new Map(); // siriusTxHash -> Promise
@@ -1645,7 +1964,13 @@ async function _processSiriusWithdrawalTxInner(
   if (!quote.ok) return quote;
 
   const transferId = `OUT:${cleanHash}`;
-  if (confirmations < cfg.minSiriusConfirmations) {
+  const minRequiredSiriusConf =
+    Number.isInteger(cfg.minSiriusConfirmations) &&
+    cfg.minSiriusConfirmations >= (cfg.isMainnet ? MAINNET_MIN_SIRIUS_CONFIRMATIONS : 1) &&
+    cfg.minSiriusConfirmations < Number.MAX_SAFE_INTEGER
+      ? cfg.minSiriusConfirmations
+      : Number.MAX_SAFE_INTEGER;
+  if (!(confirmations >= minRequiredSiriusConf)) {
     const preConfirmStatus = preserveOrAdvanceTransferStatus(existing, 'CONFIRMING');
     const saved = clobDb.upsertBridgeTransfer(
       {
@@ -1670,7 +1995,7 @@ async function _processSiriusWithdrawalTxInner(
       ok: true,
       finalConfirmed: false,
       confirmations,
-      requiredConfirmations: cfg.minSiriusConfirmations,
+      requiredConfirmations: minRequiredSiriusConf,
       transfer: saved,
       proof: null,
     };
@@ -1901,6 +2226,8 @@ module.exports = {
   loadBridgeCircuitBreakerState,
   getBridgeCircuitBreakerStatus,
   readSecretEnv,
+  isAllowedMainnetBscRpcUrl,
+  parseStrictCanonicalPositiveInt,
   getRemoteBscSignerEndpoints,
   refreshRemoteSignerMetadata,
 };
