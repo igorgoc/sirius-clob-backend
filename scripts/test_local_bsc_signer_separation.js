@@ -395,6 +395,15 @@ async function run() {
         assert.ok(yaml.includes('\n  bsc-signer-net:'), `${file} must declare dedicated bsc-signer-net network`);
         const s1Section = yaml.split('  signer-1:')[1].split('  bsc-signer-1:')[0];
         assert.ok(!s1Section.includes('bsc-signer-net'), `${file} signer-1..3 must NOT attach to bsc-signer-net`);
+        assert.strictEqual(
+          (s1Section.match(/profiles:\s*\["legacy-clob"\]/g) || []).length,
+          3,
+          `${file} legacy signer-1..3 must be gated behind profiles: ["legacy-clob"] (OFF by default)`
+        );
+        assert.ok(
+          !apiSection.includes('- signer-1') && !apiSection.includes('- signer-2') && !apiSection.includes('- signer-3'),
+          `${file} clob-api must NOT depend on legacy signer-1..3`
+        );
       }
     });
 
