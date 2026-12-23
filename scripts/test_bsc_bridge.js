@@ -3117,7 +3117,9 @@ function createTempDb() {
         const matches = [...composeSrc.matchAll(/SIRIUS_SIGNER_RPC_URLS:\s*(.+)/g)];
         assert.ok(matches.length >= 3, `${composeFile} must configure SIRIUS_SIGNER_RPC_URLS for all 3 signers`);
         for (const m of matches) {
-          const urls = m[1].trim().split(',').map((u) => u.trim()).filter(Boolean);
+          const rawExpr = m[1].trim();
+          const defaultExpr = rawExpr.replace(/^\$\{[A-Z0-9_]+:-([^}]+)\}$/, '$1');
+          const urls = defaultExpr.split(',').map((u) => u.trim()).filter(Boolean);
           assert.ok(urls.length >= 1, `${composeFile} SIRIUS_SIGNER_RPC_URLS must be non-empty`);
           for (const u of urls) {
             assert.ok(u.startsWith('https://'), `${composeFile} has non-HTTPS signer RPC URL: ${u}`);
@@ -3807,6 +3809,140 @@ function createTempDb() {
         else process.env[k] = savedEnv[k];
       }
       try { fs.rmSync(tmpDbDir, { recursive: true, force: true }); } catch (_) {}
+    }
+  });
+
+  await test('42. rc-10 (Hunt #20 B-1/B-2/B-3 & Hunt #21 M-2/L-4/L-6): distinct-host BSC RPC dedupe, B-3 failover, USDT sweep parity & update_sirius -s check', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const quorum = require('../dashboard/bsc_bridge_quorum');
+    const clobDb = require('../dashboard/clob_db');
+    // 1. B-2: Same-host different-path BSC RPC URLs collapse to 1 -> rejected on Mainnet
+    const saved = {};
+    const keys = [
+      'SIRIUS_NETWORK', 'BRIDGE_MODE', 'BSC_MAINNET_BRIDGE_ENABLED', 'BSC_MAINNET_RPC_URLS',
+      'BSC_MAINNET_VAULT_ADDRESS', 'BSC_MAINNET_FACTORY_ADDRESS', 'BSC_MAINNET_TIMELOCK_ADDRESS',
+      'SIRIUS_USDT_MOSAIC_ID', 'SIRIUS_BNB_MOSAIC_ID', 'SIRIUS_MAINNET_BRIDGE_ADDRESS',
+      'SIRIUS_MAINNET_HOT_FLOAT_ADDRESS', 'SIRIUS_MAINNET_COLD_ISSUER_ADDRESS',
+      'BSC_MAINNET_BNB_MAX_SINGLE', 'BSC_MAINNET_BNB_MAX_DAILY', 'BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT',
+      'SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT', 'BSC_MAINNET_USDT_MAX_SINGLE', 'BSC_MAINNET_USDT_MAX_DAILY',
+      'BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT', 'SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT', 'BSC_BRIDGE_THRESHOLD',
+    ];
+    for (const k of keys) saved[k] = process.env[k];
+    try {
+      Object.assign(process.env, {
+        SIRIUS_NETWORK: 'mainnet',
+        BRIDGE_MODE: 'single_host_capped',
+        BSC_MAINNET_BRIDGE_ENABLED: 'true',
+        BSC_MAINNET_VAULT_ADDRESS: '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3',
+        BSC_MAINNET_FACTORY_ADDRESS: '0xE71D982122d597842aA8Bee924de26250DbA8132',
+        BSC_MAINNET_TIMELOCK_ADDRESS: '0x8D06a6D31B625FD143deE45179e21B7E324EB9a0',
+        BSC_MAINNET_RPC_URLS: 'https://bsc.example.com/rpc/a,https://bsc.example.com/rpc/b',
+        SIRIUS_USDT_MOSAIC_ID: 'AAAAAAAAAAAAAAAA',
+        SIRIUS_BNB_MOSAIC_ID: 'BBBBBBBBBBBBBBBB',
+        SIRIUS_MAINNET_BRIDGE_ADDRESS: 'XC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV',
+        SIRIUS_MAINNET_HOT_FLOAT_ADDRESS: 'XCVBGX22LJSOBSXNYNCD5DTGEBSSGTNYWWA6N3HR',
+        SIRIUS_MAINNET_COLD_ISSUER_ADDRESS: 'XC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV',
+        BSC_MAINNET_BNB_MAX_SINGLE: '0.25',
+        BSC_MAINNET_BNB_MAX_DAILY: '1',
+        BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT: '5',
+        SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT: '2',
+        BSC_MAINNET_USDT_MAX_SINGLE: '100',
+        BSC_MAINNET_USDT_MAX_DAILY: '500',
+        BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT: '2500',
+        SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT: '1000',
+        BSC_BRIDGE_THRESHOLD: '2',
+      });
+      const sameHostCfg = quorum.getActiveBridgeConfig();
+      assert.strictEqual(sameHostCfg.bscRpcUrls.length, 1, 'Same-host two-path URLs must dedupe to 1');
+      assert.throws(() => quorum.assertMainnetSingleHostCappedBoot(sameHostCfg), /at least 2 distinct HTTPS/);
+
+      // Loopback/private IP HTTPS URLs must also be rejected on Mainnet
+      process.env.BSC_MAINNET_RPC_URLS = 'https://127.0.0.1:8545,https://10.0.0.2:8545';
+      const privCfg = quorum.getActiveBridgeConfig();
+      assert.strictEqual(privCfg.bscRpcUrls.length, 0, 'Loopback/RFC1918 HTTPS URLs must be rejected on Mainnet');
+
+      // 2. B-3: requiredAgreement=1 tries 2nd provider when 1st returns not_found
+      const laggingProv = { getTransactionReceipt: async () => null, getBlockNumber: async () => 100 };
+      const vIface = new ethers.Interface(quorum.BRIDGE_ABI.vaultAbi);
+      const testCfg = {
+        ...quorum.getActiveBridgeConfig(),
+        isMainnet: false,
+        networkEnv: 'testnet2',
+        ready: true,
+        contractsDeployed: true,
+        minBscRpcAgreement: 1,
+        minBscConfirmations: 1,
+        vaultAddress: '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3',
+        tokens: {
+          BNB: {
+            symbol: 'BNB',
+            bscTokenAddress: ethers.ZeroAddress,
+            siriusMosaicId: '3CC1D3CE7447B6F9',
+            minDepositAtomic: 1_000n,
+            maxSingleWithdrawAtomic: 10_000_000n,
+            maxTotalDepositAtomic: 500_000_000n,
+            feeBps: 15,
+            minFeeAtomic: 2_000n,
+          },
+        },
+      };
+      const depLog = vIface.encodeEventLog('Deposited', [
+        901n,
+        ethers.ZeroAddress,
+        '0x1111111111111111111111111111111111111111',
+        ethers.parseEther('0.05'),
+        50_000n,
+        'VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV',
+      ]);
+      const freshProv = {
+        getBlockNumber: async () => 120,
+        getTransactionReceipt: async () => ({
+          status: 1,
+          blockNumber: 115,
+          blockHash: '0x' + 'aa'.repeat(32),
+          logs: [{ address: testCfg.vaultAddress, topics: depLog.topics, data: depLog.data }],
+        }),
+      };
+      const tmpDbDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'rc10-b3-'));
+      const tmpDb = clobDb.getDb(path.join(tmpDbDir, 'test.db'));
+      try {
+        const b3Res = await quorum.verifyAndIndexBscVaultDeposit('0x' + 'ee'.repeat(32), {
+          overrideProviders: [laggingProv, freshProv],
+          overrideConfig: testCfg,
+          customDb: tmpDb,
+        });
+        assert.strictEqual(b3Res.ok, true, `B-3 failover must succeed via 2nd provider: ${JSON.stringify(b3Res)}`);
+      } finally {
+        tmpDb.close();
+        try { fs.rmSync(tmpDbDir, { recursive: true, force: true }); } catch (_) {}
+      }
+
+      // 3. Static assertions for M-2 (USDT sweep parity), L-4 (update_sirius -s), L-6 (env.template)
+      const relayerSrc = fs.readFileSync(path.join(__dirname, '../dashboard/bridge_relayer.js'), 'utf8');
+      assert.strictEqual(
+        relayerSrc.includes('verifyAndIndexBscVaultDeposit(rec.hash, { overrideProvider: provider, overrideConfig: cfg, customDb })'),
+        false,
+        'USDT sweep branch must not pass overrideProvider unconditionally on Mainnet'
+      );
+      const updSrc = fs.readFileSync(path.join(__dirname, '../scripts/update_sirius.sh'), 'utf8');
+      assert.ok(updSrc.includes('[ ! -s "$RAM_DIR/bsc_bridge_validator_1_pk" ]'), 'update_sirius.sh must use -s (non-empty) gate');
+      const envTpl = fs.readFileSync(path.join(__dirname, '../env.template'), 'utf8');
+      for (const reqVar of [
+        'CLOB_CORS_ALLOWED_ORIGINS',
+        'CLOB_WS_ALLOWED_ORIGINS',
+        'BSC_BRIDGE_MIN_CONFIRMATIONS',
+        'SIRIUS_BRIDGE_MIN_CONFIRMATIONS',
+        'SIRIUS_SIGNER_RPC_URLS',
+        'SIRIUS_SIGNER_MIN_RPC_AGREEMENT',
+      ]) {
+        assert.ok(envTpl.includes(reqVar), `env.template must document ${reqVar}`);
+      }
+    } finally {
+      for (const k of keys) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
     }
   });
 

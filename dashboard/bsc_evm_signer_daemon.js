@@ -84,11 +84,53 @@ function initSignerDb(dbPath) {
   return db;
 }
 
-function isAllowedSignerRpcUrl(url) {
-  const s = String(url || '').trim();
-  if (/^https:\/\//i.test(s)) return true;
-  if (/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(s)) return true;
+function isPrivateOrLoopbackHost(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === 'localhost' || h === '::1' || h === '0.0.0.0' || h.endsWith('.localhost')) return true;
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return true;
+  const m172 = h.match(/^172\.(\d{1,3})\./);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
   return false;
+}
+
+function isAllowedSignerRpcUrl(url, { isMainnet = false } = {}) {
+  const s = String(url || '').trim();
+  if (!s) return false;
+  try {
+    const parsed = new URL(s);
+    if (parsed.username || parsed.password) return false;
+    if (!parsed.hostname) return false;
+    if (parsed.protocol === 'https:') {
+      if (isMainnet && isPrivateOrLoopbackHost(parsed.hostname)) return false;
+      return true;
+    }
+    if (!isMainnet && parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')) {
+      return true;
+    }
+    return false;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * rc-10 (Hunt #21 M-1): Deduplicate Sirius signer RPC endpoints strictly by lowercase hostname
+ * so two paths, ports, or host-casing variants on the same server NEVER count as 2 independent nodes!
+ */
+function canonicalSignerRpcHostKey(rawUrl, { isMainnet = false } = {}) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    const host = parsed.hostname.toLowerCase();
+    // On non-Mainnet loopback only, preserve port so local multi-port test harnesses remain distinct.
+    // On Mainnet (where loopback is refused) and all remote hosts, dedupe strictly by hostname.
+    if (!isMainnet && (host === '127.0.0.1' || host === 'localhost')) {
+      return `${host}:${parsed.port || ''}`;
+    }
+    return host;
+  } catch (_) {
+    return String(rawUrl || '').trim().toLowerCase();
+  }
 }
 
 /**
@@ -125,23 +167,40 @@ function canonicalBurnFingerprint(txJson, cleanHash) {
   });
 }
 
-async function defaultFetchSiriusTxAndHeight(rpcUrlsInput, cleanHash, { minAgreement = 1, fetchFn = fetch } = {}) {
+async function defaultFetchSiriusTxAndHeight(
+  rpcUrlsInput,
+  cleanHash,
+  { minAgreement = 1, isMainnet = false, fetchFn = fetch } = {}
+) {
   const rawUrls = (Array.isArray(rpcUrlsInput) ? rpcUrlsInput : String(rpcUrlsInput || '').split(','))
     .map((u) => String(u || '').trim().replace(/\/$/, ''))
     .filter(Boolean);
-  const urls = Array.from(new Set(rawUrls));
-  if (urls.length === 0) throw new Error('SIRIUS_SIGNER_RPC_URL(S) is not configured');
-  for (const u of urls) {
-    if (!isAllowedSignerRpcUrl(u)) {
+  // rc-10 (Hunt #21 M-1): Dedupe strictly by lowercase hostname (reject same-host case/path duplicates)
+  const urls = [];
+  const seenHosts = new Set();
+  for (const u of rawUrls) {
+    if (!isAllowedSignerRpcUrl(u, { isMainnet })) {
       throw new Error(`Insecure non-HTTPS Sirius signer RPC URL refused: ${u}`);
     }
+    const hostKey = canonicalSignerRpcHostKey(u, { isMainnet });
+    if (!seenHosts.has(hostKey)) {
+      seenHosts.add(hostKey);
+      urls.push(u);
+    }
   }
+  if (urls.length === 0) throw new Error('SIRIUS_SIGNER_RPC_URL(S) is not configured');
 
   const parsedMinAgreement = Number(minAgreement);
   if (!Number.isInteger(parsedMinAgreement) || parsedMinAgreement < 1) {
     throw new Error(`FAIL-CLOSED: Invalid Sirius signer minAgreement (${String(minAgreement)})`);
   }
-  const requiredAgreement = Math.min(urls.length, parsedMinAgreement);
+  // rc-10 (Hunt #21 L-5): Never silently downgrade minAgreement below configured requirement!
+  if (parsedMinAgreement > urls.length) {
+    throw new Error(
+      `FAIL-CLOSED: Sirius signer minAgreement (${parsedMinAgreement}) exceeds distinct configured RPC host count (${urls.length})`
+    );
+  }
+  const requiredAgreement = parsedMinAgreement;
   const results = await Promise.all(
     urls.map(async (base) => {
       try {
@@ -265,39 +324,31 @@ function createBscEvmSignerServer(options = {}) {
   const parsedRpcUrls = (Array.isArray(siriusRpcUrls) ? siriusRpcUrls : String(siriusRpcUrls || '').split(','))
     .map((u) => String(u || '').trim().replace(/\/$/, ''))
     .filter(Boolean);
-  const canonicalUrlKey = (raw) => {
-    try {
-      const parsed = new URL(raw);
-      return `${parsed.origin.toLowerCase()}${parsed.pathname.replace(/\/$/, '')}`;
-    } catch (_) {
-      return raw.toLowerCase();
-    }
-  };
+  // rc-10 (Hunt #21 M-1): Dedupe strictly by lowercase hostname so two paths/ports on the same host count as 1!
   const distinctRpcUrls = [];
   const seenRpcKeys = new Set();
   for (const u of parsedRpcUrls) {
-    const k = canonicalUrlKey(u);
+    if (!options.fetchSiriusTxAndHeight && !isAllowedSignerRpcUrl(u, { isMainnet: cfg.isMainnet })) {
+      throw new Error(
+        `[${nodeName}] FAIL-CLOSED: Non-HTTPS or private/loopback Sirius signer RPC URL refused: ${u}`
+      );
+    }
+    const k = canonicalSignerRpcHostKey(u, { isMainnet: cfg.isMainnet });
     if (!seenRpcKeys.has(k)) {
       seenRpcKeys.add(k);
       distinctRpcUrls.push(u);
     }
   }
   if (!options.fetchSiriusTxAndHeight) {
-    for (const u of distinctRpcUrls) {
-      if (!isAllowedSignerRpcUrl(u)) {
-        throw new Error(`[${nodeName}] FAIL-CLOSED: Non-HTTPS Sirius signer RPC URL refused: ${u}`);
-      }
-    }
-    // Hunt #11 L-3: Fail closed on Mainnet if fewer than 2 distinct Sirius RPC endpoints are configured
+    // Hunt #11 L-3 + Hunt #21 M-1: Fail closed on Mainnet if fewer than 2 distinct HTTPS Sirius RPC hosts are configured
     if (cfg.isMainnet && distinctRpcUrls.length < 2) {
       throw new Error(
-        `[${nodeName}] FAIL-CLOSED: Mainnet isolated signer requires >= 2 distinct HTTPS Sirius RPC URLs (got ${distinctRpcUrls.length})`
+        `[${nodeName}] FAIL-CLOSED: Mainnet isolated signer requires >= 2 distinct HTTPS Sirius RPC URLs (distinct hostnames required; got ${distinctRpcUrls.length})`
       );
     }
   }
-  // rc-9 (Hunt #19 L-1 / Review M-1): Strictly validate SIRIUS_SIGNER_MIN_RPC_AGREEMENT at startup!
+  // rc-9 / rc-10 (Hunt #19 L-1 / Hunt #21 L-5): Strictly validate SIRIUS_SIGNER_MIN_RPC_AGREEMENT at startup!
   // Never coerce typos ("abc", "2x"), whitespace, or "0" down to 1 via Number(...) || 1.
-  const minAllowedAgreement = cfg.isMainnet ? Math.min(2, Math.max(2, distinctRpcUrls.length)) : 1;
   let minRpcAgreement;
   if (options.minRpcAgreement !== undefined) {
     const optParsed = bridgeQuorum.parseStrictCanonicalPositiveInt(String(options.minRpcAgreement));
@@ -347,11 +398,13 @@ function createBscEvmSignerServer(options = {}) {
       `[${nodeName}] FAIL-CLOSED: Invalid SIRIUS_BRIDGE_MIN_CONFIRMATIONS (${JSON.stringify(process.env.SIRIUS_BRIDGE_MIN_CONFIRMATIONS)}; resolved=${String(cfg.minSiriusConfirmations)}, min=${minAllowedSiriusConf})`
     );
   }
-  void minAllowedAgreement;
-
   const fetchSiriusTxAndHeight =
     options.fetchSiriusTxAndHeight ||
-    ((cleanHash) => defaultFetchSiriusTxAndHeight(siriusRpcUrls, cleanHash, { minAgreement: minRpcAgreement }));
+    ((cleanHash) =>
+      defaultFetchSiriusTxAndHeight(distinctRpcUrls, cleanHash, {
+        minAgreement: minRpcAgreement,
+        isMainnet: cfg.isMainnet,
+      }));
 
   // Forbidden burn sender addresses (prevents compromised clob-api self-transfer / hot-float / cold-issuer drain!)
   // Fail closed at startup on BOTH Mainnet AND Testnet soak unless ALL THREE public addresses
@@ -779,6 +832,8 @@ function createBscEvmSignerServer(options = {}) {
           bscChainId: cfg.bscChainId,
           vaultAddress: cfg.vaultAddress,
           minSiriusConfirmations: cfg.minSiriusConfirmations,
+          requiredAgreement: minRpcAgreement,
+          distinctSiriusRpcHosts: distinctRpcUrls.length,
           forbiddenBurnSenders: forbiddenBurnSendersList,
           forbiddenBurnSenderRoles: {
             bridge: requiredBridgeAddr,

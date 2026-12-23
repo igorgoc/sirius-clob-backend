@@ -38,6 +38,7 @@ let tickInFlight = false;
 const settlingDepositHashes = new Set();
 const relayingWithdrawHashes = new Set();
 const depositRetryState = new Map(); // bscTxHash -> { attempts, nextRetryAt, firstStuckAt }
+const scanSkipStreaks = new Map(); // streakKey -> consecutive skip count (rc-10 Review R-3)
 const STUCK_DEPOSIT_ALERT_MS = Math.max(1_000, Number(process.env.BRIDGE_STUCK_DEPOSIT_ALERT_MS) || 300_000);
 // Short 5-minute Sirius Catapult deadline for bridge deposit deliveries:
 // if a node silently drops an announced tx, after 6 minutes (deadline + 60s safety margin)
@@ -167,12 +168,17 @@ async function sweepWatchedForwarders({
           swept += 1;
           relayerMetrics.forwardersSwept += 1;
           clobDb.markForwarderSwept(siriusAddr, customDb);
-          await bridgeQuorum
+          const idxRes = await bridgeQuorum
             .verifyAndIndexBscVaultDeposit(
               rec.hash,
               cfg.isMainnet ? { overrideConfig: cfg, customDb } : { overrideProvider: provider, overrideConfig: cfg, customDb }
             )
-            .catch(() => {});
+            .catch((err) => ({ ok: false, code: 'INDEX_EXCEPTION', error: err?.message || String(err) }));
+          if (!idxRes || !idxRes.ok) {
+            console.warn(
+              `[BridgeRelayer] ⚠️ Post-sweep BNB deposit index deferred (${rec.hash.slice(0, 14)}...): code=${idxRes?.code || 'UNKNOWN'}`
+            );
+          }
         }
       }
     } catch (err) {
@@ -193,9 +199,18 @@ async function sweepWatchedForwarders({
             swept += 1;
             relayerMetrics.forwardersSwept += 1;
             clobDb.markForwarderSwept(siriusAddr, customDb);
-            await bridgeQuorum
-              .verifyAndIndexBscVaultDeposit(rec.hash, { overrideProvider: provider, overrideConfig: cfg, customDb })
-              .catch(() => {});
+            // rc-10 (Hunt #20 B-1 / Hunt #21 M-2): Mirror BNB branch — never collapse Mainnet multi-RPC consensus to 1 provider!
+            const idxRes = await bridgeQuorum
+              .verifyAndIndexBscVaultDeposit(
+                rec.hash,
+                cfg.isMainnet ? { overrideConfig: cfg, customDb } : { overrideProvider: provider, overrideConfig: cfg, customDb }
+              )
+              .catch((err) => ({ ok: false, code: 'INDEX_EXCEPTION', error: err?.message || String(err) }));
+            if (!idxRes || !idxRes.ok) {
+              console.warn(
+                `[BridgeRelayer] ⚠️ Post-sweep USDT deposit index deferred (${rec.hash.slice(0, 14)}...): code=${idxRes?.code || 'UNKNOWN'}`
+              );
+            }
           }
         }
       } catch (err) {
@@ -500,8 +515,26 @@ async function scanAndSettleBscDeposits({
       ? [overrideProvider]
       : (cfg.bscRpcUrls || []).map((u) => new ethers.JsonRpcProvider(u, cfg.bscChainId, { staticNetwork: true }));
   if (candidateProviders.length < requiredBscAgreement) {
+    // rc-10 (Review R-3): Alert operators when Mainnet deposit scanning stalls repeatedly due to < required BSC RPCs
+    const streakKey = `bsc_rpc_skip:${cfg.networkEnv}`;
+    const nextStreak = (scanSkipStreaks.get(streakKey) || 0) + 1;
+    scanSkipStreaks.set(streakKey, nextStreak);
+    if (nextStreak >= 3) {
+      bridgeAlerts
+        .sendBridgeAlert({
+          severity: 'CRITICAL',
+          title: `BSC Deposit Scan Stalled (${cfg.networkEnv})`,
+          message:
+            `Deposit scan skipped ${nextStreak} consecutive ticks: only ${candidateProviders.length}/${requiredBscAgreement} ` +
+            `distinct BSC RPC provider(s) configured/available.`,
+          dedupeKey: `bsc_rpc_agreement_skip:${cfg.networkEnv}`,
+          dedupeWindowMs: 15 * 60 * 1000,
+        })
+        .catch(() => {});
+    }
     return { scannedBlocks: 0, settled: 0, skipped: true, reason: 'INSUFFICIENT_BSC_RPC_AGREEMENT' };
   }
+  scanSkipStreaks.set(`bsc_rpc_skip:${cfg.networkEnv}`, 0);
 
   const cursorKey = `bsc_deposits:${cfg.networkEnv}:${cfg.vaultAddress.toLowerCase()}`;
   const savedCursor = clobDb.getBridgeCursor(cursorKey, customDb);

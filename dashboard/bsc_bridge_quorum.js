@@ -94,6 +94,16 @@ function loadDeploymentManifest(networkKey) {
 const MAINNET_MIN_BSC_CONFIRMATIONS = 15;
 const MAINNET_MIN_SIRIUS_CONFIRMATIONS = 2;
 
+function isPrivateOrLoopbackHost(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === 'localhost' || h === '::1' || h === '0.0.0.0' || h.endsWith('.localhost')) return true;
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return true;
+  const m172 = h.match(/^172\.(\d{1,3})\./);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  return false;
+}
+
 function isAllowedMainnetBscRpcUrl(rawUrl) {
   const s = String(rawUrl || '').trim();
   if (!s) return false;
@@ -101,17 +111,22 @@ function isAllowedMainnetBscRpcUrl(rawUrl) {
     const parsed = new URL(s);
     if (parsed.protocol !== 'https:') return false;
     if (parsed.username || parsed.password) return false;
-    if (!parsed.hostname) return false;
+    if (!parsed.hostname || isPrivateOrLoopbackHost(parsed.hostname)) return false;
     return true;
   } catch (_) {
     return false;
   }
 }
 
+/**
+ * rc-10 (Hunt #20 B-2 / Hunt #21 M-1 / Review R-1): Deduplicate BSC RPC endpoints strictly by
+ * lowercase hostname (ignoring path, query, and port) so two paths/keys on the same host
+ * NEVER satisfy the Mainnet >= 2 independent provider requirement!
+ */
 function canonicalRpcUrlKey(rawUrl) {
   try {
     const parsed = new URL(String(rawUrl || '').trim());
-    return `${parsed.origin.toLowerCase()}${parsed.pathname.replace(/\/+$/, '')}`;
+    return parsed.hostname.toLowerCase();
   } catch (_) {
     return String(rawUrl || '').trim().toLowerCase().replace(/\/+$/, '');
   }
@@ -1105,13 +1120,94 @@ async function refreshRemoteSignerMetadata() {
   return loaded;
 }
 
+const VAULT_VALIDATOR_CACHE_TTL_MS = 60_000;
+const vaultValidatorWhitelistCache = new Map(); // `${vaultLower}:${signerLower}` -> { valid, checkedAtMs }
+const VAULT_IS_VALIDATOR_ABI = ['function isValidator(address) view returns (bool)'];
+
+/**
+ * rc-10 (Hunt #21 L-3): Filter collected remote signer signatures against the on-chain Vault's
+ * active `isValidator(address)` whitelist so a stale/rotated-out or spare signer container
+ * can NEVER cause SiriusBridgeVault._verifyValidatorSignatures() to revert with InvalidOrDuplicateSigner!
+ */
+async function filterEntriesByVaultValidators(
+  entries,
+  cfg,
+  { overrideProvider = null, overrideValidatorWhitelist = null } = {}
+) {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return { filtered: [], rejectedErrors: [], whitelistChecked: false };
+  }
+  if (overrideValidatorWhitelist) {
+    const allow = new Set(
+      Array.from(overrideValidatorWhitelist).map((a) => String(a || '').trim().toLowerCase())
+    );
+    const filtered = [];
+    const rejectedErrors = [];
+    for (const e of entries) {
+      if (allow.has(e.address.toLowerCase())) {
+        filtered.push(e);
+      } else {
+        rejectedErrors.push(`${e.nodeName}: NOT_IN_VAULT_VALIDATOR_SET (${e.address})`);
+      }
+    }
+    return { filtered, rejectedErrors, whitelistChecked: true };
+  }
+
+  const vaultLower = String(cfg.vaultAddress || '').toLowerCase();
+  const nowMs = Date.now();
+  const candidateProviders = overrideProvider
+    ? [overrideProvider]
+    : (cfg.bscRpcUrls || []).map((u) => new ethers.JsonRpcProvider(u, cfg.bscChainId, { staticNetwork: true }));
+  if (!vaultLower || candidateProviders.length === 0) {
+    return { filtered: entries, rejectedErrors: [], whitelistChecked: false };
+  }
+
+  const checkSingle = async (addr) => {
+    const key = `${vaultLower}:${addr.toLowerCase()}`;
+    const cached = vaultValidatorWhitelistCache.get(key);
+    if (cached && nowMs - cached.checkedAtMs < VAULT_VALIDATOR_CACHE_TTL_MS) {
+      return { known: true, valid: cached.valid };
+    }
+    for (const prov of candidateProviders) {
+      try {
+        const vault = new ethers.Contract(cfg.vaultAddress, VAULT_IS_VALIDATOR_ABI, prov);
+        const res = await Promise.race([
+          vault.isValidator(addr),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('isValidator timeout')), 4000)),
+        ]);
+        const valid = Boolean(res);
+        vaultValidatorWhitelistCache.set(key, { valid, checkedAtMs: Date.now() });
+        return { known: true, valid };
+      } catch (_) {}
+    }
+    return { known: false, valid: true };
+  };
+
+  const results = await Promise.all(entries.map((e) => checkSingle(e.address)));
+  const filtered = [];
+  const rejectedErrors = [];
+  let anyKnown = false;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const r = results[i];
+    if (r.known) anyKnown = true;
+    if (r.known && !r.valid) {
+      rejectedErrors.push(`${e.nodeName}: NOT_IN_VAULT_VALIDATOR_SET (${e.address})`);
+      console.warn(`[BridgeQuorum] ⚠️ Dropping non-whitelisted signer ${e.nodeName} (${e.address}) from withdrawal quorum`);
+    } else {
+      filtered.push(e);
+    }
+  }
+  return { filtered, rejectedErrors, whitelistChecked: anyKnown };
+}
+
 /**
  * Independent 2-of-3 EVM validator policy verification + EIP-712 signature generation
  * matching SiriusBridgeVault.sol `_verifyValidatorSignatures` bit-for-bit.
  */
 async function signWithdrawalQuorum(
   { siriusTxHash, token, recipient, amountWei, feeWei, deadline = null },
-  { overrideWallets = null, overrideConfig = null } = {}
+  { overrideWallets = null, overrideConfig = null, overrideProvider = null, overrideValidatorWhitelist = null } = {}
 ) {
   const breaker = getBridgeCircuitBreakerStatus(overrideConfig?.networkEnv || null);
   if (breaker.tripped) {
@@ -1298,12 +1394,18 @@ async function signWithdrawalQuorum(
 
     finalDeadline = attempt.targetDeadline;
     value = attempt.targetValue;
-    const { validEntries, signerErrors } = attempt;
+    const { validEntries: rawValidEntries, signerErrors: rawSignerErrors } = attempt;
+    const wlCheck = await filterEntriesByVaultValidators(rawValidEntries, cfg, {
+      overrideProvider,
+      overrideValidatorWhitelist,
+    });
+    const validEntries = wlCheck.filtered;
+    const signerErrors = [...rawSignerErrors, ...wlCheck.rejectedErrors];
     if (validEntries.length < cfg.threshold) {
       return {
         ok: false,
         code: 'INSUFFICIENT_REMOTE_QUORUM',
-        error: `Only ${validEntries.length}/${cfg.threshold} isolated BSC signers approved withdrawal`,
+        error: `Only ${validEntries.length}/${cfg.threshold} whitelisted isolated BSC signers approved withdrawal`,
         quorumCount: validEntries.length,
         threshold: cfg.threshold,
         signerErrors,
@@ -1314,6 +1416,7 @@ async function signWithdrawalQuorum(
       ok: true,
       quorumCount: validEntries.length,
       threshold: cfg.threshold,
+      whitelistChecked: wlCheck.whitelistChecked,
       domain,
       types: WITHDRAW_EIP712_TYPES,
       value: {
@@ -1549,8 +1652,12 @@ async function verifyAndIndexBscVaultDeposit(
   let conservativeLatestBlock = 0;
 
   if (requiredAgreement === 1) {
-    // Testnet single-RPC failover mode (preserves fast failover when agreement=1)
+    // rc-10 (Hunt #20 B-3): Testnet single-RPC failover mode — do not short-circuit on a lagging first
+    // provider's not_found/reverted/no_deposit_event; try all providers before returning terminal negative status.
     let lastErr = null;
+    let sawReverted = false;
+    let sawNoDepositEvent = false;
+    let sawNotFound = false;
     for (const provider of providers) {
       try {
         const res = await queryProvider(provider);
@@ -1559,10 +1666,17 @@ async function verifyAndIndexBscVaultDeposit(
           conservativeLatestBlock = res.latestBlock;
           break;
         }
-        if (res.status === 'not_found') return { ok: false, code: 'TX_NOT_FOUND', error: 'BSC transaction not yet mined' };
-        if (res.status === 'reverted') return { ok: false, code: 'TX_REVERTED', error: 'BSC transaction reverted on-chain' };
+        if (res.status === 'not_found') {
+          sawNotFound = true;
+          continue;
+        }
+        if (res.status === 'reverted') {
+          sawReverted = true;
+          continue;
+        }
         if (res.status === 'no_deposit_event') {
-          return { ok: false, code: 'NO_DEPOSIT_EVENT', error: 'No Deposited event emitted by official SiriusBridgeVault' };
+          sawNoDepositEvent = true;
+          continue;
         }
         lastErr = res.error || new Error('BSC RPC deposit query failed');
       } catch (err) {
@@ -1570,6 +1684,11 @@ async function verifyAndIndexBscVaultDeposit(
       }
     }
     if (!agreedResult) {
+      if (sawReverted) return { ok: false, code: 'TX_REVERTED', error: 'BSC transaction reverted on-chain' };
+      if (sawNoDepositEvent) {
+        return { ok: false, code: 'NO_DEPOSIT_EVENT', error: 'No Deposited event emitted by official SiriusBridgeVault' };
+      }
+      if (sawNotFound) return { ok: false, code: 'TX_NOT_FOUND', error: 'BSC transaction not yet mined' };
       throw lastErr || new Error('All BSC RPC endpoints failed');
     }
   } else {

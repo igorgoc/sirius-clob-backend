@@ -84,6 +84,7 @@ function buildTestConfig() {
     networkEnv: 'testnet2',
     ready: true,
     bscChainId: 97,
+    bscRpcUrls: [],
     vaultAddress: VAULT_ADDR,
     siriusBridgeAddress: BRIDGE_ADDR,
     siriusHotFloatAddress: HOT_FLOAT_ADDR,
@@ -655,7 +656,14 @@ async function run() {
     });
 
     await test('12. Mainnet boot guard enforces >= threshold distinct BSC_SIGNER_ENDPOINTS & ZERO validator keys in clob-api env or /run/secrets', async () => {
-      const mainnetCfg = { ...cfg, isMainnet: true, networkEnv: 'mainnet', siriusNetworkType: 184, threshold: 2 };
+      const mainnetCfg = {
+        ...cfg,
+        isMainnet: true,
+        networkEnv: 'mainnet',
+        siriusNetworkType: 184,
+        threshold: 2,
+        bscRpcUrls: ['https://bsc-mainnet-a.example.com', 'https://bsc-mainnet-b.example.com'],
+      };
       const cleanSecretsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius-clean-secrets-'));
       fs.writeFileSync(path.join(cleanSecretsDir, 'bsc_bridge_relayer_pk'), '0x' + '11'.repeat(32));
       fs.writeFileSync(path.join(cleanSecretsDir, 'sirius_bridge_hot_float_pk'), '22'.repeat(32));
@@ -1118,6 +1126,139 @@ async function run() {
           }),
         /FAIL-CLOSED: Mainnet isolated signer requires >= 2 distinct HTTPS Sirius RPC URLs/
       );
+    });
+
+    await test('17. rc-10 (Hunt #21 M-1/L-5/L-3): Same-host path/case/localhost RPC bypasses refused, minAgreement never silently downgraded, and non-whitelisted signer filtered out', async () => {
+      const signerDaemon = require('../dashboard/bsc_evm_signer_daemon');
+      const mPk = ethers.Wallet.createRandom().privateKey;
+      const mBridge = sdk.Account.generateNewAccount(184).address.plain();
+      const mFloat = sdk.Account.generateNewAccount(184).address.plain();
+      const mCold = sdk.Account.generateNewAccount(184).address.plain();
+      const mainCfg = {
+        networkEnv: 'mainnet',
+        isMainnet: true,
+        bscChainId: 56,
+        vaultAddress: '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3',
+        siriusBridgeAddress: mBridge,
+        siriusHotFloatAddress: mFloat,
+        siriusColdIssuerAddress: mCold,
+        tokens: {},
+      };
+      // (a) Same host with 2 different paths MUST be refused on Mainnet
+      assert.throws(
+        () =>
+          createBscEvmSignerServer({
+            nodeName: 'mainnet-same-host-paths',
+            privateKey: mPk,
+            authToken: 'a'.repeat(32),
+            dbPath: ':memory:',
+            quietStartup: true,
+            siriusRpcUrls: 'https://rpc.example.com/a,https://rpc.example.com/b',
+            overrideConfig: mainCfg,
+          }),
+        /requires >= 2 distinct HTTPS Sirius RPC URLs/
+      );
+      // (b) http://127.0.0.1 MUST be refused on Mainnet
+      assert.throws(
+        () =>
+          createBscEvmSignerServer({
+            nodeName: 'mainnet-localhost-http',
+            privateKey: mPk,
+            authToken: 'a'.repeat(32),
+            dbPath: ':memory:',
+            quietStartup: true,
+            siriusRpcUrls: 'http://127.0.0.1:26657,http://localhost:26658',
+            overrideConfig: mainCfg,
+          }),
+        /Non-HTTPS or private\/loopback Sirius signer RPC URL refused/
+      );
+      // (c) defaultFetchSiriusTxAndHeight MUST dedupe host-case duplicates & refuse minAgreement > distinct hosts
+      let caseErr = null;
+      try {
+        await signerDaemon.defaultFetchSiriusTxAndHeight(
+          'https://rpc.example.com/a,https://RPC.example.com/a',
+          'AB'.repeat(32),
+          { minAgreement: 2, isMainnet: true, fetchFn: async () => { throw new Error('should not fetch'); } }
+        );
+      } catch (e) {
+        caseErr = e;
+      }
+      assert.ok(caseErr && /exceeds distinct configured RPC host count \(1\)/.test(caseErr.message));
+      // (d) Hunt #21 L-3: filter non-whitelisted signer out of 3-signer quorum cleanly
+      const w0 = ethers.Wallet.createRandom();
+      const w1 = ethers.Wallet.createRandom();
+      const wRogue = ethers.Wallet.createRandom();
+      const testHash = '0x' + '19'.repeat(32);
+      const dl = Math.floor(Date.now() / 1000) + 1800;
+      const wlCfg = {
+        ...bridgeQuorum.getActiveBridgeConfig(),
+        isMainnet: false,
+        threshold: 2,
+        vaultAddress: '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3',
+        bscChainId: 97,
+        bscRpcUrls: [],
+      };
+      const dom = { name: 'SiriusBridgeVault', version: '1', chainId: 97, verifyingContract: wlCfg.vaultAddress };
+      const amt = (50_000n * bridgeQuorum.BSC_TO_SIRIUS_SCALE).toString();
+      const fee = (2_000n * bridgeQuorum.BSC_TO_SIRIUS_SCALE).toString();
+      const rec = '0x000000000000000000000000000000000000bEEF';
+      const val = {
+        siriusTxHash: testHash,
+        token: ethers.ZeroAddress,
+        recipient: ethers.getAddress(rec),
+        amountWei: BigInt(amt),
+        feeWei: BigInt(fee),
+        deadline: BigInt(dl),
+      };
+      const prevFetch = global.fetch;
+      const prevEps = process.env.BSC_SIGNER_ENDPOINTS;
+      const prevTok = process.env.BSC_SIGNER_AUTH_TOKEN;
+      try {
+        process.env.BSC_SIGNER_ENDPOINTS = 'http://s1:7001,http://s2:7002,http://s3:7003';
+        process.env.BSC_SIGNER_AUTH_TOKEN = 'test-auth-token-0123456789';
+        const byEp = { 'http://s1:7001': w0, 'http://s2:7002': w1, 'http://s3:7003': wRogue };
+        global.fetch = async (url) => {
+          const ep = String(url).replace(/\/sign-withdrawal$/, '');
+          const w = byEp[ep];
+          const sig = await w.signTypedData(dom, bridgeQuorum.WITHDRAW_EIP712_TYPES, val);
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              nodeName: ep,
+              signerAddress: w.address,
+              signature: sig,
+              value: {
+                siriusTxHash: testHash,
+                token: ethers.ZeroAddress,
+                recipient: val.recipient,
+                amountWei: amt,
+                feeWei: fee,
+                deadline: String(dl),
+              },
+            }),
+          };
+        };
+        const q = await bridgeQuorum.signWithdrawalQuorum(
+          { siriusTxHash: testHash, token: 'BNB', recipient: rec, amountWei: amt, feeWei: fee, deadline: dl },
+          { overrideConfig: wlCfg, overrideValidatorWhitelist: new Set([w0.address, w1.address]) }
+        );
+        assert.strictEqual(q.ok, true);
+        assert.strictEqual(q.quorumCount, 2, 'Rogue 3rd signer must be stripped by Vault validator whitelist');
+        assert.strictEqual(q.signatures.length, 2);
+        assert.strictEqual(
+          q.signers.some((s) => s.address.toLowerCase() === wRogue.address.toLowerCase()),
+          false,
+          'Non-whitelisted signer must never be included in withdrawal proof'
+        );
+      } finally {
+        global.fetch = prevFetch;
+        if (prevEps === undefined) delete process.env.BSC_SIGNER_ENDPOINTS;
+        else process.env.BSC_SIGNER_ENDPOINTS = prevEps;
+        if (prevTok === undefined) delete process.env.BSC_SIGNER_AUTH_TOKEN;
+        else process.env.BSC_SIGNER_AUTH_TOKEN = prevTok;
+      }
     });
   } finally {
     for (const s of signers) {

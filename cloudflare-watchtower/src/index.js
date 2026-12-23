@@ -147,6 +147,19 @@ async function bscRpcCall(rpcUrls, method, params, fetchFn = fetch) {
   throw new Error(errors.length > 0 ? errors.join('; ') : `All BSC RPC URLs failed for ${method}`);
 }
 
+/**
+ * rc-10 (Hunt #21 I-10): Verify BSC RPC serves the expected chainId (0x38 = 56 on Mainnet)
+ * so a stale testnet RPC URL or misconfigured endpoint can NEVER fool Mainnet solvency/log checks!
+ */
+async function assertMainnetBscChainId(rpcUrls, fetchFn = fetch) {
+  const rawChainId = await bscRpcCall(rpcUrls, 'eth_chainId', [], fetchFn);
+  const parsedChainId = Number(BigInt(rawChainId));
+  if (parsedChainId !== 56) {
+    throw new Error(`BSC_CHAIN_ID_MISMATCH: expected BSC Mainnet chainId 56 (0x38), got ${parsedChainId} (${rawChainId})`);
+  }
+  return parsedChainId;
+}
+
 export async function checkApiHealth(env, fetchFn = fetch) {
   const base = String(env.WATCHTOWER_API_BASE_URL || '').replace(/\/$/, '');
   if (!base) return { ok: true, skipped: true };
@@ -378,6 +391,9 @@ export async function checkReserveSolvency(env, fetchFn = fetch) {
   if (rpcUrls.length === 0 || siriusUrls.length === 0 || !vaultAddr) {
     return { ok: false, skipped: true, reason: 'MISSING_RPC_OR_VAULT' };
   }
+  if (isMainnet) {
+    await assertMainnetBscChainId(rpcUrls, fetchFn);
+  }
 
   const inventoryAddrs = Array.from(
     new Set(
@@ -605,6 +621,9 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
   // 2. Scan recent BSC Vault & Timelock events (persisted KV cursor + gap alert; fallback 4,800 blocks)
   if (rpcUrls.length > 0 && vaultAddr) {
     try {
+    if (isMainnet) {
+      await assertMainnetBscChainId(rpcUrls, fetchFn);
+    }
     const latestHex = await bscRpcCall(rpcUrls, 'eth_blockNumber', [], fetchFn);
     latestBlock = Number(BigInt(latestHex));
     const cursorKey = `last_verified_block:${network}:${vaultAddr.toLowerCase()}`;

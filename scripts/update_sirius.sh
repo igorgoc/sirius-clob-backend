@@ -62,9 +62,28 @@ require_ram_unlocked() {
     echo "            sudo bash $REPO_DIR/scripts/unlock_thinkpad_ram_keys.sh" >&2
     exit 1
   fi
-  if [ ! -f "$RAM_DIR/bsc_bridge_relayer_pk" ] || [ ! -f "$RAM_DIR/bsc_bridge_validator_1_pk" ]; then
-    echo "[REFUSED] RAM secret files are missing in $RAM_DIR. Run unlock_thinkpad_ram_keys.sh first." >&2
+  # rc-10 (Hunt #21 L-4): Require NON-EMPTY (-s) RAM secret files (never pass on 0-byte placeholders!)
+  if [ ! -s "$RAM_DIR/bsc_bridge_relayer_pk" ] || [ ! -s "$RAM_DIR/sirius_bridge_hot_float_pk" ] || [ ! -s "$RAM_DIR/bsc_bridge_validator_1_pk" ]; then
+    echo "[REFUSED] Required RAM secret files are missing or 0-byte in $RAM_DIR. Run unlock_thinkpad_ram_keys.sh first." >&2
     exit 1
+  fi
+  if [[ "$COMPOSE_FILE" != *soak* ]]; then
+    for vk in bsc_bridge_validator_1_pk bsc_bridge_validator_2_pk bsc_bridge_validator_3_pk; do
+      if [ ! -s "$RAM_DIR/$vk" ]; then
+        echo "[REFUSED] Mainnet requires non-empty $RAM_DIR/$vk (got missing or 0 bytes)." >&2
+        exit 1
+      fi
+      if ! grep -Eq '^(0x)?[0-9a-fA-F]{64}$' "$RAM_DIR/$vk"; then
+        echo "[REFUSED] Malformed EVM private key format in $RAM_DIR/$vk." >&2
+        exit 1
+      fi
+    done
+    for tk in bsc_signer_auth_token_api bsc_signer_auth_token_1 bsc_signer_auth_token_2 bsc_signer_auth_token_3; do
+      if [ ! -s "$RAM_DIR/$tk" ] || [ "$(wc -c < "$RAM_DIR/$tk" | tr -d ' ')" -lt 16 ]; then
+        echo "[REFUSED] Missing or too-short signer auth token in $RAM_DIR/$tk." >&2
+        exit 1
+      fi
+    done
   fi
 }
 
@@ -333,8 +352,12 @@ verify_post_start() {
       echo "  [WARN] bsc-signer-${idx} NOT healthy on port ${port}" >&2
     fi
   done
-  if [ "$healthy_signers" -lt 2 ]; then
-    echo "[FAIL] Only ${healthy_signers}/3 isolated BSC signers are healthy (need >= 2 for quorum)!" >&2
+  local min_healthy_signers=2
+  if [[ "$COMPOSE_FILE" != *soak* ]]; then
+    min_healthy_signers=3
+  fi
+  if [ "$healthy_signers" -lt "$min_healthy_signers" ]; then
+    echo "[FAIL] Only ${healthy_signers}/3 isolated BSC signers are healthy (need >= ${min_healthy_signers})!" >&2
     echo "       Inspect logs: sudo docker compose -f $COMPOSE_FILE logs bsc-signer-1 bsc-signer-2 bsc-signer-3" >&2
     exit 1
   fi
