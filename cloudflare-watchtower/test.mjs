@@ -226,6 +226,9 @@ function makeSolvencyMockFetch({
     }
     if (s.includes('bsc-rpc.test')) {
       const body = JSON.parse(opts.body);
+      if (body.method === 'eth_chainId') {
+        return { ok: true, status: 200, json: async () => ({ result: '0x38' }) };
+      }
       if (body.method === 'eth_blockNumber') {
         return { ok: true, status: 200, json: async () => ({ result: '0x100' }) };
       }
@@ -491,6 +494,7 @@ function makeSolvencyMockFetch({
     }
     if (s.includes('bsc-rpc.test')) {
       const body = JSON.parse(opts.body);
+      if (body.method === 'eth_chainId') return { ok: true, status: 200, json: async () => ({ result: '0x38' }) };
       if (body.method === 'eth_blockNumber') return { ok: true, status: 200, json: async () => ({ result: '0x200' }) };
       if (body.method === 'eth_getLogs') return { ok: true, status: 200, json: async () => ({ result: [] }) };
       if (body.method === 'eth_getBalance') return { ok: true, status: 200, json: async () => ({ result: '0x0' }) };
@@ -656,5 +660,47 @@ function makeSolvencyMockFetch({
     '4989',
     'KV cursor must hold before unverified withdrawal block 4990'
   );
-  console.log('  [PASS] 11. Hunt #16 I-1 (rc-8): Missing SIRIUS_RPC_URLS fails closed & failed forbidden-sender pubkey resolution holds cursor\n');
+  console.log('  [PASS] 11. Hunt #16 I-1 (rc-8): Missing SIRIUS_RPC_URLS fails closed & failed forbidden-sender pubkey resolution holds cursor');
+}
+
+// 12. Hunt #21 I-10 (rc-10): Mainnet watchtower asserts eth_chainId === 0x38 (56) and fails closed on wrong chain!
+{
+  const tg12 = [];
+  const mainWrongChainEnv = {
+    ...env,
+    SIRIUS_NETWORK: 'mainnet',
+    ALERT_ON_RESERVE_DEFICIT: 'true',
+    SIRIUS_BRIDGE_ADDRESS: 'XC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV',
+    SIRIUS_HOT_FLOAT_ADDRESS: 'XCVBGX22LJSOBSXNYNCD5DTGEBSSGTNYWWA6N3HR',
+    SIRIUS_COLD_ISSUER_ADDRESS: 'XC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV',
+  };
+  let hb12 = false;
+  const fetchWrongChain = async (u, o = {}) => {
+    const s = String(u);
+    if (s.includes('/api/clob/health')) return { ok: true, status: 200, json: async () => ({ ok: true, network: 'mainnet' }) };
+    if (s.includes('api.telegram.org')) {
+      tg12.push(JSON.parse(o.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (s.includes('hc-ping.com')) {
+      hb12 = true;
+      return { ok: true, status: 200 };
+    }
+    if (s.includes('bsc-rpc.test')) {
+      const body = JSON.parse(o.body);
+      if (body.method === 'eth_chainId') {
+        return { ok: true, status: 200, json: async () => ({ result: '0x61' }) }; // BSC Testnet 97 on Mainnet!
+      }
+    }
+    return mockFetch(u, o);
+  };
+  const rWrongChain = await runWatchtowerCycle(mainWrongChainEnv, fetchWrongChain);
+  assert.strictEqual(rWrongChain.heartbeatOk, false, 'Wrong BSC chainId on Mainnet must suppress heartbeat');
+  assert.strictEqual(hb12, false);
+  assert.ok(
+    rWrongChain.alerts.some((a) => String(a.body || '').includes('BSC_CHAIN_ID_MISMATCH')),
+    'Wrong BSC chainId on Mainnet must raise BSC_CHAIN_ID_MISMATCH CRITICAL alert'
+  );
+  assert.ok(tg12.length >= 1, 'Telegram alert must fire on BSC_CHAIN_ID_MISMATCH');
+  console.log('  [PASS] 12. Hunt #21 I-10 (rc-10): Mainnet watchtower rejects wrong eth_chainId (0x61 != 0x38) with alert & suppressed heartbeat\n');
 }
