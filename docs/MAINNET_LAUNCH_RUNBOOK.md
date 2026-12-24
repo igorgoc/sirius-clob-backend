@@ -1,38 +1,55 @@
-# Sirius DEX & BSC Bridge — Mainnet Private Solo Launch Runbook (`rc-12`)
+# Sirius DEX & BSC Bridge — Mainnet Private Solo Launch Runbook (`rc-12` / `rc-12.1`)
 
-> **Release Discipline:** Never deploy untagged moving `main`. Deploy ONLY the exact frozen **`rc-12`** release commits recorded in Section 1 below.
+> **Release Discipline:** Never deploy untagged moving `main`. Deploy ONLY the exact frozen **`rc-12.1`** backend tag (whose runtime is identical to **`rc-12`**) and **`rc-12`** frontend tag recorded in Section 1 below.
 >
 > **Core Rule — Empty-Vault Gates First:** Every single safety control (Phone Pause + Safe Unpause, 48h Timelock `schedule + cancel`, ThinkPad Reboot + RAM Unlock, Mainnet External Watchtowers + real Telegram test alert, local ThinkPad `systemd` heartbeat, and 4–12 hours of quiet empty-vault observation) MUST pass **while the BSC Vault holds `$0`** — *before* you send your first real deposit!
 
 ---
 
-## 1. Frozen Release Candidate (`rc-12`) Verification
+## 1. Frozen Release Candidate (`rc-12` / `rc-12.1`) Verification
 
-Record & verify both exact git commit hashes after merging this PR and tagging `rc-12`:
+**Why `rc-12.1` exists on the backend:** `scripts/update_sirius.sh` deploys the `main` branch. After `rc-12` (`6739c98`) was frozen, docs governance/refund clarifications (PR #30) and this deploy-day tag check + `scripts/update_sirius.sh` untagged-HEAD warning (PR #31) landed on `main` with **zero application, contract, or container runtime changes**. Tagging the post-PR #31 `main` head as **`rc-12.1`** ensures ThinkPad `HEAD` matches `rc-12.1` exactly after `update_sirius.sh`, while the diff check below proves runtime parity with **`rc-12`**. The wallet stays on **`rc-12`** (`cc97791`).
 
-| Repository | Release Tag | Verified Commit Hash | What Changed Since `rc-11` |
+| Repository | Deploy Tag | Frozen Runtime Baseline | What Changed Since `rc-11` |
 |---|---|---|---|
-| **`sirius-clob-backend`** | **`rc-12`** | **`6739c98`** *(verified `2026-12-24`)* | Fail-closed Mainnet `FEE_COLLECTOR_ADDRESS` (PR #25); removed legacy cockpit HTML & added private read-only `/operator` dashboard + governance rows (PR #26–#28); fixed permanent mosaic `duration` + `createCompleteV1` in `setup_bridge_mosaics.js`; added offline 2-of-2 Sirius helper (`sirius_multisig_mosaic_helper.js`), ThinkPad `systemd` heartbeat (`thinkpad_local_heartbeat.sh`), and this runbook (PR #29). |
-| **`web-wallet-exchange`** | **`rc-12`** | **`cc97791`** *(already merged on `main`)* | Fail-closed Mainnet `TRANSFER_UI_FEE` pinning (`VITE_MAINNET_FEE_COLLECTOR_ADDRESS`, PR #14); fixed `public/configuration.js` Sirius Mainnet BSC swap chainId `56` / `bscscan.com` (PR #15). |
+| **`sirius-clob-backend`** | **`rc-12.1`** *(tagged on PR #31 merge head)* | **`rc-12` (`6739c98`)** *(verified `2026-12-24`)* | **Runtime (`rc-12`):** Fail-closed Mainnet `FEE_COLLECTOR_ADDRESS` (PR #25); removed legacy cockpit HTML & added private read-only `/operator` dashboard + governance rows (PR #26–#28); fixed permanent mosaic `duration` + `createCompleteV1` in `setup_bridge_mosaics.js`; added offline 2-of-2 Sirius helper (`sirius_multisig_mosaic_helper.js`), ThinkPad `systemd` heartbeat (`thinkpad_local_heartbeat.sh`), and this runbook (PR #29). **Non-runtime (`rc-12..rc-12.1`):** Governance risk notice & Scenario C refund clarifications in `docs/` (PR #30); runbook deploy-tag check & `scripts/update_sirius.sh` untagged-HEAD warning (PR #31). Zero runtime changes since `rc-12`. |
+| **`web-wallet-exchange`** | **`rc-12`** | **`rc-12` (`cc97791`)** *(unchanged)* | Fail-closed Mainnet `TRANSFER_UI_FEE` pinning (`VITE_MAINNET_FEE_COLLECTOR_ADDRESS`, PR #14); fixed `public/configuration.js` Sirius Mainnet BSC swap chainId `56` / `bscscan.com` (PR #15). |
 
-**Tagging & Verification Commands (run on MacBook right after PR #29 merges):**
+**Tagging Command (run on MacBook right after PR #31 merges):**
 ```bash
-# Backend (sirius-clob-backend)
+# Backend (sirius-clob-backend) — tag merged main head as rc-12.1 (wallet stays on rc-12 = cc97791)
 cd /Users/igorgoc/Projects/sirius-clob-backend && git checkout main && git pull --ff-only
-git tag -a rc-12 -m "rc-12: Mainnet private solo launch baseline" && git push origin rc-12
-git rev-parse --short rc-12
-
-# Frontend (web-wallet-exchange)
-cd /Users/igorgoc/Projects/web-wallet-exchange && git checkout main && git pull --ff-only
-git tag -a rc-12 -m "rc-12: Mainnet fee-collector fail-closed + configuration.js chainId 56" && git push origin rc-12
-git rev-parse --short rc-12
+git tag -a rc-12.1 -m "rc-12.1: docs & update_sirius tag-guard successor of rc-12 (zero runtime changes)"
+git push origin rc-12.1
+git rev-parse --short 'rc-12.1^{commit}'
 ```
 
-**Verify ThinkPad deploys exact `rc-12` tag:**
+**Verify ThinkPad deploys exact `rc-12.1` tag AND identical `rc-12` runtime:**
+> **Note:** Always dereference annotated tags with `^{commit}` (`rc-12.1^{commit}`), because plain `git rev-parse rc-12.1` prints the tag object SHA rather than the commit SHA.
+
 ```bash
-ssh sirius-server "cd /opt/sirius-clob && git fetch --tags && git rev-parse --short HEAD rc-12"
+ssh sirius-server 'cd /opt/sirius-clob && git fetch --tags && \
+  HEAD_SHA=$(git rev-parse --short HEAD) && \
+  TAG_SHA=$(git rev-parse --short "rc-12.1^{commit}") && \
+  echo "HEAD=$HEAD_SHA rc-12.1=$TAG_SHA" && \
+  test "$HEAD_SHA" = "$TAG_SHA" && echo "TAG_MATCH=OK" && \
+  echo "CHANGED_FILES_SINCE_RC12:" && \
+  git diff --name-only rc-12 HEAD && \
+  NON_DOC_OR_UPDATER=$(git diff --name-only rc-12 HEAD | grep -Ev "^(docs/|scripts/update_sirius\.sh$)" || true) && \
+  test -z "$NON_DOC_OR_UPDATER" && echo "RUNTIME_DIFF_VS_RC12=NONE"'
 ```
-Expected: Both lines print the exact same 7-char hash.
+**Expected Output:**
+```text
+HEAD=<7-char-rc-12.1-sha> rc-12.1=<same-7-char-rc-12.1-sha>
+TAG_MATCH=OK
+CHANGED_FILES_SINCE_RC12:
+docs/MAINNET_FEE_POLICY_GUIDE.md
+docs/MAINNET_LAUNCH_RUNBOOK.md
+docs/THREAT_MODEL.md
+scripts/update_sirius.sh
+RUNTIME_DIFF_VS_RC12=NONE
+```
+*(Both `TAG_MATCH=OK` and `RUNTIME_DIFF_VS_RC12=NONE` MUST print. Only `docs/*` and host-side `scripts/update_sirius.sh` — which is never executed inside any Docker container — may appear between `rc-12` and `HEAD`. If anything else appears, STOP before opening the bridge.)*
 
 ---
 
@@ -181,10 +198,11 @@ unset BSC_BRIDGE_DEPLOYER_PK
    ssh -t sirius-server "sudo tailscale funnel reset && sudo tailscale status"
    ```
    Expected: `https://sirius-server.tail4843ae.ts.net` is no longer reachable from the internet (`curl` fails/refuses).
-2. **Stop Testnet soak stack & prepare clean Mainnet data dirs:**
+2. **Stop Testnet soak stack, fast-forward `main` to `rc-12.1`, and verify exact tag + runtime parity:**
    ```bash
-   ssh -t sirius-server "cd /opt/sirius-clob && sudo docker compose -f docker-compose.testnet-2of3-soak.yml down && sudo git checkout rc-12"
+   ssh -t sirius-server "cd /opt/sirius-clob && sudo docker compose -f docker-compose.testnet-2of3-soak.yml down && sudo git checkout main && sudo git fetch origin main && sudo git fetch --tags origin && sudo git pull --ff-only origin main"
    ```
+   Then run the Section 1 SSH verification command and confirm `TAG_MATCH=OK` and `RUNTIME_DIFF_VS_RC12=NONE`.
 3. **Create `/etc/sirius-clob/api.env` (`chmod 600`, ZERO `*_PK` lines!)** from `env.template` with:
    - `SIRIUS_NETWORK=mainnet`, `BRIDGE_MODE=single_host_capped`, `BSC_MAINNET_BRIDGE_ENABLED=true`, `BSC_BRIDGE_THRESHOLD=2`, `TRUST_CLOUDFLARE_PROXY=false`
    - `BSC_MAINNET_VAULT_ADDRESS`, `BSC_MAINNET_FACTORY_ADDRESS`, `BSC_MAINNET_TIMELOCK_ADDRESS`
@@ -199,11 +217,11 @@ unset BSC_BRIDGE_DEPLOYER_PK
    ssh -t sirius-server "sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --seal"
    ```
    *(Use a fresh 5+ random word master passphrase; permanently delete temporary keys from MacBook right after!)*
-5. **Start Mainnet stack & verify:**
+5. **Unlock RAM keys, build exact `rc-12.1` Mainnet image, start stack & verify:**
    ```bash
-   ssh -t sirius-server "sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --up && sudo bash /opt/sirius-clob/scripts/check_no_keys_on_disk.sh && curl -s http://127.0.0.1:8088/api/clob/health && echo ''"
+   ssh -t sirius-server "sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --up && sudo bash /opt/sirius-clob/scripts/update_sirius.sh"
    ```
-   Expected: `network: "mainnet"`, `3/3` `bsc-signer-1..3` UP, `[PASS] Zero plaintext bridge private keys found`.
+   Expected: `[OK] Deployed HEAD (<sha>) matches exact release tag: rc-12.1` (zero untagged-HEAD warning), `network: "mainnet"`, `3/3` `bsc-signer-1..3` UP, and `[PASS] Zero plaintext bridge private keys found`.
 6. **MANDATORY Mainnet Reboot + Unlock Drill:**
    ```bash
    ssh -t sirius-server "sudo reboot"
