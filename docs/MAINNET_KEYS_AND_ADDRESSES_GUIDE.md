@@ -54,6 +54,7 @@ These go into `/etc/sirius-clob/api.env` on the ThinkPad, Cloudflare Watchtower,
 | **`SIRIUS_MAINNET_BRIDGE_ADDRESS`** | Sirius Mainnet | The public Sirius address (`X...`) where users send `wbnb`/`wusdt` when withdrawing to BSC. | Yes (`VITE_SIRIUS_MAINNET_BRIDGE_ADDRESS`) |
 | **`SIRIUS_MAINNET_HOT_FLOAT_ADDRESS`** | Sirius Mainnet | Public Sirius address (`X...`) of your hot-float wallet (used by Watchtower & `bsc-signer-1..3` `forbiddenBurnSenders`). | No |
 | **`SIRIUS_MAINNET_COLD_ISSUER_ADDRESS`** | Sirius Mainnet | Public Sirius address (`X...`) of your offline Cold Mosaic Creator (required by `bsc-signer-1..3` `forbiddenBurnSenders`). | No |
+| **`SIRIUS_FEE_COLLECTOR_ADDRESS`** *(optional)* | Sirius Mainnet | Fresh offline Sirius Mainnet `X...` wallet to receive DEX taker UI fees. Leave unset on Day-1 for `0%` taker fees (Testnet key is never reused). | Yes, if enabled (`VITE_MAINNET_FEE_COLLECTOR_ADDRESS`) |
 | **`age1...` Public Backup Key** | ThinkPad only | The **lock-only** half of your paper backup key *(already on ThinkPad)*. Locks nightly backups; cannot unlock them. | No |
 
 *(Plus `VITE_CLOB_MAINNET_API_URL=https://api.<your-domain>` in Cloudflare Workers for the web wallet, and `CLOB_CORS_ALLOWED_ORIGINS` / `CLOB_WS_ALLOWED_ORIGINS` in `/etc/sirius-clob/api.env` locked to your Mainnet web wallet domain.)*

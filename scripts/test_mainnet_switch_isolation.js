@@ -68,6 +68,7 @@ test('1. Pure Mainnet boot (SIRIUS_NETWORK=mainnet, no Mainnet keys) leaks ZERO 
           TREASURY_ADDRESS: cfg.TREASURY_ADDRESS,
           SUPERCONTRACT_ADDRESS: cfg.SUPERCONTRACT_ADDRESS,
           FEE_COLLECTOR_ADDRESS: cfg.FEE_COLLECTOR_ADDRESS,
+          FEE_COLLECTOR_PUBKEY: cfg.FEE_COLLECTOR_PUBKEY,
         },
         vaultErr,
         treasuryAcc: l1Client.getOrInitTreasuryAccount(),
@@ -113,7 +114,8 @@ test('1. Pure Mainnet boot (SIRIUS_NETWORK=mainnet, no Mainnet keys) leaks ZERO 
     assert.strictEqual(res.cfg.VAULT_ADDRESS, '');
     assert.strictEqual(res.cfg.TREASURY_ADDRESS, '');
     assert.ok(res.cfg.SUPERCONTRACT_ADDRESS.startsWith('X'));
-    assert.ok(res.cfg.FEE_COLLECTOR_ADDRESS.startsWith('X'));
+    assert.strictEqual(res.cfg.FEE_COLLECTOR_ADDRESS, '', 'Mainnet FEE_COLLECTOR_ADDRESS must be empty unless explicitly configured');
+    assert.strictEqual(res.cfg.FEE_COLLECTOR_PUBKEY, '', 'Mainnet FEE_COLLECTOR_PUBKEY must be empty unless explicitly configured');
 
     // Zero local Testnet cluster/*.json key leakage on Mainnet
     assert.ok(res.vaultErr && res.vaultErr.includes('SIRIUS_VAULT_PRIVATE_KEY'), 'Vault must fail closed on Mainnet without env key');
@@ -264,6 +266,104 @@ test('5. Round 8 Day-0 Deploy, Bridge API & Frontend Race Guards', () => {
     assert.ok(modal.includes('if (submittingWithdraw.value) return;'), 'BscBridgeModal.vue must prevent withdraw double-submit');
     assert.ok(modal.includes('if (claimingOnBsc.value) return;'), 'BscBridgeModal.vue must prevent self-claim double-submit');
   }
+});
+
+test('6. Mainnet FEE_COLLECTOR_ADDRESS fails closed on Testnet reuse & cleanly disables UI fee when unset', () => {
+  const { Account } = require('tsjs-xpx-chain-sdk');
+  const freshMainnetFeeAddr = Account.generateNewAccount(184).address.plain();
+
+  const runSubprocess = (extraEnv, code) => {
+    const cleanEnv = { ...process.env };
+    for (const k of Object.keys(cleanEnv)) {
+      if (
+        k.startsWith('SIRIUS_') ||
+        k.startsWith('BSC_') ||
+        k.startsWith('TESTNET_') ||
+        k.startsWith('BRIDGE_') ||
+        k.startsWith('L1_EXCHANGE_')
+      ) {
+        delete cleanEnv[k];
+      }
+    }
+    Object.assign(cleanEnv, { SIRIUS_NETWORK: 'mainnet', SIRIUS_NETWORK_TYPE: '184' }, extraEnv);
+    return execFileSync(process.execPath, ['-e', code], { cwd: ROOT, env: cleanEnv, encoding: 'utf8' });
+  };
+
+  // (a) Unset fee collector with L1_EXCHANGE_UI_FEE_BPS=25 -> reports uiFeeBps=0 and emits 0 TRANSFER_UI_FEE descriptors
+  const unsetOut = runSubprocess(
+    { L1_EXCHANGE_UI_FEE_BPS: '25' },
+    `
+      const cfg = require('./dashboard/testnet2_config');
+      const l1 = require('./dashboard/native_l1_exchange');
+      const info = l1.getInfo();
+      const plan = l1.computeSweepPlan({
+        depthSnapshot: {
+          raw_bids: [{
+            owner: 'A'.repeat(64),
+            catapultType: 0,
+            amountAtomic: '100000000',
+            initialAmountAtomic: '100000000',
+            initialCostAtomic: '100000000',
+            remainingXpxAtomic: '100000000',
+            priceQuotePerXpx: 1,
+          }],
+          raw_asks: [],
+        },
+        pairCfg: l1.SUPPORTED_PAIRS.xpx_usdt,
+        side: 'SELL',
+        orderType: 'MARKET',
+        baseAmountAtomic: '10000000',
+        uiFeeBps: 25,
+        feeCollectorAddress: cfg.FEE_COLLECTOR_ADDRESS || null,
+      });
+      console.log(JSON.stringify({
+        feeAddr: cfg.FEE_COLLECTOR_ADDRESS,
+        feePub: cfg.FEE_COLLECTOR_PUBKEY,
+        infoUiFeeBps: info.uiFeeBps,
+        infoFeeAddr: info.feeCollectorAddress,
+        hasUiFeeTx: plan.txPlan.transactions.some((t) => t.kind === 'TRANSFER_UI_FEE'),
+      }));
+    `
+  );
+  const unsetRes = JSON.parse(unsetOut.trim().split('\n').pop());
+  assert.strictEqual(unsetRes.feeAddr, '');
+  assert.strictEqual(unsetRes.feePub, '');
+  assert.strictEqual(unsetRes.infoUiFeeBps, 0);
+  assert.strictEqual(unsetRes.infoFeeAddr, null);
+  assert.strictEqual(unsetRes.hasUiFeeTx, false);
+
+  // (b) Explicit Testnet-derived XB3QOF...V4JZ MUST throw on Mainnet
+  assert.throws(
+    () => runSubprocess({ SIRIUS_FEE_COLLECTOR_ADDRESS: 'XB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F537V4JZ' }, `require('./dashboard/testnet2_config')`),
+    /FAIL-CLOSED ON MAINNET: SIRIUS_FEE_COLLECTOR_ADDRESS must not reuse the Testnet-derived fee collector address/
+  );
+
+  // (c) Explicit Testnet default pubkey MUST throw on Mainnet
+  assert.throws(
+    () => runSubprocess({ SIRIUS_FEE_COLLECTOR_PUBKEY: '04EF8D54AAEFBC4746257723FD1EFB7B37F30452DE8BD022F5FB3CABC5246A64' }, `require('./dashboard/testnet2_config')`),
+    /FAIL-CLOSED ON MAINNET: SIRIUS_FEE_COLLECTOR_PUBKEY must not reuse the Testnet default fee collector key/
+  );
+
+  // (d) Testnet V... address MUST throw on Mainnet
+  assert.throws(
+    () => runSubprocess({ SIRIUS_FEE_COLLECTOR_ADDRESS: 'VB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F5WLG4XE' }, `require('./dashboard/testnet2_config')`),
+    /Invalid SIRIUS_FEE_COLLECTOR_ADDRESS on Mainnet/
+  );
+
+  // (e) Fresh valid Mainnet X... address works cleanly
+  const validOut = runSubprocess(
+    { SIRIUS_FEE_COLLECTOR_ADDRESS: freshMainnetFeeAddr, L1_EXCHANGE_UI_FEE_BPS: '25' },
+    `
+      const cfg = require('./dashboard/testnet2_config');
+      const l1 = require('./dashboard/native_l1_exchange');
+      const info = l1.getInfo();
+      console.log(JSON.stringify({ feeAddr: cfg.FEE_COLLECTOR_ADDRESS, infoUiFeeBps: info.uiFeeBps, infoFeeAddr: info.feeCollectorAddress }));
+    `
+  );
+  const validRes = JSON.parse(validOut.trim().split('\n').pop());
+  assert.strictEqual(validRes.feeAddr, freshMainnetFeeAddr);
+  assert.strictEqual(validRes.infoUiFeeBps, 25);
+  assert.strictEqual(validRes.infoFeeAddr, freshMainnetFeeAddr);
 });
 
 console.log(`\n🎉 Mainnet-Switch Isolation Suite: ${passed} tests passed.\n`);

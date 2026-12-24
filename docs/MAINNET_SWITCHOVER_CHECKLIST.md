@@ -70,6 +70,9 @@ Re-run `sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --seal` w
     - `BSC_MAINNET_BNB_MAX_DAILY` & `BSC_MAINNET_USDT_MAX_DAILY`
     - `BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT` & `BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT`
     - `SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT` & `SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT`
+  - **Optional DEX Taker UI Fee (Day-1 default is `0%`):**
+    - Leave `L1_EXCHANGE_UI_FEE_BPS=0` and `SIRIUS_FEE_COLLECTOR_ADDRESS` unset for `0%` trading fees at launch (Mainnet has **no** default fee collector — the Testnet fee key is never reused).
+    - If enabling taker fees (`L1_EXCHANGE_UI_FEE_BPS=25`), generate a **fresh offline** Sirius Mainnet `X...` wallet and set **BOTH** `SIRIUS_FEE_COLLECTOR_ADDRESS` here AND `VITE_MAINNET_FEE_COLLECTOR_ADDRESS` in Cloudflare Workers (the web wallet fails closed and rejects any `TRANSFER_UI_FEE` unless pinned).
   - Telegram bot token & chat ID (or keep in `/etc/sirius-clob/telegram.env`).
 
 ### 4. GitHub Repository Variables & Secrets (`sirius-clob-backend` → Settings → Secrets and variables → Actions)
@@ -98,6 +101,7 @@ Re-run `sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --seal` w
   - `VITE_SIRIUS_MAINNET_BRIDGE_ADDRESS=<Sirius Mainnet bridge X... address>`
   - `VITE_SIRIUS_MAINNET_USDT_MOSAIC_ID=<new Mainnet wUSDT 16-hex mosaic>`
   - `VITE_SIRIUS_MAINNET_BNB_MOSAIC_ID=<new Mainnet wBNB 16-hex mosaic>`
+  - *(Optional — REQUIRED ONLY if enabling `L1_EXCHANGE_UI_FEE_BPS > 0` on backend)* `VITE_MAINNET_FEE_COLLECTOR_ADDRESS=<fresh offline Sirius Mainnet X... address>` *(must match `SIRIUS_FEE_COLLECTOR_ADDRESS` in `/etc/sirius-clob/api.env`; if unset, frontend fails closed on any `TRANSFER_UI_FEE` instruction while 0%-fee trades work normally).*
   - Also update `public/guardian-pause.html` default `<select>` to **BSC Mainnet (56)** once live.
 - [ ] Update **UptimeRobot** monitor URL from `https://sirius-server.tail4843ae.ts.net/api/clob/health` → **`https://api.siriusdex.com/api/clob/health`**.
 - [ ] Update **Cloudflare External Watchtower (`sirius-external-watchtower` Worker)** in `cloudflare-watchtower/wrangler.toml` + `npx wrangler deploy` (keeping `WATCHTOWER_KV` bound & all 3 Secrets encrypted): switch `SIRIUS_NETWORK=mainnet`, `WATCHTOWER_API_BASE_URL=https://api.siriusdex.com`, Mainnet `BSC_RPC_URLS` / `BSC_VAULT_ADDRESS` / `BSC_TIMELOCK_ADDRESS` / `BSC_USDT_ADDRESS`, Mainnet `SIRIUS_RPC_URLS` / `SIRIUS_BRIDGE_ADDRESS` / **`SIRIUS_HOT_FLOAT_ADDRESS`** / **`SIRIUS_COLD_ISSUER_ADDRESS`** / `SIRIUS_BNB_MOSAIC_ID` / `SIRIUS_USDT_MOSAIC_ID` (plus optional pinned `SIRIUS_*_PUBLIC_KEY`), and `ALERT_ON_RESERVE_DEFICIT=true`.

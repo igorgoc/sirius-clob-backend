@@ -49,7 +49,7 @@
 | Fee Type | How to Change It | Waiting Period |
 |---|---|---|
 | **Bridge Fee (`feeBps`, `minFeeWei`)** | Schedule `SiriusBridgeVault.configureToken(...)` from your **2-of-3 Gnosis Safe** via `BridgeTimelock`. | **48 hours** (public on-chain notice). |
-| **DEX Taker Fee (`uiFeeBps`, max `1.00%`)** | Update `/etc/sirius-clob/api.env` and restart via `scripts/update_sirius.sh`. | Immediate (hard-capped at `1.00%` in code). |
+| **DEX Taker Fee (`L1_EXCHANGE_UI_FEE_BPS`, max `1.00%`)** | Set `L1_EXCHANGE_UI_FEE_BPS` + fresh offline `SIRIUS_FEE_COLLECTOR_ADDRESS` in `/etc/sirius-clob/api.env` (restart via `scripts/update_sirius.sh`) **AND** set the exact same `X...` address in `VITE_MAINNET_FEE_COLLECTOR_ADDRESS` in Cloudflare Workers Builds (frontend fails closed unless pinned). | Immediate after backend restart + Cloudflare Workers rebuild (hard-capped at `1.00%` in code). |
 
 ---
 

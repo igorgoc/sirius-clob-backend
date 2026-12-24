@@ -3908,17 +3908,22 @@ async function _placeOrderUnlocked(orderReq) {
 
             // Credit Fee Collector account in local database/cache and record protocol revenue
             if (legFee > 0n) {
-              const feeCollectorPub = (testnet2Config.FEE_COLLECTOR_PUBKEY || '04ef8d54aaefbc4746257723fd1efb7b37f30452de8bd022f5fb3cabc5246a64').toLowerCase();
+              const feeCollectorPub = (
+                testnet2Config.FEE_COLLECTOR_PUBKEY ||
+                (testnet2Config.NETWORK_TYPE === 184 ? '' : '04ef8d54aaefbc4746257723fd1efb7b37f30452de8bd022f5fb3cabc5246a64')
+              ).toLowerCase();
               try {
-                updateAccountBalance(feeCollectorPub, (b) => {
-                  if (isXpxMosaic(mosaicHex)) {
-                    b.xpx = BigInt(b.xpx || 0n) + legFee;
-                  } else if (isUsdtMosaic(mosaicHex)) {
-                    b.usdt = BigInt(b.usdt || 0n) + legFee;
-                  } else if (isBnbMosaic(mosaicHex)) {
-                    b.bnb = BigInt(b.bnb || 0n) + legFee;
-                  }
-                }, { source: 'MATCH_SETTLEMENT' });
+                if (feeCollectorPub) {
+                  updateAccountBalance(feeCollectorPub, (b) => {
+                    if (isXpxMosaic(mosaicHex)) {
+                      b.xpx = BigInt(b.xpx || 0n) + legFee;
+                    } else if (isUsdtMosaic(mosaicHex)) {
+                      b.usdt = BigInt(b.usdt || 0n) + legFee;
+                    } else if (isBnbMosaic(mosaicHex)) {
+                      b.bnb = BigInt(b.bnb || 0n) + legFee;
+                    }
+                  }, { source: 'MATCH_SETTLEMENT' });
+                }
 
                 const feeMos = isXpxMosaic(mosaicHex) ? 'XPX' : (isUsdtMosaic(mosaicHex) ? 'USDT' : 'BNB');
                 clobDb.recordCollectedFee({
@@ -5451,17 +5456,22 @@ async function _withdrawTokensUnlocked(withdrawReq) {
   }
 
   // Credit withdrawal fee to Fee Collector account and record protocol revenue in SQLite
-  const feeCollectorPub = (testnet2Config.FEE_COLLECTOR_PUBKEY || '04ef8d54aaefbc4746257723fd1efb7b37f30452de8bd022f5fb3cabc5246a64').toLowerCase();
+  const feeCollectorPub = (
+    testnet2Config.FEE_COLLECTOR_PUBKEY ||
+    (testnet2Config.NETWORK_TYPE === 184 ? '' : '04ef8d54aaefbc4746257723fd1efb7b37f30452de8bd022f5fb3cabc5246a64')
+  ).toLowerCase();
   try {
-    updateAccountBalance(feeCollectorPub, (b) => {
-      if (mosaicId === XPX_MOSAIC_ID) {
-        b.xpx = (b.xpx || 0n) + withdrawalFee;
-      } else if (mosaicId === USDT_MOSAIC_ID) {
-        b.usdt = (b.usdt || 0n) + withdrawalFee;
-      } else if (mosaicId === BNB_MOSAIC_ID) {
-        b.bnb = (b.bnb || 0n) + withdrawalFee;
-      }
-    }, { source: 'WITHDRAWAL_FEE', txHash: onChainTxHash });
+    if (feeCollectorPub) {
+      updateAccountBalance(feeCollectorPub, (b) => {
+        if (mosaicId === XPX_MOSAIC_ID) {
+          b.xpx = (b.xpx || 0n) + withdrawalFee;
+        } else if (mosaicId === USDT_MOSAIC_ID) {
+          b.usdt = (b.usdt || 0n) + withdrawalFee;
+        } else if (mosaicId === BNB_MOSAIC_ID) {
+          b.bnb = (b.bnb || 0n) + withdrawalFee;
+        }
+      }, { source: 'WITHDRAWAL_FEE', txHash: onChainTxHash });
+    }
 
     clobDb.recordCollectedFee({
       feeType: 'WITHDRAWAL',
