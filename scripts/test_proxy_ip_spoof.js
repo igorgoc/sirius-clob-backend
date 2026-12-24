@@ -116,6 +116,54 @@ function runUnitChecks() {
   );
 
   console.log('  ✅ Proxy IP spoofing & rate-limiter unit checks passed (6/6)');
+
+  // 7. Private Founder Operator Dashboard gating & legacy cockpit removal checks
+  const operatorDashboard = require('../dashboard/operator_dashboard');
+  assert.strictEqual(
+    operatorDashboard.isOperatorShellRequestAllowed({ headers: { host: '127.0.0.1:8088' } }, () => false),
+    true,
+    'Direct loopback Host without proxy headers must allow /operator HTML shell'
+  );
+  assert.strictEqual(
+    operatorDashboard.isOperatorShellRequestAllowed(
+      { headers: { host: '127.0.0.1:8088', 'x-forwarded-for': '1.2.3.4' } },
+      () => true
+    ),
+    false,
+    'Any request with x-forwarded-for must be refused on /operator'
+  );
+  assert.strictEqual(
+    operatorDashboard.isOperatorShellRequestAllowed(
+      { headers: { host: '127.0.0.1:8088', 'cf-connecting-ip': '5.6.7.8' } },
+      () => true
+    ),
+    false,
+    'Any request with cf-connecting-ip must be refused on /operator'
+  );
+  assert.strictEqual(
+    operatorDashboard.isOperatorShellRequestAllowed(
+      { headers: { host: 'api.siriusdex.com' } },
+      () => false
+    ),
+    false,
+    'Public non-loopback Host without admin auth must be refused on /operator'
+  );
+
+  const html = operatorDashboard.getOperatorDashboardHtml();
+  assert.ok(html.includes('Founder Dashboard'), 'Operator HTML must render new Founder Dashboard');
+  assert.ok(!html.includes('SiriusCLOB Executive Exchange Cockpit'), 'Legacy cockpit branding must be gone');
+  assert.ok(!html.includes('/api/action/emergency-halt'), 'Operator dashboard must be strictly read-only (no write endpoints)');
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch && scriptMatch[1], 'Operator HTML must contain inline dashboard script');
+  // Parse inline script to guarantee zero JS syntax errors in browser
+  new Function(scriptMatch[1]);
+
+  const srvSrc = fs.readFileSync(path.join(__dirname, '../dashboard/server.js'), 'utf8');
+  assert.ok(!srvSrc.includes('function getDashboardHtml('), 'Legacy getDashboardHtml must be removed from server.js');
+  assert.ok(!srvSrc.includes('SiriusCLOB Executive Exchange Cockpit'), 'Legacy cockpit HTML must be removed from server.js');
+  assert.ok(srvSrc.includes("pathname === '/operator'"), 'server.js must mount private /operator route');
+  assert.ok(srvSrc.includes("pathname === '/api/admin/operator-summary'"), 'server.js must mount /api/admin/operator-summary');
+  console.log('  ✅ Private /operator dashboard gating, script syntax & legacy cockpit removal checks passed');
 }
 
 async function runLiveProbe(baseUrl) {
@@ -140,6 +188,8 @@ async function runLiveProbe(baseUrl) {
   const checks = [
     { name: 'GET /api/clob/circuit-breaker (expect 403)', method: 'GET', path: '/api/clob/circuit-breaker', expectStatus: 403 },
     { name: 'GET /api/admin/overview (expect 403)', method: 'GET', path: '/api/admin/overview', expectStatus: 403 },
+    { name: 'GET /api/admin/operator-summary (expect 403)', method: 'GET', path: '/api/admin/operator-summary', expectStatus: 403 },
+    { name: 'GET /operator (expect 403)', method: 'GET', path: '/operator', expectStatus: 403 },
     { name: 'POST /api/bridge/circuit-breaker (expect 401)', method: 'POST', path: '/api/bridge/circuit-breaker', body: '{"tripped":false}', expectStatus: 401 },
     { name: 'POST /api/clob/order legacy (expect 410)', method: 'POST', path: '/api/clob/order', body: '{}', expectStatus: 410 },
     { name: 'GET /api/clob/balance bad 40-char key (expect 400)', method: 'GET', path: '/api/clob/balance?publicKey=' + 'z'.repeat(40), expectStatus: 400 },
