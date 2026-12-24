@@ -315,8 +315,14 @@ async function fetchDexLiveActivity(nativeL1Exchange, l1Config) {
     markets.push({
       pair: pairKey,
       symbol: pairKey.toUpperCase().replace('_', '/'),
-      bestBid: depth && Array.isArray(depth.bids) && depth.bids[0] ? depth.bids[0].price : null,
-      bestAsk: depth && Array.isArray(depth.asks) && depth.asks[0] ? depth.asks[0].price : null,
+      bestBid:
+        depth && Number.isFinite(Number(depth.best_bid_float))
+          ? Number(depth.best_bid_float)
+          : (depth && Array.isArray(depth.bids) && depth.bids[0] ? (depth.bids[0].price_float ?? null) : null),
+      bestAsk:
+        depth && Number.isFinite(Number(depth.best_ask_float))
+          ? Number(depth.best_ask_float)
+          : (depth && Array.isArray(depth.asks) && depth.asks[0] ? (depth.asks[0].price_float ?? null) : null),
       bidLevels: depth && Array.isArray(depth.bids) ? depth.bids.length : 0,
       askLevels: depth && Array.isArray(depth.asks) ? depth.asks.length : 0,
       trades24h: ticker ? Number(ticker.tradeCount24h || 0) : trades.length,
@@ -326,12 +332,16 @@ async function fetchDexLiveActivity(nativeL1Exchange, l1Config) {
     });
 
     for (const t of trades.slice(0, 15)) {
+      const takerPub = t.takerPublicKey || t.taker_pubkey || '';
+      const makerPub = t.makerPublicKey || t.maker_pubkey || '';
       recentTrades.push({
         pair: pairKey.toUpperCase().replace('_', '/'),
-        side: t.side || t.takerSide || '-',
+        side: String(t.side || t.takerSide || t.taker_side || '-').toUpperCase(),
         price: t.price ?? null,
         baseAmount: t.baseAmount ?? t.amount ?? null,
         quoteAmount: t.quoteAmount ?? null,
+        takerAddress: takerPub ? pubkeyToSiriusAddress(takerPub, netType) : null,
+        makerAddress: makerPub ? pubkeyToSiriusAddress(makerPub, netType) : null,
         txHash: t.txHash || t.hash || null,
         timestampMs: Number(t.timestampMs || t.timestamp || 0),
       });
@@ -610,7 +620,11 @@ async function buildOperatorSummary({
   const vaultPaused = bscLive.vaultPaused ?? (reservesReport ? reservesReport.pausedOnBsc : null);
   if (vaultPaused === true) warnings.push('BSC Bridge Vault is currently PAUSED on-chain.');
   if (reservesReport && reservesReport.confirmedSolvent === false) {
-    warnings.push('Proof-of-Reserves reports NOT confirmed solvent — inspect reserves immediately!');
+    if (cfg.isMainnet) {
+      warnings.push('Proof-of-Reserves reports NOT confirmed solvent — inspect reserves immediately!');
+    } else {
+      warnings.push('Testnet PoR shows expected faucet offset (Testnet faucet tokens are unbacked; Mainnet enforces strict 1:1).');
+    }
   }
   if (relayerStatus && relayerStatus.circuitBreaker && relayerStatus.circuitBreaker.tripped) {
     warnings.push(`Bridge circuit breaker is TRIPPED (${relayerStatus.circuitBreaker.reason || 'auto-halt'}).`);
@@ -936,7 +950,7 @@ function getOperatorDashboardHtml() {
                   <th class="num">Best Bid</th>
                   <th class="num">Best Ask</th>
                   <th class="num">Bids / Asks</th>
-                  <th class="num">24h Trades</th>
+                  <th class="num">24h Trades / Vol</th>
                 </tr>
               </thead>
               <tbody id="dexMarketsBody"><tr><td colspan="5" class="empty">Loading...</td></tr></tbody>
@@ -962,6 +976,30 @@ function getOperatorDashboardHtml() {
               <tbody id="dexMakersBody"><tr><td colspan="4" class="empty">No active resting orders</td></tr></tbody>
             </table>
           </div>
+        </div>
+      </div>
+
+      <!-- Recent Live DEX Trades -->
+      <div class="section" style="margin-top: 18px;">
+        <div class="section-head">
+          <h2>⚡ Recent Live DEX Trades (Latest 20 On-Chain Fills)</h2>
+          <span class="sub" id="dexTradesSummary">0 recent trades</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Pair</th>
+                <th>Side</th>
+                <th class="num">Price</th>
+                <th class="num">Amount</th>
+                <th>Taker Wallet</th>
+                <th>Tx</th>
+              </tr>
+            </thead>
+            <tbody id="dexTradesBody"><tr><td colspan="7" class="empty">No confirmed trades yet</td></tr></tbody>
+          </table>
         </div>
       </div>
 
@@ -1077,7 +1115,18 @@ function getOperatorDashboardHtml() {
         if (p === null || p === undefined || !Number.isFinite(Number(p))) return '—';
         const n = Number(p);
         if (n === 0) return '0';
-        return n < 0.001 ? n.toFixed(8) : n.toFixed(6);
+        const abs = Math.abs(n);
+        if (abs >= 1) return n.toFixed(4);
+        if (abs >= 0.001) return n.toFixed(6);
+        if (abs >= 0.000001) return n.toFixed(8);
+        return n.toFixed(10);
+      }
+
+      function fmtAmt(v) {
+        if (v === null || v === undefined || !Number.isFinite(Number(v))) return '—';
+        const n = Number(v);
+        if (n === 0) return '0';
+        return Math.abs(n) >= 10 ? n.toFixed(2) : n.toFixed(6);
       }
 
       function getSavedKey() {
@@ -1203,8 +1252,12 @@ function getOperatorDashboardHtml() {
           kpiSol.textContent = '100% SOLVENT';
           kpiSol.style.color = '#34d399';
           kpiSolSub.textContent = 'BSC Vault backing >= Sirius circulating supply';
+        } else if (res && res.confirmedSolvent === false && !sys.isMainnet) {
+          kpiSol.textContent = 'TESTNET OFFSET';
+          kpiSol.style.color = '#fbbf24';
+          kpiSolSub.textContent = 'Expected on Testnet (free faucet tokens); strict 1:1 on Mainnet';
         } else if (res && res.confirmedSolvent === false) {
-          kpiSol.textContent = 'CHECK RESERVES';
+          kpiSol.textContent = 'DEFICIT ALERT';
           kpiSol.style.color = '#fb7185';
           kpiSolSub.textContent = 'Unconfirmed or deficit detected — see table below';
         } else {
@@ -1336,10 +1389,38 @@ function getOperatorDashboardHtml() {
             '<td class="num" style="color:#34d399;">' + esc(fmtPrice(m.bestBid)) + '</td>' +
             '<td class="num" style="color:#fb7185;">' + esc(fmtPrice(m.bestAsk)) + '</td>' +
             '<td class="num">' + esc(m.bidLevels) + ' / ' + esc(m.askLevels) + '</td>' +
-            '<td class="num">' + esc(m.trades24h) + '</td>' +
+            '<td class="num">' + esc(m.trades24h) + ' <span class="sub">(' + esc(fmtAmt(m.volumeBase24h)) + ')</span></td>' +
             '</tr>'
           )
           .join('') || '<tr><td colspan="5" class="empty">No markets loaded</td></tr>';
+
+        // Recent DEX Trades
+        const rtList = dex.recentTrades || [];
+        document.getElementById('dexTradesSummary').textContent = rtList.length + ' confirmed trade(s)';
+        document.getElementById('dexTradesBody').innerHTML = rtList.length === 0
+          ? '<tr><td colspan="7" class="empty">No confirmed trades yet</td></tr>'
+          : rtList
+              .map((t) => {
+                const isBuy = String(t.side || '').toUpperCase() === 'BUY';
+                const takerCell = t.takerAddress
+                  ? (sirExp ? safeLink(sirExp + '/account/' + encodeURIComponent(t.takerAddress), shortAddr(t.takerAddress)) : '<span class="mono">' + esc(shortAddr(t.takerAddress)) + '</span>')
+                  : '<span class="sub">—</span>';
+                const txCell = t.txHash
+                  ? (sirExp ? safeLink(sirExp + '/tx/' + encodeURIComponent(t.txHash), shortAddr(t.txHash)) : '<span class="mono">' + esc(shortAddr(t.txHash)) + '</span>')
+                  : '<span class="sub">—</span>';
+                return (
+                  '<tr>' +
+                  '<td class="sub">' + esc(fmtTime(t.timestampMs)) + '</td>' +
+                  '<td><strong>' + esc(t.pair) + '</strong></td>' +
+                  '<td>' + (isBuy ? '<span class="pill pill-green">BUY</span>' : '<span class="pill pill-red">SELL</span>') + '</td>' +
+                  '<td class="num">' + esc(fmtPrice(t.price)) + '</td>' +
+                  '<td class="num">' + esc(fmtAmt(t.baseAmount)) + ' <span class="sub">(' + esc(fmtAmt(t.quoteAmount)) + ')</span></td>' +
+                  '<td>' + takerCell + '</td>' +
+                  '<td>' + txCell + '</td>' +
+                  '</tr>'
+                );
+              })
+              .join('');
 
         // DEX active makers
         const makers = dex.activeMakerWallets || [];
@@ -1375,8 +1456,8 @@ function getOperatorDashboardHtml() {
                   ? (t.destAddress && sirExp ? safeLink(sirExp + '/account/' + encodeURIComponent(t.destAddress), shortAddr(t.destAddress)) : esc(shortAddr(t.destAddress || t.sourceAddress)))
                   : (t.destAddress && bscExp ? safeLink(bscExp + '/address/' + encodeURIComponent(t.destAddress), shortAddr(t.destAddress)) : esc(shortAddr(t.destAddress || t.sourceAddress)));
                 const txLink = isDep
-                  ? (t.destTxHash && sirExp ? safeLink(sirExp + '/result/transactionHash/' + encodeURIComponent(t.destTxHash), 'Sirius tx') : (t.sourceTxHash && bscExp ? safeLink(bscExp + '/tx/' + encodeURIComponent(t.sourceTxHash), 'BSC tx') : ''))
-                  : (t.destTxHash && bscExp ? safeLink(bscExp + '/tx/' + encodeURIComponent(t.destTxHash), 'BSC tx') : (t.sourceTxHash && sirExp ? safeLink(sirExp + '/result/transactionHash/' + encodeURIComponent(t.sourceTxHash), 'Sirius tx') : ''));
+                  ? (t.destTxHash && sirExp ? safeLink(sirExp + '/tx/' + encodeURIComponent(t.destTxHash), 'Sirius tx') : (t.sourceTxHash && bscExp ? safeLink(bscExp + '/tx/' + encodeURIComponent(t.sourceTxHash), 'BSC tx') : ''))
+                  : (t.destTxHash && bscExp ? safeLink(bscExp + '/tx/' + encodeURIComponent(t.destTxHash), 'BSC tx') : (t.sourceTxHash && sirExp ? safeLink(sirExp + '/tx/' + encodeURIComponent(t.sourceTxHash), 'Sirius tx') : ''));
                 return (
                   '<tr>' +
                   '<td class="sub">' + esc(fmtTime(t.createdAt)) + '</td>' +
