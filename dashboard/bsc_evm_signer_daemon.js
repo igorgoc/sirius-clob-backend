@@ -85,9 +85,12 @@ function initSignerDb(dbPath) {
 }
 
 function isPrivateOrLoopbackHost(hostname) {
-  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const raw = String(hostname || '').trim().toLowerCase();
+  const h = raw.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!h) return true;
-  if (h === 'localhost' || h === '::1' || h === '0.0.0.0' || h.endsWith('.localhost')) return true;
+  // rc-11 (Hunt #22 L-1): Reject ALL raw IPv6 literals ([::1], [::ffff:127.0.0.1], ULA fd00::/fc00::, fe80::)
+  if (raw.startsWith('[') || h.includes(':')) return true;
+  if (h === 'localhost' || h === '0.0.0.0' || h.endsWith('.localhost')) return true;
   if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return true;
   const m172 = h.match(/^172\.(\d{1,3})\./);
   if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
@@ -115,13 +118,13 @@ function isAllowedSignerRpcUrl(url, { isMainnet = false } = {}) {
 }
 
 /**
- * rc-10 (Hunt #21 M-1): Deduplicate Sirius signer RPC endpoints strictly by lowercase hostname
- * so two paths, ports, or host-casing variants on the same server NEVER count as 2 independent nodes!
+ * rc-10 / rc-11 (Hunt #21 M-1 / Hunt #22 L-1): Deduplicate Sirius signer RPC endpoints strictly by
+ * lowercase hostname with trailing DNS root dots stripped (`rpc.example.com.` === `rpc.example.com`).
  */
 function canonicalSignerRpcHostKey(rawUrl, { isMainnet = false } = {}) {
   try {
     const parsed = new URL(String(rawUrl || '').trim());
-    const host = parsed.hostname.toLowerCase();
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
     // On non-Mainnet loopback only, preserve port so local multi-port test harnesses remain distinct.
     // On Mainnet (where loopback is refused) and all remote hosts, dedupe strictly by hostname.
     if (!isMainnet && (host === '127.0.0.1' || host === 'localhost')) {
@@ -129,7 +132,7 @@ function canonicalSignerRpcHostKey(rawUrl, { isMainnet = false } = {}) {
     }
     return host;
   } catch (_) {
-    return String(rawUrl || '').trim().toLowerCase();
+    return String(rawUrl || '').trim().toLowerCase().replace(/\.+$/, '');
   }
 }
 

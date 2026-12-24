@@ -95,9 +95,12 @@ const MAINNET_MIN_BSC_CONFIRMATIONS = 15;
 const MAINNET_MIN_SIRIUS_CONFIRMATIONS = 2;
 
 function isPrivateOrLoopbackHost(hostname) {
-  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const raw = String(hostname || '').trim().toLowerCase();
+  const h = raw.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!h) return true;
-  if (h === 'localhost' || h === '::1' || h === '0.0.0.0' || h.endsWith('.localhost')) return true;
+  // rc-11 (Hunt #22 L-1): Reject ALL raw IPv6 literals (covers [::1], [::ffff:127.0.0.1] -> [::ffff:7f00:1], ULA fd00::/fc00::, fe80::)
+  if (raw.startsWith('[') || h.includes(':')) return true;
+  if (h === 'localhost' || h === '0.0.0.0' || h.endsWith('.localhost')) return true;
   if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return true;
   const m172 = h.match(/^172\.(\d{1,3})\./);
   if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
@@ -119,16 +122,15 @@ function isAllowedMainnetBscRpcUrl(rawUrl) {
 }
 
 /**
- * rc-10 (Hunt #20 B-2 / Hunt #21 M-1 / Review R-1): Deduplicate BSC RPC endpoints strictly by
- * lowercase hostname (ignoring path, query, and port) so two paths/keys on the same host
- * NEVER satisfy the Mainnet >= 2 independent provider requirement!
+ * rc-10 / rc-11 (Hunt #20 B-2 / Hunt #21 M-1 / Hunt #22 L-1): Deduplicate BSC RPC endpoints strictly by
+ * lowercase hostname with trailing DNS root dots stripped (`rpc.example.com.` === `rpc.example.com`).
  */
 function canonicalRpcUrlKey(rawUrl) {
   try {
     const parsed = new URL(String(rawUrl || '').trim());
-    return parsed.hostname.toLowerCase();
+    return parsed.hostname.toLowerCase().replace(/\.+$/, '');
   } catch (_) {
-    return String(rawUrl || '').trim().toLowerCase().replace(/\/+$/, '');
+    return String(rawUrl || '').trim().toLowerCase().replace(/\/+$/, '').replace(/\.+$/, '');
   }
 }
 
@@ -1162,23 +1164,49 @@ async function filterEntriesByVaultValidators(
     return { filtered: entries, rejectedErrors: [], whitelistChecked: false };
   }
 
+  const requiredFalseAgreement = cfg.isMainnet && !overrideProvider && candidateProviders.length >= 2
+    ? Math.max(2, Number(cfg.minBscRpcAgreement) || 2)
+    : 1;
+
   const checkSingle = async (addr) => {
     const key = `${vaultLower}:${addr.toLowerCase()}`;
     const cached = vaultValidatorWhitelistCache.get(key);
-    if (cached && nowMs - cached.checkedAtMs < VAULT_VALIDATOR_CACHE_TTL_MS) {
-      return { known: true, valid: cached.valid };
+    // rc-11 (Hunt #22 L-2): Only cache POSITIVE `valid === true` results (60s) so 1 lagging RPC
+    // answering `false` during a validator rotation can NEVER poison withdrawals for 60s!
+    if (cached && cached.valid === true && nowMs - cached.checkedAtMs < VAULT_VALIDATOR_CACHE_TTL_MS) {
+      return { known: true, valid: true };
     }
-    for (const prov of candidateProviders) {
-      try {
+    const settled = await Promise.allSettled(
+      candidateProviders.map(async (prov) => {
         const vault = new ethers.Contract(cfg.vaultAddress, VAULT_IS_VALIDATOR_ABI, prov);
         const res = await Promise.race([
           vault.isValidator(addr),
           new Promise((_, rej) => setTimeout(() => rej(new Error('isValidator timeout')), 4000)),
         ]);
-        const valid = Boolean(res);
-        vaultValidatorWhitelistCache.set(key, { valid, checkedAtMs: Date.now() });
-        return { known: true, valid };
-      } catch (_) {}
+        return Boolean(res);
+      })
+    );
+    let trueVotes = 0;
+    let falseVotes = 0;
+    for (const s of settled) {
+      if (s.status === 'fulfilled') {
+        if (s.value) trueVotes += 1;
+        else falseVotes += 1;
+      }
+    }
+    if (trueVotes > 0 && falseVotes === 0) {
+      vaultValidatorWhitelistCache.set(key, { valid: true, checkedAtMs: Date.now() });
+      return { known: true, valid: true };
+    }
+    if (falseVotes >= requiredFalseAgreement && trueVotes === 0) {
+      // Confirmed non-whitelisted across required independent providers (do not long-cache negative)
+      vaultValidatorWhitelistCache.delete(key);
+      return { known: true, valid: false };
+    }
+    if (trueVotes > 0 && falseVotes > 0) {
+      console.warn(
+        `[BridgeQuorum] ⚠️ BSC RPC disagreement on vault.isValidator(${addr}): true=${trueVotes}, false=${falseVotes} (failing open; Vault enforces on-chain)`
+      );
     }
     return { known: false, valid: true };
   };
@@ -2263,6 +2291,12 @@ function getPublicBridgeInfo(overrideConfig = null) {
       explorerBase: cfg.siriusExplorerBase,
       bridgeAddress: cfg.siriusBridgeAddress || null,
       minConfirmations: cfg.minSiriusConfirmations,
+      welcomeGasXpx: (() => {
+        const raw = process.env.BRIDGE_WELCOME_XPX_DRIP;
+        if (raw === undefined || raw === null || String(raw).trim() === '') return 5;
+        const n = Number(String(raw).trim());
+        return Number.isInteger(n) && n >= 0 ? Math.min(10, n) : 0;
+      })(),
     },
     quorum: {
       mode: remoteEndpoints.length > 0 ? 'isolated_local_signers' : (cfg.bridgeMode || (cfg.threshold === 1 ? 'single_signer_capped' : 'quorum')),

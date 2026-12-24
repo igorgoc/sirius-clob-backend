@@ -20,10 +20,93 @@
  */
 const { ethers } = require('ethers');
 const sdk = require('tsjs-xpx-chain-sdk');
+const siriusConfig = require('./testnet2_config');
 const l1Client = require('./testnet2_client');
 const clobDb = require('./clob_db');
 const bridgeQuorum = require('./bsc_bridge_quorum');
 const bridgeAlerts = require('./bridge_alerts');
+
+const WELCOME_XPX_MAX_WHOLE = 10; // Hard ceiling: never drip > 10 XPX (~$0.0006) per deposit
+const WELCOME_XPX_RECIPIENT_THRESHOLD_ATOMIC = 2_000_000n; // Only drip when recipient holds < 2 XPX
+const WELCOME_XPX_HOT_FLOAT_MIN_RESERVE_ATOMIC = 50_000_000n; // Keep >= 50 XPX gas reserve on Hot Float
+
+function getConfiguredWelcomeXpxDripWhole() {
+  const raw = process.env.BRIDGE_WELCOME_XPX_DRIP;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return 5;
+  const n = Number(String(raw).trim());
+  if (!Number.isInteger(n) || n < 0) return 0;
+  return Math.min(WELCOME_XPX_MAX_WHOLE, n);
+}
+
+function extractSiriusXpxAtomic(accountResp) {
+  const xpxHex = String(siriusConfig.XPX_MOSAIC_ID || '').replace(/^0x/i, '').toUpperCase().padStart(16, '0');
+  const mosaics = Array.isArray(accountResp?.account?.mosaics) ? accountResp.account.mosaics : [];
+  for (const m of mosaics) {
+    const idHex = Array.isArray(m.id)
+      ? (((m.id[1] >>> 0).toString(16).padStart(8, '0')) + ((m.id[0] >>> 0).toString(16).padStart(8, '0'))).toUpperCase()
+      : String(m.id || '').replace(/^0x/i, '').toUpperCase().padStart(16, '0');
+    if (idHex === xpxHex) {
+      return Array.isArray(m.amount)
+        ? (BigInt(m.amount[1] >>> 0) << 32n) | BigInt(m.amount[0] >>> 0)
+        : BigInt(m.amount || 0);
+    }
+  }
+  return 0n;
+}
+
+/**
+ * rc-11: Best-effort 5 XPX Welcome Gas Drip bundled inside the BSC->Sirius deposit transfer for
+ * brand-new wallets holding < 2 XPX, so new depositors can immediately trade or withdraw on Sirius L1
+ * with ZERO extra hot keys, ZERO new endpoints, and ZERO risk of ever blocking deposit settlement.
+ */
+async function resolveWelcomeGasDripAtomic({
+  recipientAddress,
+  deliveryAddress,
+  tokenMosaicId,
+  overrideFetchAccountFn = null,
+} = {}) {
+  const dripWhole = getConfiguredWelcomeXpxDripWhole();
+  if (dripWhole <= 0) return 0n;
+  const dripAtomic = BigInt(dripWhole) * 1_000_000n;
+
+  const xpxHex = String(siriusConfig.XPX_MOSAIC_ID || '').replace(/^0x/i, '').toUpperCase().padStart(16, '0');
+  const tokHex = String(tokenMosaicId || '').replace(/^0x/i, '').toUpperCase().padStart(16, '0');
+  if (!xpxHex || tokHex === xpxHex) return 0n;
+
+  const cleanRec = String(recipientAddress || '').replace(/[- ]/g, '').trim().toUpperCase();
+  const cleanDel = String(deliveryAddress || '').replace(/[- ]/g, '').trim().toUpperCase();
+  if (!cleanRec || !cleanDel || cleanRec === cleanDel) return 0n;
+
+  const fetchAccount = overrideFetchAccountFn || (async (addr) => {
+    return await l1Client.withNodeFailover(async (_, nodeUrl) => {
+      try {
+        return await l1Client.fetchJson(`${nodeUrl}/account/${addr}`, 4000);
+      } catch (err) {
+        if (err && (err.status === 404 || String(err.message || '').includes('404'))) {
+          return { notFound: true };
+        }
+        throw err;
+      }
+    });
+  });
+
+  try {
+    const [recResp, delResp] = await Promise.all([fetchAccount(cleanRec), fetchAccount(cleanDel)]);
+    const recXpx = recResp && recResp.notFound ? 0n : extractSiriusXpxAtomic(recResp);
+    if (recXpx >= WELCOME_XPX_RECIPIENT_THRESHOLD_ATOMIC) {
+      return 0n;
+    }
+    if (!delResp || delResp.notFound) return 0n;
+    const delXpx = extractSiriusXpxAtomic(delResp);
+    if (delXpx < WELCOME_XPX_HOT_FLOAT_MIN_RESERVE_ATOMIC + dripAtomic) {
+      return 0n;
+    }
+    return dripAtomic;
+  } catch (_) {
+    // Best-effort ONLY: never delay or fail a user's wrapped token deposit if balance lookup fails
+    return 0n;
+  }
+}
 
 const verifiedHotFloatNonOwner = new Set(); // mosaicIdHex:pubKey -> verified not mosaic creator
 
@@ -284,7 +367,14 @@ function getSiriusDeliveryAccount(cfg) {
  * - Mainnet: uses a strictly separate capped hot-float account (SIRIUS_BRIDGE_HOT_FLOAT_PK)
  *   verified NOT to be the mosaic creator/minter (zero infinite-mint risk on server compromise).
  */
-async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn = null, overrideMosaicResp = null, customDb = null }) {
+async function defaultDeliverSiriusDeposit({
+  cfg,
+  transfer,
+  overrideBroadcastFn = null,
+  overrideMosaicResp = null,
+  overrideFetchAccountFn = null,
+  customDb = null,
+}) {
   let deliveryAccount;
   try {
     deliveryAccount = getSiriusDeliveryAccount(cfg);
@@ -340,6 +430,23 @@ async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn 
   }
   const memo = `BRIDGE:IN:${transfer.transfer_id}:${String(transfer.source_tx_hash).slice(0, 14)}`;
   const broadcastFn = overrideBroadcastFn || l1Client.broadcastVaultTransfer;
+
+  // rc-11: Bundle best-effort Welcome XPX Gas Drip (default 5 XPX) for new Sirius wallets (< 2 XPX)
+  // Skip live RPC check when running mocked offline broadcast tests unless overrideFetchAccountFn is supplied.
+  let welcomeGasXpxAtomic = 0n;
+  if (!overrideBroadcastFn || overrideFetchAccountFn) {
+    welcomeGasXpxAtomic = await resolveWelcomeGasDripAtomic({
+      recipientAddress: transfer.dest_address,
+      deliveryAddress: deliveryAccount.address.plain(),
+      tokenMosaicId: tok.siriusMosaicId,
+      overrideFetchAccountFn,
+    });
+  }
+  const extraMosaics =
+    welcomeGasXpxAtomic > 0n
+      ? [{ mosaicIdHex: siriusConfig.XPX_MOSAIC_ID, amountAtomic: welcomeGasXpxAtomic }]
+      : [];
+
   const res = await broadcastFn(
     deliveryAccount,
     transfer.dest_address,
@@ -348,6 +455,7 @@ async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn 
     memo,
     {
       deadlineMinutes: SIRIUS_DEPOSIT_DEADLINE_MINUTES,
+      extraMosaics,
       // Hunt #7 H-1 + Hunt #11 H-2: Write deterministically pre-signed txHash & deadline (+60s clock-skew margin)
       // to SQLite BEFORE PUT /transactions, and FAIL CLOSED (preBroadcast = true) if the SQLite update fails!
       onBeforeBroadcast: ({ txHash, broadcastAt, deadlineMs }) => {
@@ -374,10 +482,16 @@ async function defaultDeliverSiriusDeposit({ cfg, transfer, overrideBroadcastFn 
   if (!res || !res.txHash) {
     throw new Error('Sirius node did not return txHash for deposit delivery');
   }
+  if (welcomeGasXpxAtomic > 0n) {
+    console.log(
+      `[BridgeRelayer] ⛽ Bundled ${Number(welcomeGasXpxAtomic) / 1e6} XPX welcome gas drip for new wallet ${bridgeAlerts.maskAddressForAlert(transfer.dest_address)}`
+    );
+  }
 
   return {
     siriusTxHash: String(res.txHash).toUpperCase(),
     confirmed: res.acceptedGroup === 'confirmed',
+    welcomeGasXpxAtomic: welcomeGasXpxAtomic.toString(),
   };
 }
 
@@ -515,23 +629,15 @@ async function scanAndSettleBscDeposits({
       ? [overrideProvider]
       : (cfg.bscRpcUrls || []).map((u) => new ethers.JsonRpcProvider(u, cfg.bscChainId, { staticNetwork: true }));
   if (candidateProviders.length < requiredBscAgreement) {
-    // rc-10 (Review R-3): Alert operators when Mainnet deposit scanning stalls repeatedly due to < required BSC RPCs
-    const streakKey = `bsc_rpc_skip:${cfg.networkEnv}`;
-    const nextStreak = (scanSkipStreaks.get(streakKey) || 0) + 1;
-    scanSkipStreaks.set(streakKey, nextStreak);
-    if (nextStreak >= 3) {
-      bridgeAlerts
-        .sendBridgeAlert({
-          severity: 'CRITICAL',
-          title: `BSC Deposit Scan Stalled (${cfg.networkEnv})`,
-          message:
-            `Deposit scan skipped ${nextStreak} consecutive ticks: only ${candidateProviders.length}/${requiredBscAgreement} ` +
-            `distinct BSC RPC provider(s) configured/available.`,
-          dedupeKey: `bsc_rpc_agreement_skip:${cfg.networkEnv}`,
-          dedupeWindowMs: 15 * 60 * 1000,
-        })
-        .catch(() => {});
-    }
+    // rc-11 (Hunt #22 M-1): Positional sendBridgeAlert(title, message, opts) with 15m cooldown
+    bridgeAlerts
+      .sendBridgeAlert(
+        `CRITICAL: BSC Deposit Scan Stalled (${cfg.networkEnv})`,
+        `Deposit scan skipped: only ${candidateProviders.length}/${requiredBscAgreement} ` +
+          `distinct BSC RPC provider(s) configured/available.`,
+        { key: `bsc_rpc_agreement_skip:${cfg.networkEnv}`, cooldownMs: 15 * 60 * 1000 }
+      )
+      .catch(() => {});
     return { scannedBlocks: 0, settled: 0, skipped: true, reason: 'INSUFFICIENT_BSC_RPC_AGREEMENT' };
   }
   scanSkipStreaks.set(`bsc_rpc_skip:${cfg.networkEnv}`, 0);
@@ -597,9 +703,16 @@ async function scanAndSettleBscDeposits({
       .filter((r) => r.status === 'fulfilled' && Number.isInteger(r.value.sl))
       .map((r) => r.value);
     if (healthyHeights.length < requiredBscAgreement) {
-      throw new Error(
-        `INSUFFICIENT_BSC_RPC_AGREEMENT: Only ${healthyHeights.length}/${requiredBscAgreement} BSC RPC endpoints returned valid finalized height`
-      );
+      const msg = `INSUFFICIENT_BSC_RPC_AGREEMENT: Only ${healthyHeights.length}/${requiredBscAgreement} BSC RPC endpoints returned valid finalized height`;
+      // rc-11 (Hunt #22 M-1): Never fail silently on a 1-of-2 Mainnet BSC RPC outage — fire deduped CRITICAL Telegram alert!
+      bridgeAlerts
+        .sendBridgeAlert(
+          `CRITICAL: BSC Deposit Scan Stalled (${cfg.networkEnv})`,
+          `${msg}. User deposits cannot settle until >= ${requiredBscAgreement} independent BSC RPCs respond.`,
+          { key: `bsc_rpc_agreement_outage:${cfg.networkEnv}`, cooldownMs: 15 * 60 * 1000 }
+        )
+        .catch(() => {});
+      throw new Error(msg);
     }
     const safeLatest = healthyHeights.reduce((min, x) => Math.min(min, x.sl), healthyHeights[0].sl);
     latestBlock = healthyHeights.reduce((min, x) => Math.min(min, x.lb), healthyHeights[0].lb);
@@ -626,9 +739,16 @@ async function scanAndSettleBscDeposits({
       );
       const okScans = scanResults.filter((r) => r.status === 'fulfilled');
       if (okScans.length < requiredBscAgreement) {
-        throw new Error(
-          `INSUFFICIENT_BSC_RPC_AGREEMENT: Only ${okScans.length}/${requiredBscAgreement} BSC RPC endpoints completed Deposited log scan`
-        );
+        const msg = `INSUFFICIENT_BSC_RPC_AGREEMENT: Only ${okScans.length}/${requiredBscAgreement} BSC RPC endpoints completed Deposited log scan`;
+        // rc-11 (Hunt #22 M-1): Alert operators immediately (15m dedupe) when Mainnet BSC log scan consensus is lost!
+        bridgeAlerts
+          .sendBridgeAlert(
+            `CRITICAL: BSC Deposit Scan Stalled (${cfg.networkEnv})`,
+            `${msg}. User deposits cannot settle until >= ${requiredBscAgreement} independent BSC RPCs respond.`,
+            { key: `bsc_rpc_agreement_outage:${cfg.networkEnv}`, cooldownMs: 15 * 60 * 1000 }
+          )
+          .catch(() => {});
+        throw new Error(msg);
       }
       events = okScans.flatMap((r) => r.value || []);
     } else {
@@ -735,15 +855,15 @@ async function scanAndSettleBscDeposits({
       ? verified.invalidDeposits
       : (verified.invalidDeposit ? [verified.invalidDeposit] : []);
     for (const inv of badDeposits) {
-      // Hunt #12 M-2 / Hunt #14 M-5: Alert for EVERY typo'd Sirius deposit (even in mixed multi-deposit txs!)
+      // Hunt #12 M-2 / Hunt #14 M-5 / Hunt #23 P-3: Alert for EVERY typo'd Sirius deposit with masked user addresses!
       bridgeAlerts
         .sendBridgeAlert(
           `ALERT: BSC Deposit With Invalid Sirius Address (${cfg.networkEnv})`,
           `An on-chain BSC Vault deposit has a checksum-invalid Sirius address and CANNOT be credited automatically.\n` +
             `BSC Tx: ${bscTxHash} (block #${inv.blockNumber || '?'})\n` +
             `Token: ${inv.token || '?'} | AmountWei: ${inv.amountWei || '?'}\n` +
-            `Depositor: ${inv.depositor || '?'}\n` +
-            `Bad Sirius Address: ${inv.siriusAddress || '?'}\n` +
+            `Depositor: ${bridgeAlerts.maskAddressForAlert(inv.depositor || '?')}\n` +
+            `Bad Sirius Address: ${bridgeAlerts.maskAddressForAlert(inv.siriusAddress || '?')}\n` +
             `Reason: ${inv.error || verified.error || 'INVALID_SIRIUS_ADDRESS'}\n` +
             `Recorded in SQLite as FAILED_PERMANENT (${inv.transferId || 'DEP_INVALID'}) for manual operator review.`,
           { key: `dep_invalid_addr:${bscTxHash}:${inv.depositId || '0'}`, cooldownMs: 3_600_000 }
@@ -1434,6 +1554,8 @@ function stopBridgeRelayer() {
 module.exports = {
   assertHotFloatNotMosaicOwner,
   getSiriusDeliveryAccount,
+  getConfiguredWelcomeXpxDripWhole,
+  resolveWelcomeGasDripAtomic,
   defaultDeliverSiriusDeposit,
   findExistingSiriusDepositDelivery,
   sweepWatchedForwarders,

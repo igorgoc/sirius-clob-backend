@@ -3946,5 +3946,192 @@ function createTempDb() {
     }
   });
 
+  await test('43. rc-11 (Hunts #22/#23/#25 + 5 XPX Welcome Gas Drip): M-1 alert, L-1 trailing-dot/IPv6, L-2 whitelist agreement, A-1..A-3, and welcome XPX drip', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const os = require('os');
+    const quorum = require('../dashboard/bsc_bridge_quorum');
+    const relayer = require('../dashboard/bridge_relayer');
+    const clobDb = require('../dashboard/clob_db');
+    const signerDaemon = require('../dashboard/bsc_evm_signer_daemon');
+    const tradingCosigner = require('../dashboard/trading_account_cosigner');
+    const siriusConfig = require('../dashboard/testnet2_config');
+
+    // 1. Hunt #22 L-1: trailing-dot FQDN & IPv4-mapped IPv6 / ULA rejected on Mainnet
+    const saved = {};
+    const keys = [
+      'SIRIUS_NETWORK', 'BRIDGE_MODE', 'BSC_MAINNET_BRIDGE_ENABLED', 'BSC_MAINNET_RPC_URLS',
+      'BSC_MAINNET_VAULT_ADDRESS', 'BSC_MAINNET_FACTORY_ADDRESS', 'BSC_MAINNET_TIMELOCK_ADDRESS',
+      'SIRIUS_USDT_MOSAIC_ID', 'SIRIUS_BNB_MOSAIC_ID', 'SIRIUS_MAINNET_BRIDGE_ADDRESS',
+      'SIRIUS_MAINNET_HOT_FLOAT_ADDRESS', 'SIRIUS_MAINNET_COLD_ISSUER_ADDRESS',
+      'BSC_MAINNET_BNB_MAX_SINGLE', 'BSC_MAINNET_BNB_MAX_DAILY', 'BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT',
+      'SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT', 'BSC_MAINNET_USDT_MAX_SINGLE', 'BSC_MAINNET_USDT_MAX_DAILY',
+      'BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT', 'SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT', 'BSC_BRIDGE_THRESHOLD',
+      'BRIDGE_WELCOME_XPX_DRIP', 'BRIDGE_TELEGRAM_BOT_TOKEN', 'BRIDGE_TELEGRAM_CHAT_ID',
+    ];
+    for (const k of keys) saved[k] = process.env[k];
+    const origFetch = global.fetch;
+    try {
+      Object.assign(process.env, {
+        SIRIUS_NETWORK: 'mainnet',
+        BRIDGE_MODE: 'single_host_capped',
+        BSC_MAINNET_BRIDGE_ENABLED: 'true',
+        BSC_MAINNET_VAULT_ADDRESS: '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3',
+        BSC_MAINNET_FACTORY_ADDRESS: '0xE71D982122d597842aA8Bee924de26250DbA8132',
+        BSC_MAINNET_TIMELOCK_ADDRESS: '0x8D06a6D31B625FD143deE45179e21B7E324EB9a0',
+        BSC_MAINNET_RPC_URLS: 'https://rpc.example.com,https://rpc.example.com.',
+        SIRIUS_USDT_MOSAIC_ID: 'AAAAAAAAAAAAAAAA',
+        SIRIUS_BNB_MOSAIC_ID: 'BBBBBBBBBBBBBBBB',
+        SIRIUS_MAINNET_BRIDGE_ADDRESS: 'XC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV',
+        SIRIUS_MAINNET_HOT_FLOAT_ADDRESS: 'XCVBGX22LJSOBSXNYNCD5DTGEBSSGTNYWWA6N3HR',
+        SIRIUS_MAINNET_COLD_ISSUER_ADDRESS: 'XC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV',
+        BSC_MAINNET_BNB_MAX_SINGLE: '0.25',
+        BSC_MAINNET_BNB_MAX_DAILY: '1',
+        BSC_MAINNET_BNB_MAX_TOTAL_DEPOSIT: '5',
+        SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT: '2',
+        BSC_MAINNET_USDT_MAX_SINGLE: '100',
+        BSC_MAINNET_USDT_MAX_DAILY: '500',
+        BSC_MAINNET_USDT_MAX_TOTAL_DEPOSIT: '2500',
+        SIRIUS_MAINNET_USDT_HOT_FLOAT_LIMIT: '1000',
+        BSC_BRIDGE_THRESHOLD: '2',
+      });
+      const dotCfg = quorum.getActiveBridgeConfig();
+      assert.strictEqual(dotCfg.bscRpcUrls.length, 1, 'Trailing-dot FQDN must dedupe to 1');
+      assert.throws(() => quorum.assertMainnetSingleHostCappedBoot(dotCfg), /at least 2 distinct HTTPS/);
+
+      process.env.BSC_MAINNET_RPC_URLS = 'https://[::ffff:127.0.0.1],https://[::ffff:127.0.0.2]';
+      assert.strictEqual(quorum.getActiveBridgeConfig().bscRpcUrls.length, 0, 'IPv4-mapped IPv6 loopback must be rejected');
+
+      process.env.BSC_MAINNET_RPC_URLS = 'https://[fd00::1],https://[fd00::2]';
+      assert.strictEqual(quorum.getActiveBridgeConfig().bscRpcUrls.length, 0, 'IPv6 ULA must be rejected');
+
+      let signerDotRejected = false;
+      try {
+        await signerDaemon.defaultFetchSiriusTxAndHeight('https://rpc.example.com,https://rpc.example.com.', 'AB'.repeat(32), {
+          minAgreement: 2,
+          isMainnet: true,
+          fetchFn: async () => { throw new Error('must not fetch'); },
+        });
+      } catch (e) {
+        signerDotRejected = /exceeds distinct configured RPC host count \(1\)/.test(e.message);
+      }
+      assert.strictEqual(signerDotRejected, true, 'Signer daemon must dedupe trailing-dot FQDNs');
+
+      // 2. Hunt #22 M-1: 1-of-2 Mainnet BSC RPC outage fires positional Telegram alert cleanly
+      const tgHits = [];
+      process.env.BRIDGE_TELEGRAM_BOT_TOKEN = '1:rc11-test';
+      process.env.BRIDGE_TELEGRAM_CHAT_ID = '-100999';
+      global.fetch = async (u, o = {}) => {
+        if (String(u).includes('api.telegram.org')) {
+          tgHits.push(String(o.body || ''));
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        return origFetch(u, o);
+      };
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc11-m1-'));
+      const tmpDb = clobDb.getDb(path.join(tmpDir, 't.db'));
+      try {
+        const outageCfg = {
+          ...quorum.getActiveBridgeConfig(),
+          isMainnet: true,
+          networkEnv: 'mainnet',
+          ready: true,
+          contractsDeployed: true,
+          bscChainId: 56,
+          minBscConfirmations: 15,
+          minBscRpcAgreement: 2,
+          vaultAddress: '0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3',
+          bscRpcUrls: ['https://a.example.com', 'https://b.example.com'],
+          tokens: {},
+        };
+        const downProv = { getBlockNumber: async () => { throw new Error('ECONNREFUSED'); } };
+        const upProv = { getBlockNumber: async () => 100000 };
+        let threwOutage = false;
+        try {
+          await relayer.scanAndSettleBscDeposits({
+            overrideConfig: outageCfg,
+            overrideProviders: [downProv, upProv],
+            customDb: tmpDb,
+          });
+        } catch (e) {
+          threwOutage = /INSUFFICIENT_BSC_RPC_AGREEMENT/.test(e.message);
+        }
+        await new Promise((r) => setTimeout(r, 50));
+        assert.strictEqual(threwOutage, true);
+        assert.ok(tgHits.length >= 1, '1-of-2 Mainnet BSC RPC outage must fire Telegram alert (Hunt #22 M-1)');
+        assert.ok(tgHits[0].includes('BSC Deposit Scan Stalled'), 'Telegram alert must contain outage title');
+      } finally {
+        tmpDb.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+
+      // 3. Hunt #23 A-2: discoverTradingAccountStatus rejects path-traversal addresses
+      let traversalRejected = false;
+      try {
+        await tradingCosigner.discoverTradingAccountStatus('../../node/info');
+      } catch (e) {
+        traversalRejected = /Invalid Sirius address/.test(e.message);
+      }
+      assert.strictEqual(traversalRejected, true, 'Path-traversal address must be rejected by discoverTradingAccountStatus');
+
+      // 4. rc-11 Welcome 5 XPX Gas Drip: drips 5 XPX for 0-XPX new wallet, skips >=2 XPX wallet, skips low hot-float, respects 0 disable
+      const xpxId = siriusConfig.XPX_MOSAIC_ID;
+      const toPair = (bi) => [Number(bi & 0xffffffffn), Number((bi >> 32n) & 0xffffffffn)];
+      const xpxIdPair = toPair(BigInt('0x' + xpxId));
+      delete process.env.BRIDGE_WELCOME_XPX_DRIP; // default = 5 XPX
+      const dripNew = await relayer.resolveWelcomeGasDripAtomic({
+        recipientAddress: 'VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV',
+        deliveryAddress: 'VCVBGX22LJSOBSXNYNCD5DTGEBSSGTNYWWA6N3HR',
+        tokenMosaicId: '4430AEFEF7E15D0C',
+        overrideFetchAccountFn: async (addr) => {
+          if (addr === 'VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV') return { notFound: true }; // brand new 0 XPX
+          return { account: { mosaics: [{ id: xpxIdPair, amount: toPair(500_000_000n) }] } }; // 500 XPX hot float
+        },
+      });
+      assert.strictEqual(dripNew, 5_000_000n, 'New 0-XPX wallet must receive 5 XPX welcome gas drip');
+
+      const dripFunded = await relayer.resolveWelcomeGasDripAtomic({
+        recipientAddress: 'VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV',
+        deliveryAddress: 'VCVBGX22LJSOBSXNYNCD5DTGEBSSGTNYWWA6N3HR',
+        tokenMosaicId: '4430AEFEF7E15D0C',
+        overrideFetchAccountFn: async (addr) => {
+          if (addr === 'VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV') {
+            return { account: { mosaics: [{ id: xpxIdPair, amount: toPair(3_000_000n) }] } }; // already has 3 XPX
+          }
+          return { account: { mosaics: [{ id: xpxIdPair, amount: toPair(500_000_000n) }] } };
+        },
+      });
+      assert.strictEqual(dripFunded, 0n, 'Wallet with >= 2 XPX must NOT receive welcome drip');
+
+      const dripLowFloat = await relayer.resolveWelcomeGasDripAtomic({
+        recipientAddress: 'VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV',
+        deliveryAddress: 'VCVBGX22LJSOBSXNYNCD5DTGEBSSGTNYWWA6N3HR',
+        tokenMosaicId: '4430AEFEF7E15D0C',
+        overrideFetchAccountFn: async (addr) => {
+          if (addr === 'VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV') return { notFound: true };
+          return { account: { mosaics: [{ id: xpxIdPair, amount: toPair(20_000_000n) }] } }; // only 20 XPX (< 55 reserve)
+        },
+      });
+      assert.strictEqual(dripLowFloat, 0n, 'Low hot-float (<55 XPX) must skip drip without blocking deposit');
+
+      process.env.BRIDGE_WELCOME_XPX_DRIP = '0';
+      assert.strictEqual(relayer.getConfiguredWelcomeXpxDripWhole(), 0, 'BRIDGE_WELCOME_XPX_DRIP=0 must disable drip');
+      process.env.BRIDGE_WELCOME_XPX_DRIP = '999';
+      assert.strictEqual(relayer.getConfiguredWelcomeXpxDripWhole(), 10, 'BRIDGE_WELCOME_XPX_DRIP must hard-cap at 10 XPX');
+
+      // 5. Static assertions: body.adminKey removed (Hunt #25 A-3), update_sirius.sh propagates SIRIUS_SIGNER_RPC_URLS (L-3)
+      const srvSrc = fs.readFileSync(path.join(__dirname, '../dashboard/server.js'), 'utf8');
+      assert.strictEqual(srvSrc.includes('body && body.adminKey'), false, 'verifyAdminAuth must not read body.adminKey');
+      const updSrc = fs.readFileSync(path.join(__dirname, '../scripts/update_sirius.sh'), 'utf8');
+      assert.ok(updSrc.includes('SIRIUS_SIGNER_RPC_URLS='), 'update_sirius.sh must propagate SIRIUS_SIGNER_RPC_URLS from api.env');
+    } finally {
+      global.fetch = origFetch;
+      for (const k of keys) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    }
+  });
+
   console.log(`\n🎉 BSC <-> Sirius Bridge Suite: ${passed} tests passed.\n`);
 })();
