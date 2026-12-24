@@ -589,7 +589,7 @@ async function broadcastVaultTransfer(
   mosaicIdHex,
   amountAtomic,
   messageStr = 'CLOB Withdrawal',
-  { deadlineMinutes = null, onBeforeBroadcast = null } = {}
+  { deadlineMinutes = null, onBeforeBroadcast = null, extraMosaics = [] } = {}
 ) {
   // Always select the highest-height synced Sirius node right before broadcasting a bridge/vault transfer!
   if (CANDIDATE_NODE_URLS.length > 1) {
@@ -620,9 +620,29 @@ async function broadcastVaultTransfer(
       `Recipient address network mismatch: address ${cleanRecipient} has networkType ${recipient.networkType}, expected ${config.NETWORK_TYPE}`
     );
   }
-  const mosaic = new Mosaic(
-    new MosaicId(onChainMosaicHex),
-    UInt64.fromHex(amt.toString(16).padStart(16, '0'))
+  const mosaicEntries = [{ hex: onChainMosaicHex, amount: amt }];
+  if (Array.isArray(extraMosaics) && extraMosaics.length > 0) {
+    const seen = new Set([onChainMosaicHex]);
+    for (const extra of extraMosaics) {
+      if (!extra) continue;
+      const eHexRaw = String(extra.mosaicIdHex || '').replace(/^0x/i, '').toUpperCase().padStart(16, '0');
+      const eHex = (
+        eHexRaw === config.WASM_XPX_HEX ||
+        eHexRaw === config.XPX_NAMESPACE_ID.toUpperCase() ||
+        eHexRaw === config.XPX_MOSAIC_ID
+      ) ? config.XPX_MOSAIC_ID : eHexRaw;
+      const eAmt = BigInt(extra.amountAtomic || 0);
+      if (!/^[0-9A-F]{16}$/.test(eHex) || seen.has(eHex) || eAmt <= 0n || eAmt > 0xFFFFFFFFFFFFFFFFn) {
+        continue;
+      }
+      seen.add(eHex);
+      mosaicEntries.push({ hex: eHex, amount: eAmt });
+    }
+  }
+  // Catapult protocol requires mosaics in a TransferTransaction to be sorted strictly ascending by uint64 ID
+  mosaicEntries.sort((a, b) => (BigInt('0x' + a.hex) < BigInt('0x' + b.hex) ? -1 : 1));
+  const txMosaics = mosaicEntries.map(
+    (entry) => new Mosaic(new MosaicId(entry.hex), UInt64.fromHex(entry.amount.toString(16).padStart(16, '0')))
   );
 
   const safeMsg = String(messageStr || 'CLOB Withdrawal').slice(0, 250);
@@ -633,7 +653,7 @@ async function broadcastVaultTransfer(
   const transferTx = TransferTransaction.create(
     txDeadline,
     recipient,
-    [mosaic],
+    txMosaics,
     PlainMessage.create(safeMsg),
     config.NETWORK_TYPE,
     UInt64.fromUint(200000) // Default fee units

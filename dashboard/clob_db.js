@@ -1476,6 +1476,7 @@ function setBridgeCursor(cursorKey, blockHeight, customDb = null) {
 
 const MAX_WATCHED_FORWARDERS = Math.max(50, Number(process.env.BRIDGE_MAX_WATCHED_FORWARDERS) || 500);
 const WATCHED_FORWARDER_STALE_TTL_MS = 24 * 60 * 60 * 1000;
+const WATCHED_FORWARDER_MIN_EVICT_AGE_MS = 6 * 60 * 60 * 1000;
 
 function hasWatchedBridgeForwarder(siriusAddress, customDb = null) {
   const db = customDb || getDb();
@@ -1492,13 +1493,15 @@ function registerWatchedBridgeForwarder({ siriusAddress, forwarderAddress, netwo
   const envName = String(networkEnv || defaultNetworkEnv());
   const now = Date.now();
 
-  // Hunt #8 M-2 + Hunt #9 M-1: Keep bridge_watched_forwarders strictly bounded; never evict swept
-  // forwarders, and evict least-recently-seen unswept entries when at capacity.
+  // Hunt #8 M-2 + Hunt #9 M-1 + rc-11 (Hunt #23 A-1):
+  // Keep bridge_watched_forwarders strictly bounded; NEVER evict swept forwarders OR fresh unswept
+  // rows (< 6h old), and base eviction strictly on immutable `created_at` so attackers cannot keep
+  // squatted rows immortal by re-touching `last_seen_at`!
   const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM bridge_watched_forwarders WHERE network_env = ?').get(envName);
   const existing = db.prepare('SELECT sirius_address FROM bridge_watched_forwarders WHERE sirius_address = ?').get(sir);
   if (!existing && Number(countRow?.cnt || 0) >= MAX_WATCHED_FORWARDERS) {
     db.prepare(
-      'DELETE FROM bridge_watched_forwarders WHERE network_env = ? AND last_swept_at IS NULL AND COALESCE(NULLIF(last_seen_at, 0), created_at) < ?'
+      'DELETE FROM bridge_watched_forwarders WHERE network_env = ? AND last_swept_at IS NULL AND created_at < ?'
     ).run(envName, now - WATCHED_FORWARDER_STALE_TTL_MS);
     const afterPrune = db.prepare('SELECT COUNT(*) AS cnt FROM bridge_watched_forwarders WHERE network_env = ?').get(envName);
     const excess = Number(afterPrune?.cnt || 0) - MAX_WATCHED_FORWARDERS + 1;
@@ -1507,11 +1510,11 @@ function registerWatchedBridgeForwarder({ siriusAddress, forwarderAddress, netwo
         DELETE FROM bridge_watched_forwarders
         WHERE sirius_address IN (
           SELECT sirius_address FROM bridge_watched_forwarders
-          WHERE network_env = ? AND last_swept_at IS NULL
-          ORDER BY COALESCE(NULLIF(last_seen_at, 0), created_at) ASC
+          WHERE network_env = ? AND last_swept_at IS NULL AND created_at < ?
+          ORDER BY created_at ASC
           LIMIT ?
         )
-      `).run(envName, excess);
+      `).run(envName, now - WATCHED_FORWARDER_MIN_EVICT_AGE_MS, excess);
     }
     const finalCount = db.prepare('SELECT COUNT(*) AS cnt FROM bridge_watched_forwarders WHERE network_env = ?').get(envName);
     if (Number(finalCount?.cnt || 0) >= MAX_WATCHED_FORWARDERS) {
@@ -1524,8 +1527,7 @@ function registerWatchedBridgeForwarder({ siriusAddress, forwarderAddress, netwo
     VALUES (?, ?, ?, ?, ?, 0)
     ON CONFLICT(sirius_address) DO UPDATE SET
       forwarder_address = excluded.forwarder_address,
-      network_env = excluded.network_env,
-      last_seen_at = excluded.last_seen_at
+      network_env = excluded.network_env
   `).run(sir, fwd, envName, now, now);
   return db.prepare('SELECT * FROM bridge_watched_forwarders WHERE sirius_address = ?').get(sir);
 }

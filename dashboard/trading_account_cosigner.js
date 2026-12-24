@@ -726,8 +726,10 @@ async function discoverTradingAccountStatus(ownerPublicKeyOrAddress, existingLoc
   if (/^[0-9a-fA-F]{64}$/.test(rawInput)) {
     ownerPublicKey = rawInput.toLowerCase();
     ownerAddress = Address.createFromPublicKey(ownerPublicKey, config.NETWORK_TYPE).plain();
-  } else if (rawInput) {
+  } else if (/^[VX][A-Z2-7]{39}$/i.test(rawInput)) {
     ownerAddress = rawInput.toUpperCase();
+  } else {
+    throw new Error('Invalid Sirius address or 64-hex publicKey');
   }
 
   let record = clobDb.getTradingAccountByOwner(ownerPublicKey || ownerAddress);

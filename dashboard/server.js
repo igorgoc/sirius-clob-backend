@@ -80,11 +80,11 @@ if (process.env.CLOB_ADMIN_KEY) {
 function verifyAdminAuth(req, body = null, expectedAction = null) {
   const secretKey = getOrInitAdminKey();
 
-  // 1. Check Bearer Token or X-Admin-Key header or body.adminKey
+  // 1. Check Bearer Token or X-Admin-Key header ONLY (rc-11 / Hunt #25 A-3: reject body.adminKey so secrets never land in request body logs)
   const authHeader = req.headers['authorization'] || '';
   const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   const xAdminKey = (req.headers['x-admin-key'] || '').trim();
-  const candidateSecret = bearerToken || xAdminKey || (body && body.adminKey ? String(body.adminKey).trim() : '');
+  const candidateSecret = bearerToken || xAdminKey;
 
   if (secretKey && candidateSecret) {
     try {
@@ -1984,8 +1984,15 @@ const server = http.createServer((req, res) => {
       res.end(JSON.stringify({ ok: false, error: 'ownerPublicKey or ownerAddress query parameter required' }));
       return;
     }
+    // rc-11 (Hunt #23 A-2): Strictly validate Sirius address or 64-hex public key before passing to L1 node URL
+    const cleanOwner = String(owner).replace(/[- ]/g, '').trim();
+    if (!/^([VX][A-Z2-7]{39}|[0-9a-fA-F]{64})$/.test(cleanOwner)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Invalid Sirius address or 64-hex publicKey format' }));
+      return;
+    }
     tradingCosigner
-      .discoverTradingAccountStatus(owner)
+      .discoverTradingAccountStatus(cleanOwner)
       .then((status) => {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(status));
@@ -3217,7 +3224,10 @@ const server = http.createServer((req, res) => {
       if (info.depositAddress) {
         const cfg = bscBridgeQuorum.getActiveBridgeConfig();
         const alreadyWatched = clobDb.hasWatchedBridgeForwarder(info.siriusAddress);
-        const canRegister = alreadyWatched || apiRateLimiter.check(`bridge_fwd_reg:${clientIp}`, 15, 3600_000).allowed;
+        // rc-11 (Hunt #23 A-3): Always consume a bounded limiter (never unlimited free touches!)
+        const canRegister = alreadyWatched
+          ? apiRateLimiter.check(`bridge_fwd_touch:${clientIp}`, 30, 3600_000).allowed
+          : apiRateLimiter.check(`bridge_fwd_reg:${clientIp}`, 15, 3600_000).allowed;
         if (canRegister) {
           clobDb.registerWatchedBridgeForwarder({
             siriusAddress: info.siriusAddress,

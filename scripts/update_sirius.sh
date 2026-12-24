@@ -73,7 +73,9 @@ require_ram_unlocked() {
         echo "[REFUSED] Mainnet requires non-empty $RAM_DIR/$vk (got missing or 0 bytes)." >&2
         exit 1
       fi
-      if ! grep -Eq '^(0x)?[0-9a-fA-F]{64}$' "$RAM_DIR/$vk"; then
+      local key_val
+      key_val="$(tr -d '\r\n' < "$RAM_DIR/$vk")"
+      if ! [[ "$key_val" =~ ^(0x)?[0-9a-fA-F]{64}$ ]]; then
         echo "[REFUSED] Malformed EVM private key format in $RAM_DIR/$vk." >&2
         exit 1
       fi
@@ -285,14 +287,18 @@ backup_sqlite_before_restart() {
 }
 
 resolve_vault_pubkey_for_compose() {
-  # rc-8 (Hunt #16 H-1): Propagate public SIRIUS_VAULT_PUBLIC_KEY from active env file to signer-1..3 if unset in shell
-  if [ -z "${SIRIUS_VAULT_PUBLIC_KEY:-}" ]; then
-    local env_file="/etc/sirius-clob/api.env"
-    if [[ "$COMPOSE_FILE" == *soak* ]]; then
-      env_file="/etc/sirius-clob/testnet2-soak.env"
-    fi
-    if [ -r "$env_file" ]; then
+  # rc-8 (Hunt #16 H-1) + rc-11 (Hunt #22 L-3): Propagate public SIRIUS_VAULT_PUBLIC_KEY and
+  # SIRIUS_SIGNER_RPC_URLS from active env file so docker compose ${...} interpolation sees api.env!
+  local env_file="/etc/sirius-clob/api.env"
+  if [[ "$COMPOSE_FILE" == *soak* ]]; then
+    env_file="/etc/sirius-clob/testnet2-soak.env"
+  fi
+  if [ -r "$env_file" ]; then
+    if [ -z "${SIRIUS_VAULT_PUBLIC_KEY:-}" ]; then
       SIRIUS_VAULT_PUBLIC_KEY="$(grep -E '^[[:space:]]*SIRIUS_VAULT_PUBLIC_KEY=' "$env_file" | tail -n 1 | cut -d= -f2- | tr -d "'\"\r" || true)"
+    fi
+    if [ -z "${SIRIUS_SIGNER_RPC_URLS:-}" ]; then
+      SIRIUS_SIGNER_RPC_URLS="$(grep -E '^[[:space:]]*SIRIUS_SIGNER_RPC_URLS=' "$env_file" | tail -n 1 | cut -d= -f2- | tr -d "'\"\r" || true)"
     fi
   fi
 }
@@ -378,7 +384,7 @@ if [ "$MODE" = "rollback" ]; then
   ensure_signer_data_dirs
   docker tag "$ROLLBACK_IMAGE" "$IMAGE_NAME"
   resolve_vault_pubkey_for_compose
-  SIRIUS_SECRETS_DIR="$RAM_DIR" SIRIUS_VAULT_PUBLIC_KEY="${SIRIUS_VAULT_PUBLIC_KEY:-}" docker compose -f "$COMPOSE_FILE" up -d --force-recreate --remove-orphans
+  SIRIUS_SECRETS_DIR="$RAM_DIR" SIRIUS_VAULT_PUBLIC_KEY="${SIRIUS_VAULT_PUBLIC_KEY:-}" SIRIUS_SIGNER_RPC_URLS="${SIRIUS_SIGNER_RPC_URLS:-}" docker compose -f "$COMPOSE_FILE" up -d --force-recreate --remove-orphans
   verify_post_start
   echo "[OK] Rollback complete."
   exit 0
