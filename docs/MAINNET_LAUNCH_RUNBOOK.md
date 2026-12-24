@@ -12,7 +12,7 @@ Record & verify both exact git commit hashes after merging this PR and tagging `
 
 | Repository | Release Tag | Verified Commit Hash | What Changed Since `rc-11` |
 |---|---|---|---|
-| **`sirius-clob-backend`** | **`rc-12`** | *(Merge commit of PR #29 — fill immediately after merge & tag)* | Fail-closed Mainnet `FEE_COLLECTOR_ADDRESS` (PR #25); removed legacy cockpit HTML & added private read-only `/operator` dashboard + governance rows (PR #26–#28); fixed permanent mosaic `duration` + `createCompleteV1` in `setup_bridge_mosaics.js`; added offline 2-of-2 Sirius helper (`sirius_multisig_mosaic_helper.js`), ThinkPad `systemd` heartbeat (`thinkpad_local_heartbeat.sh`), and this runbook. |
+| **`sirius-clob-backend`** | **`rc-12`** | **`6739c98`** *(verified `2026-12-24`)* | Fail-closed Mainnet `FEE_COLLECTOR_ADDRESS` (PR #25); removed legacy cockpit HTML & added private read-only `/operator` dashboard + governance rows (PR #26–#28); fixed permanent mosaic `duration` + `createCompleteV1` in `setup_bridge_mosaics.js`; added offline 2-of-2 Sirius helper (`sirius_multisig_mosaic_helper.js`), ThinkPad `systemd` heartbeat (`thinkpad_local_heartbeat.sh`), and this runbook (PR #29). |
 | **`web-wallet-exchange`** | **`rc-12`** | **`cc97791`** *(already merged on `main`)* | Fail-closed Mainnet `TRANSFER_UI_FEE` pinning (`VITE_MAINNET_FEE_COLLECTOR_ADDRESS`, PR #14); fixed `public/configuration.js` Sirius Mainnet BSC swap chainId `56` / `bscscan.com` (PR #15). |
 
 **Tagging & Verification Commands (run on MacBook right after PR #29 merges):**
@@ -379,7 +379,7 @@ node contracts/bsc-bridge/scripts/rehearsal_calldata.js \
 
 ## 6. Emergency Wind-Down Plan (If Public Sirius Nodes Disappear or Chain Halts)
 
-> **Honest Architectural Fact:** `SiriusBridgeVault.sol` intentionally has **NO admin `sweepAll` / rug-pull function**. Locked user BNB and USDT can **only** leave the Vault via valid 2-of-3 validator EIP-712 withdrawal signatures matching a confirmed Sirius L1 burn transaction. This protects users from operator theft, and means wind-down relies on keeping Sirius L1 readable so users can burn & withdraw cleanly.
+> **Honest Governance & Security Model:** `SiriusBridgeVault.sol` has **no `sweepAll` function** and no direct admin reserve withdrawal function. However, because `SiriusBridgeVault` verifies validator EIP-712 signatures off-chain, the 2-of-3 Safe **can** rotate validators (`setValidatorSet`) and raise withdrawal caps (`configureToken`) after passing through the **48-hour `BridgeTimelock`**. Therefore, user protection against unilateral admin misuse is **not** "impossible to move" — it is the **public 48-hour on-chain delay + external monitoring (`CallScheduled` alerts) + explicit caps**.
 
 ### Scenario A: Public Sirius API Nodes (`betelgeuse` / `arcturus` / `aldebaran`) Go Down or Lag (Sirius Chain Still Running)
 1. **Pause new deposits immediately** via Phone Guardian (`pause()`) so no new users deposit while RPCs are degraded.
@@ -392,14 +392,32 @@ node contracts/bsc-bridge/scripts/rehearsal_calldata.js \
 3. Users burn `wBNB`/`wUSDT` on Sirius → 2-of-3 isolated signers sign → users receive 100% of their BSC BNB/USDT back.
 4. Once `getReserveAccounting(token).backingReserveWei == 0`, schedule `claimFees(token, safeOrTreasury)` via 48h Timelock to withdraw earned `accruedFees`, then pause Vault permanently and shut down ThinkPad.
 
-### Scenario C: Sirius L1 Blockchain Permanently Stops Producing Blocks
-1. Pause the Vault immediately via Phone Guardian (`pause()`).
-2. Snapshot the final Sirius Mainnet block state (every holder's exact `wBNB`/`wUSDT` balance is permanently verifiable in the final ledger).
-3. Because `SiriusBridgeVault` cannot be arbitrarily drained by admin, **do not promise instant manual recovery** — communicate transparently that funds remain safely frozen inside `SiriusBridgeVault` until Sirius L1 resumes block production to process final burns.
+### Scenario C: Sirius L1 Blockchain Permanently Stops Producing Blocks (Operator-Assisted Refund Path)
+If Sirius L1 permanently halts so users can no longer broadcast burn transactions, locked BNB and USDT can still be returned through a **public, 48-hour timelocked, operator-assisted refund procedure**:
+
+- **Trust Required (Disclose Plainly):** This path requires trusting the **2-of-3 Safe** and designated recovery signers to follow the published Sirius balance snapshot honestly without diverting funds. Users and independent observers have **48 hours** of public on-chain visibility on `BridgeTimelock` to inspect every scheduled operation before execution.
+- **Step-by-Step Recovery Procedure:**
+  1. **Freeze Vault immediately** via Phone Guardian (`pause()`).
+  2. **Publish Immutable Final Sirius Snapshot:** Export every holder's exact `wBNB` and `wUSDT` balance at the final Sirius L1 block height (excluding system inventory: `Hot Float`, `Bridge/Burn`, `Cold Issuer`). Publish the complete JSON/CSV manifest + its SHA-256 hash publicly on GitHub/web wallet so every user can verify their exact owed amount.
+  3. **Collect Cryptographic Ownership Claims:** Each holder signs a plain-text message with their Sirius `X...` private key (`"SiriusBridgeRefund:<finalHeight>:<siriusAddr>:<bscRecipient0x...>"`) proving control of that Sirius address and naming their BSC payout address. Verify every Ed25519 signature against the published snapshot.
+  4. **Schedule Timelock Recovery Parameters (48h Public Delay):** From the 2-of-3 Safe via `BridgeTimelock.schedule()`:
+     - Call `configureToken(...)` (if needed) to set `maxSingleWithdrawWei` / `maxDailyWithdrawWei` high enough for orderly per-user refund payouts (and optionally set `feeBps = 0, minFeeWei = 0` so holders receive 100% refunds without fees).
+     - Call `setValidatorSet(...)` to authorize dedicated offline recovery validator keys (meeting Mainnet floor `>= 3` validators, `threshold >= 2`) that will sign per-user refund payloads without relying on halted Sirius RPC burn queries.
+  5. **Wait 48 Hours Publicly:** Allow users and Watchtowers to verify that the scheduled `BridgeTimelock` transactions match the published refund plan.
+  6. **Execute & Refund Per User:** After 48 hours, execute the Timelock operations via 2-of-3 Safe, unpause the Vault, and generate per-user 2-of-3 EIP-712 `withdraw()` signatures using a deterministic unique `siriusTxHash = keccak256("SIRIUS_HALT_REFUND:" + finalHeight + ":" + siriusAddress + ":" + token)` (preserving replay protection so each holder is paid strictly once!). Submit/self-claim each refund until `getReserveAccounting(token).backingReserveWei == 0`.
+  7. **Close Out:** Claim remaining `accruedFees` via 48h Timelock, pause the Vault permanently (`pause()`), and publish the final zero-reserve reconciliation report with every BSC refund transaction hash.
 
 ---
 
-## 7. Honest List of What Could NOT Be Tested Before Mainnet
+## 7. User-Facing Risk Notice (Plain-Language Text for Stage 7 Public Phase)
+
+Display this short notice clearly in the Bridge UI / footer before opening Stage 7 to public users:
+
+> **Beta Bridge Risk Notice:** This bridge is an **operator-run, single-host capped beta** — it is **not** trustless or decentralized. While the BSC Vault contract has no `sweepAll` function, the offline 2-of-3 Safe admin can rotate validators and raise caps after a **public 48-hour on-chain Timelock**; user protection relies on that 48-hour public delay, independent Watchtower monitoring, and strict deposit/withdrawal caps. Withdrawals also depend on readable **Sirius Mainnet nodes** (and if Sirius halts permanently, recovery requires an operator-assisted, timelocked refund process). This codebase has undergone extensive automated testing and AI-assisted security reviews, **not** an independent third-party human security audit. Deposit only amounts you are comfortable holding within the beta caps.
+
+---
+
+## 8. Honest List of What Could NOT Be Tested Before Mainnet
 
 Every engineering launch has boundaries that cannot be simulated 100% on Testnet. These 5 items are verified for the first time during **Mainnet Gates A–E**:
 

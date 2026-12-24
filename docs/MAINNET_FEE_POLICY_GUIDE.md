@@ -39,7 +39,7 @@
 
 | Fee Source | Where It Sits | How You Collect It | Safety Rule |
 |---|---|---|---|
-| **Bridge Withdrawal Fees (`BNB` & `USDT`)** | Inside `SiriusBridgeVault` under `accruedFees` | Your **2-of-3 Hardware Gnosis Safe** schedules `claimFees(token, yourWallet)` via the **48-hour Timelock** and executes after 48h. | `claimFees()` can **ONLY** withdraw tracked `accruedFees` — mathematically impossible to touch user backing reserves. |
+| **Bridge Withdrawal Fees (`BNB` & `USDT`)** | Inside `SiriusBridgeVault` under `accruedFees` | Your **2-of-3 Safe** schedules `claimFees(token, yourWallet)` via the **48-hour Timelock** and executes after 48h. | `claimFees()` itself can **ONLY** withdraw tracked `accruedFees` (no `sweepAll` exists; any validator rotation or cap raise requires the public 48-hour Timelock + Watchtower monitoring). |
 | **DEX Trading Fees (`XPX`)** | Sent directly to your offline `FEE_COLLECTOR_ADDRESS` on Sirius L1 | Arrives automatically on every taker swap (no claiming step needed). | Keep `FEE_COLLECTOR_ADDRESS` offline — never needs to be on the ThinkPad. |
 
 ---
