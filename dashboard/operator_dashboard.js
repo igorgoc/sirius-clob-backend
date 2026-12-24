@@ -10,6 +10,8 @@
  * - Zero external CDN dependencies; strict CSP and HTML escaping on every dynamic field.
  */
 
+const fs = require('fs');
+const path = require('path');
 const { ethers } = require('ethers');
 
 let Address = null;
@@ -122,6 +124,28 @@ async function withTimeout(promise, ms, fallback = null) {
   }
 }
 
+function loadMatchingDeploymentManifest(cfg) {
+  try {
+    const file = path.join(
+      __dirname,
+      '../contracts/bsc-bridge/deployments',
+      cfg.isMainnet ? 'bscMainnet.json' : 'bscTestnet.json'
+    );
+    if (!fs.existsSync(file)) return null;
+    const m = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (
+      cfg.vaultAddress &&
+      m.vaultAddress &&
+      String(m.vaultAddress).toLowerCase() !== String(cfg.vaultAddress).toLowerCase()
+    ) {
+      return null;
+    }
+    return m;
+  } catch (_) {
+    return null;
+  }
+}
+
 async function fetchBscLiveMetrics(cfg, bscBridgeQuorum) {
   let relayerAddress = null;
   try {
@@ -132,10 +156,31 @@ async function fetchBscLiveMetrics(cfg, bscBridgeQuorum) {
     }
   } catch (_) {}
 
+  const manifest = loadMatchingDeploymentManifest(cfg);
+  const pickEvm = (...candidates) => {
+    for (const c of candidates) {
+      const s = String(c || '').trim();
+      if (s && ethers.isAddress(s)) return ethers.getAddress(s);
+    }
+    return null;
+  };
+  const adminAddress = pickEvm(process.env.BSC_BRIDGE_ADMIN_ADDRESS, manifest && manifest.admin);
+  const guardianAddress = pickEvm(process.env.BSC_BRIDGE_GUARDIAN_ADDRESS, manifest && manifest.guardian);
+  const timelockMinDelaySec =
+    manifest && Number.isFinite(Number(manifest.timelockMinDelay))
+      ? Number(manifest.timelockMinDelay)
+      : (cfg.isMainnet ? 172800 : 300);
+
   const out = {
     relayerAddress,
     relayerBnbBalance: null,
     relayerLowGas: false,
+    adminAddress,
+    adminBnbBalance: null,
+    guardianAddress,
+    guardianBnbBalance: null,
+    guardianLowGas: false,
+    timelockMinDelaySec,
     vaultPaused: null,
     vaultThreshold: null,
     accruedFeesBnb: null,
@@ -154,11 +199,9 @@ async function fetchBscLiveMetrics(cfg, bscBridgeQuorum) {
     try {
       const provider = new ethers.JsonRpcProvider(rpcUrl, cfg.bscChainId, { staticNetwork: true });
       const tasks = [];
-      if (relayerAddress) {
-        tasks.push(withTimeout(provider.getBalance(relayerAddress), 4000, null));
-      } else {
-        tasks.push(Promise.resolve(null));
-      }
+      tasks.push(relayerAddress ? withTimeout(provider.getBalance(relayerAddress), 4000, null) : Promise.resolve(null));
+      tasks.push(guardianAddress ? withTimeout(provider.getBalance(guardianAddress), 4000, null) : Promise.resolve(null));
+      tasks.push(adminAddress ? withTimeout(provider.getBalance(adminAddress), 4000, null) : Promise.resolve(null));
 
       if (cfg.vaultAddress && ethers.isAddress(cfg.vaultAddress)) {
         const vault = new ethers.Contract(cfg.vaultAddress, VAULT_VIEW_ABI, provider);
@@ -174,14 +217,21 @@ async function fetchBscLiveMetrics(cfg, bscBridgeQuorum) {
         tasks.push(Promise.resolve(null), Promise.resolve(null), Promise.resolve(null), Promise.resolve(null));
       }
 
-      const [relayerBalWei, paused, threshold, feesBnbWei, feesUsdtWei] = await Promise.all(tasks);
-      if (relayerBalWei === null && paused === null && feesBnbWei === null) {
+      const [relayerBalWei, guardianBalWei, adminBalWei, paused, threshold, feesBnbWei, feesUsdtWei] = await Promise.all(tasks);
+      if (relayerBalWei === null && guardianBalWei === null && paused === null && feesBnbWei === null) {
         continue;
       }
       out.rpcOk = true;
       if (relayerBalWei !== null) {
         out.relayerBnbBalance = formatWei18(relayerBalWei, 6);
         out.relayerLowGas = BigInt(relayerBalWei) < ethers.parseEther('0.03');
+      }
+      if (guardianBalWei !== null) {
+        out.guardianBnbBalance = formatWei18(guardianBalWei, 6);
+        out.guardianLowGas = BigInt(guardianBalWei) < ethers.parseEther('0.005');
+      }
+      if (adminBalWei !== null) {
+        out.adminBnbBalance = formatWei18(adminBalWei, 6);
       }
       if (paused !== null) out.vaultPaused = Boolean(paused);
       if (threshold !== null) out.vaultThreshold = Number(threshold);
@@ -637,6 +687,9 @@ async function buildOperatorSummary({
   if (bscLive.relayerLowGas) {
     warnings.push(`BSC Relayer gas wallet is low (${bscLive.relayerBnbBalance} BNB < 0.03 BNB) — top up soon.`);
   }
+  if (bscLive.guardianLowGas) {
+    warnings.push(`Phone Guardian wallet gas is low (${bscLive.guardianBnbBalance} BNB < 0.005 BNB) — top up so emergency Pause always works.`);
+  }
   const hotFloatWallet = siriusWallets.find((w) => w.key === 'hotFloat');
   if (hotFloatWallet && hotFloatWallet.lowXpx) {
     warnings.push(`Sirius Hot Float XPX is low (${hotFloatWallet.xpx} XPX < 50 XPX) — refill XPX for delivery gas & welcome drips.`);
@@ -685,6 +738,12 @@ async function buildOperatorSummary({
       relayerAddress: bscLive.relayerAddress,
       relayerBnbBalance: bscLive.relayerBnbBalance,
       relayerLowGas: bscLive.relayerLowGas,
+      adminAddress: bscLive.adminAddress,
+      adminBnbBalance: bscLive.adminBnbBalance,
+      guardianAddress: bscLive.guardianAddress,
+      guardianBnbBalance: bscLive.guardianBnbBalance,
+      guardianLowGas: bscLive.guardianLowGas,
+      timelockMinDelaySec: bscLive.timelockMinDelaySec,
       accruedFeesBnb: bscLive.accruedFeesBnb,
       accruedFeesUsdt: bscLive.accruedFeesUsdt,
       rpcOk: bscLive.rpcOk,
@@ -1340,6 +1399,40 @@ function getOperatorDashboardHtml() {
             '<td>' + (bscExp ? safeLink(bscExp + '/address/' + encodeURIComponent(bsc.relayerAddress), bsc.relayerAddress) : esc(bsc.relayerAddress)) + '</td>' +
             '<td class="num">' + esc(bsc.relayerBnbBalance !== null ? bsc.relayerBnbBalance + ' BNB' : '—') + '</td><td class="num sub">Gas only</td>' +
             '<td>' + (bsc.relayerLowGas ? '<span class="pill pill-red">LOW GAS</span>' : '<span class="pill pill-green">OK</span>') + '</td></tr>'
+          );
+        }
+        if (bsc.guardianAddress) {
+          swRows.push(
+            '<tr><td><strong>Phone Guardian (Pause Brake)</strong></td><td><span class="pill pill-amber">BSC ' + esc(sys.bscChainId) + '</span></td>' +
+            '<td>' + (bscExp ? safeLink(bscExp + '/address/' + encodeURIComponent(bsc.guardianAddress), bsc.guardianAddress) : esc(bsc.guardianAddress)) + '</td>' +
+            '<td class="num">' + esc(bsc.guardianBnbBalance !== null ? bsc.guardianBnbBalance + ' BNB' : '—') + '</td><td class="num sub">Pause-only role</td>' +
+            '<td>' + (bsc.guardianLowGas ? '<span class="pill pill-red">LOW GAS</span>' : '<span class="pill pill-green">READY</span>') + '</td></tr>'
+          );
+        }
+        if (bsc.adminAddress) {
+          swRows.push(
+            '<tr><td><strong>Governance Admin (2-of-3 Safe)</strong></td><td><span class="pill pill-amber">BSC ' + esc(sys.bscChainId) + '</span></td>' +
+            '<td>' + (bscExp ? safeLink(bscExp + '/address/' + encodeURIComponent(bsc.adminAddress), bsc.adminAddress) : esc(bsc.adminAddress)) + '</td>' +
+            '<td class="num">' + esc(bsc.adminBnbBalance !== null ? bsc.adminBnbBalance + ' BNB' : '—') + '</td><td class="num sub">Admin · Unpauser · Reducer</td>' +
+            '<td><span class="pill pill-blue">OFFLINE SAFE</span></td></tr>'
+          );
+        }
+        if (bsc.timelockAddress) {
+          const delaySec = Number(bsc.timelockMinDelaySec || 0);
+          const delayLabel = delaySec >= 3600 ? Math.round(delaySec / 3600) + 'h delay (' + delaySec + 's)' : (delaySec + 's delay');
+          swRows.push(
+            '<tr><td><strong>BridgeTimelock Contract</strong></td><td><span class="pill pill-amber">BSC ' + esc(sys.bscChainId) + '</span></td>' +
+            '<td>' + (bscExp ? safeLink(bscExp + '/address/' + encodeURIComponent(bsc.timelockAddress), bsc.timelockAddress) : esc(bsc.timelockAddress)) + '</td>' +
+            '<td class="num sub">' + esc(delayLabel) + '</td><td class="num sub">Governance waiting room</td>' +
+            '<td><span class="pill pill-blue">TIMELOCK</span></td></tr>'
+          );
+        }
+        if (bsc.factoryAddress) {
+          swRows.push(
+            '<tr><td><strong>DepositForwarderFactory</strong></td><td><span class="pill pill-amber">BSC ' + esc(sys.bscChainId) + '</span></td>' +
+            '<td>' + (bscExp ? safeLink(bscExp + '/address/' + encodeURIComponent(bsc.factoryAddress), bsc.factoryAddress) : esc(bsc.factoryAddress)) + '</td>' +
+            '<td class="num sub">CREATE2 Factory</td><td class="num sub">Keyless deposit addresses</td>' +
+            '<td><span class="pill pill-green">ACTIVE</span></td></tr>'
           );
         }
         for (const w of (data.siriusWallets || [])) {
