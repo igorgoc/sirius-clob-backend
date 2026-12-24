@@ -311,7 +311,11 @@ function createTempDb() {
     assert.strictEqual(m.defTx.mosaicProperties.divisibility, 6);
     assert.strictEqual(m.defTx.mosaicProperties.supplyMutable, true);
     assert.strictEqual(m.defTx.mosaicProperties.transferable, true);
-    assert.strictEqual(m.defTx.mosaicProperties.duration.compact(), 0);
+    assert.strictEqual(
+      m.defTx.mosaicProperties.duration,
+      undefined,
+      'Permanent Catapult mosaic must omit duration (explicit 0 triggers Failure_Mosaic_Invalid_Duration)'
+    );
   });
 
   await test('8. Post-audit hardening: Watchtower fails closed on missing supply (never 0n) & dedups concurrent withdrawals', async () => {
