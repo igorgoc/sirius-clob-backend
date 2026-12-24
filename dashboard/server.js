@@ -2144,7 +2144,7 @@ const server = http.createServer((req, res) => {
         };
       } catch (_) {}
 
-      const ledger = clobApi.getAccountBalance(feePub);
+      const ledger = feePub ? clobApi.getAccountBalance(feePub) : null;
       const feesSummary = clobDb.getCollectedFeesSummary();
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
@@ -4580,6 +4580,11 @@ async function startServerWithPreflightGuards() {
 
   // Item 4a, 4c & Hunt #3 L-5 + M-1: Run Mainnet boot guards & on-chain multisig/threshold checks BEFORE server.listen()
   if (isMainnetBoot) {
+    if (Number(process.env.L1_EXCHANGE_UI_FEE_BPS || 0) > 0 && !testnet2Config.FEE_COLLECTOR_ADDRESS) {
+      console.warn(
+        '[Server] ⚠️  L1_EXCHANGE_UI_FEE_BPS > 0 on Mainnet, but SIRIUS_FEE_COLLECTOR_ADDRESS is unset — UI fee disabled (0 bps) until SIRIUS_FEE_COLLECTOR_ADDRESS (and matching frontend VITE_MAINNET_FEE_COLLECTOR_ADDRESS) is configured.'
+      );
+    }
     try {
       bscBridgeQuorum.assertMainnetSingleHostCappedBoot();
       const cfg = bscBridgeQuorum.getActiveBridgeConfig();

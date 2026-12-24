@@ -5,8 +5,11 @@
 const path = require('path');
 
 let Address = null;
+let RawAddress = null;
 try {
-  Address = require('tsjs-xpx-chain-sdk').Address;
+  const sdk = require('tsjs-xpx-chain-sdk');
+  Address = sdk.Address;
+  RawAddress = sdk.RawAddress;
 } catch (_) {}
 
 function deriveAddress(pubKeyHex, netType, fallback) {
@@ -81,11 +84,56 @@ const SUPERCONTRACT_ADDRESS = deriveAddress(
   networkType === 184 ? 'XAEKLE3WB6XJLFW75JGJJ7Y3DVQWCWX775NQNWPP' : 'VAEKLE3WB6XJLFW75JGJJ7Y3DVQWCWX774DDSJ2F'
 );
 
-const FEE_COLLECTOR_PUBKEY = process.env.SIRIUS_FEE_COLLECTOR_PUBKEY || '04EF8D54AAEFBC4746257723FD1EFB7B37F30452DE8BD022F5FB3CABC5246A64';
-const FEE_COLLECTOR_ADDRESS = process.env.SIRIUS_FEE_COLLECTOR_ADDRESS || deriveAddress(
-  FEE_COLLECTOR_PUBKEY,
-  networkType,
-  networkType === 184 ? 'XB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F537V4JZ' : 'VB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F5WLG4XE'
+const TESTNET_DEFAULT_FEE_COLLECTOR_PUBKEY = '04EF8D54AAEFBC4746257723FD1EFB7B37F30452DE8BD022F5FB3CABC5246A64';
+const TESTNET_DEFAULT_FEE_COLLECTOR_ADDRESS = 'VB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F5WLG4XE';
+const TESTNET_DERIVED_MAINNET_FEE_COLLECTOR_ADDRESS = 'XB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F537V4JZ';
+
+const rawFeeCollectorPubkey = String(process.env.SIRIUS_FEE_COLLECTOR_PUBKEY || '').trim();
+const rawFeeCollectorAddress = String(process.env.SIRIUS_FEE_COLLECTOR_ADDRESS || '').replace(/[- ]/g, '').trim().toUpperCase();
+
+if (isMainnetEnv) {
+  if (rawFeeCollectorPubkey) {
+    if (!/^[0-9a-fA-F]{64}$/.test(rawFeeCollectorPubkey)) {
+      throw new Error('Invalid SIRIUS_FEE_COLLECTOR_PUBKEY on Mainnet: expected 64-hex public key');
+    }
+    if (rawFeeCollectorPubkey.toUpperCase() === TESTNET_DEFAULT_FEE_COLLECTOR_PUBKEY) {
+      throw new Error('FAIL-CLOSED ON MAINNET: SIRIUS_FEE_COLLECTOR_PUBKEY must not reuse the Testnet default fee collector key');
+    }
+  }
+  if (rawFeeCollectorAddress) {
+    if (rawFeeCollectorAddress === TESTNET_DERIVED_MAINNET_FEE_COLLECTOR_ADDRESS) {
+      throw new Error('FAIL-CLOSED ON MAINNET: SIRIUS_FEE_COLLECTOR_ADDRESS must not reuse the Testnet-derived fee collector address');
+    }
+    if (!/^X[A-Z2-7]{39}$/.test(rawFeeCollectorAddress)) {
+      throw new Error(`Invalid SIRIUS_FEE_COLLECTOR_ADDRESS on Mainnet: expected 40-char X... address (got ${rawFeeCollectorAddress})`);
+    }
+    if (RawAddress) {
+      let validChecksum = false;
+      try {
+        const decoded = RawAddress.stringToAddress(rawFeeCollectorAddress);
+        validChecksum = decoded[0] === 184 && RawAddress.isValidAddress(decoded);
+      } catch (_) {}
+      if (!validChecksum) {
+        throw new Error(`Invalid SIRIUS_FEE_COLLECTOR_ADDRESS checksum on Mainnet (${rawFeeCollectorAddress})`);
+      }
+    }
+  }
+  if (rawFeeCollectorPubkey && rawFeeCollectorAddress) {
+    const derivedFromPub = deriveAddress(rawFeeCollectorPubkey, networkType, '');
+    if (derivedFromPub && derivedFromPub !== rawFeeCollectorAddress) {
+      throw new Error(
+        `Conflicting Mainnet fee collector config: SIRIUS_FEE_COLLECTOR_ADDRESS (${rawFeeCollectorAddress}) does not match SIRIUS_FEE_COLLECTOR_PUBKEY (${derivedFromPub})`
+      );
+    }
+  }
+}
+
+// Never fall back to Testnet fee collector pubkey/address on Sirius Mainnet (184)!
+const FEE_COLLECTOR_PUBKEY = rawFeeCollectorPubkey || (isMainnetEnv ? '' : TESTNET_DEFAULT_FEE_COLLECTOR_PUBKEY);
+const FEE_COLLECTOR_ADDRESS = rawFeeCollectorAddress || (
+  isMainnetEnv
+    ? (FEE_COLLECTOR_PUBKEY ? deriveAddress(FEE_COLLECTOR_PUBKEY, networkType, '') : '')
+    : deriveAddress(FEE_COLLECTOR_PUBKEY, networkType, TESTNET_DEFAULT_FEE_COLLECTOR_ADDRESS)
 );
 
 module.exports = {

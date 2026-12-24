@@ -3377,7 +3377,9 @@ function getInfo() {
     explorerBaseUrl: config.EXPLORER_BASE_URL,
     maxOfferDurationBlocks: MAX_OFFER_DURATION_BLOCKS,
     maxMatchedOffersPerTx: MAX_MATCHED_OFFERS_PER_TX,
-    uiFeeBps: Math.min(100, Math.max(0, Math.floor(Number(process.env.L1_EXCHANGE_UI_FEE_BPS || 0)))),
+    uiFeeBps: config.FEE_COLLECTOR_ADDRESS
+      ? Math.min(100, Math.max(0, Math.floor(Number(process.env.L1_EXCHANGE_UI_FEE_BPS || 0))))
+      : 0,
     feeCollectorAddress: config.FEE_COLLECTOR_ADDRESS || null,
     pairs: Object.values(SUPPORTED_PAIRS),
   };
