@@ -390,6 +390,26 @@ if [ "$MODE" = "rollback" ]; then
   exit 0
 fi
 
+check_release_tag() {
+  local ref="${1:-HEAD}"
+  local label="${2:-Deployed HEAD}"
+  local short_sha exact_tag nearest_tag
+  short_sha="$(git rev-parse --short "${ref}^{commit}")"
+  exact_tag="$(git describe --tags --exact-match "$ref" 2>/dev/null || true)"
+  if [ -n "$exact_tag" ]; then
+    echo "[OK] ${label} (${short_sha}) matches exact release tag: ${exact_tag}"
+  else
+    nearest_tag="$(git describe --tags --abbrev=0 "$ref" 2>/dev/null || echo 'none')"
+    echo "" >&2
+    echo "========================================================================" >&2
+    echo "[WARN] ${label} (${short_sha}) is NOT an exact release tag!" >&2
+    echo "       Nearest tag: ${nearest_tag}" >&2
+    echo "       Production Mainnet deploys should sit on an exact frozen rc-* tag." >&2
+    echo "========================================================================" >&2
+    echo "" >&2
+  fi
+}
+
 # Default: UPDATE mode
 require_ram_unlocked
 
@@ -397,6 +417,7 @@ echo "=== 1. Fetching latest code ($BRANCH) in $REPO_DIR ==="
 cd "$REPO_DIR"
 PREV_SHA="$(git rev-parse --short HEAD)"
 git fetch origin "$BRANCH"
+git fetch --tags origin
 REMOTE_SHA="$(git rev-parse --short "origin/$BRANCH")"
 
 echo ""
@@ -411,6 +432,7 @@ else
   git diff --stat "HEAD..origin/$BRANCH"
 fi
 echo ""
+check_release_tag "origin/$BRANCH" "Target origin/$BRANCH"
 
 if [ "$AUTO_YES" != true ]; then
   read -r -p 'Type "yes" to pull, rebuild, and restart the bridge stack (anything else aborts): ' CONFIRM
@@ -423,6 +445,7 @@ fi
 git pull --ff-only origin "$BRANCH"
 NEW_SHA="$(git rev-parse --short HEAD)"
 echo "Git: $PREV_SHA -> $NEW_SHA ($REMOTE_SHA)"
+check_release_tag "HEAD" "Deployed HEAD"
 
 echo "=== 2. Tagging current image as $ROLLBACK_IMAGE ==="
 if docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
@@ -442,4 +465,5 @@ SIRIUS_SECRETS_DIR="$RAM_DIR" SIRIUS_VAULT_PUBLIC_KEY="${SIRIUS_VAULT_PUBLIC_KEY
 
 verify_post_start
 echo ""
+check_release_tag "HEAD" "Deployed HEAD"
 echo "[OK] Update complete ($PREV_SHA -> $NEW_SHA). Rollback image saved as $ROLLBACK_IMAGE."
