@@ -65,7 +65,8 @@ function buildPermanentWrappedMosaicTx({ issuerPublicAccount, networkType, label
     supplyMutable: true,
     transferable: true,
     divisibility: 6,
-    duration: UInt64.fromUint(0), // PERMANENT (never expires)
+    // Omit duration (undefined) so Catapult creates a PERMANENT (non-expiring) mosaic!
+    // Passing UInt64.fromUint(0) explicitly triggers Failure_Mosaic_Invalid_Duration on Catapult L1.
   });
 
   const defTx = MosaicDefinitionTransaction.create(
@@ -142,9 +143,9 @@ async function main() {
   console.log(`  wBNB  Mosaic:  ${wBnb.mosaicIdHex} (divisibility=6, duration=0 PERMANENT, supplyMutable=true, initialSupply=0)`);
   console.log(`  Estimated Fee: ${isMainnet ? '8,000 XPX rental (4,000 XPX x 2) + ~0.5 XPX tx fee' : 'Testnet mosaic rental + tx fee'}`);
 
-  const aggregateTx = AggregateTransaction.createComplete(
+  const aggregateTx = AggregateTransaction.createCompleteV1(
     Deadline.create(2),
-    [wUsdt.defTx.toAggregate(issuerPubAcc), wBnb.defTx.toAggregate(issuerPubAcc)],
+    [wUsdt.defTx.toAggregateV1(issuerPubAcc), wBnb.defTx.toAggregateV1(issuerPubAcc)],
     config.NETWORK_TYPE,
     [],
     UInt64.fromUint(500_000) // 0.5 XPX maxFee
