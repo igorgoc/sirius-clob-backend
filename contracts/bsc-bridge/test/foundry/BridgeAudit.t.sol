@@ -54,7 +54,8 @@ contract BridgeFuzzTest {
     address val2;
     address val3;
 
-    string constant VALID_SIRIUS_MAINNET = "XAOWUS66CI4S4FOUHCG3XPJZYWRQMW6KGJNLFXNG";
+    string constant VALID_SIRIUS_MAINNET = "XB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F537V4JZ";
+    string constant INVALID_CHECKSUM_MAINNET = "XAOWUS66CI4S4FOUHCG3XPJZYWRQMW6KGJNLFXNG";
     uint256 constant SCALE = 1e12;
     uint256 constant BNB_MIN_DEP = 0.01 ether;
     uint256 constant BNB_MAX_SINGLE = 5 ether;
@@ -270,7 +271,7 @@ contract BridgeInvariantHandler {
     uint256 public ghostDepositsUSDT;
     uint256 public ghostWithdrawsUSDT;
 
-    string constant SIRIUS_ADDR = "XAOWUS66CI4S4FOUHCG3XPJZYWRQMW6KGJNLFXNG";
+    string constant SIRIUS_ADDR = "XB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F537V4JZ";
     uint256 constant SCALE = 1e12;
 
     constructor(

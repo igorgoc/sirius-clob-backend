@@ -776,13 +776,21 @@ function computePersonalDepositAddress(siriusAddress, overrideConfig = null) {
       vaultAddress: cfg.vaultAddress || null,
     };
   }
-  if (!BRIDGE_ABI.forwarderCreationBytecode || !BRIDGE_ABI.forwarderCreationBytecode.startsWith('0x')) {
+  const legacyFactory = String(BRIDGE_ABI.legacyTestnet2FactoryAddress || '').toLowerCase();
+  const activeForwarderBytecode =
+    legacyFactory &&
+    String(cfg.factoryAddress || '').toLowerCase() === legacyFactory &&
+    BRIDGE_ABI.legacyTestnet2ForwarderCreationBytecode
+      ? BRIDGE_ABI.legacyTestnet2ForwarderCreationBytecode
+      : BRIDGE_ABI.forwarderCreationBytecode;
+
+  if (!activeForwarderBytecode || !activeForwarderBytecode.startsWith('0x')) {
     throw new Error('Compiled SiriusDepositForwarder bytecode unavailable in bridge_abi.json');
   }
 
   const coder = ethers.AbiCoder.defaultAbiCoder();
   const constructorArgs = coder.encode(['address', 'string'], [cfg.vaultAddress, v.address]);
-  const initCode = ethers.concat([BRIDGE_ABI.forwarderCreationBytecode, constructorArgs]);
+  const initCode = ethers.concat([activeForwarderBytecode, constructorArgs]);
   const initCodeHash = ethers.keccak256(initCode);
   const salt = ethers.keccak256(ethers.toUtf8Bytes(v.address));
   const depositAddress = ethers.getCreate2Address(cfg.factoryAddress, salt, initCodeHash);

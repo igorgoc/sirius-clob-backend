@@ -15,7 +15,7 @@ To minimize hot-key exposure and operational surface area on Day 1, all of the f
 | **Gasless / Meta-Tx XPX Sponsor** | **OFF** (`GASLESS_SPONSOR_PK` unset) | Eliminates an extra funded XPX hot key and removes gas-drain abuse vectors at launch. Users pay normal Sirius L1 network fees. |
 | **Testnet Faucet** | **OFF** (removed from UI + hard-blocked on Mainnet) | Not applicable to Mainnet. |
 | **In-Process BSC Validator Signing inside `clob-api`** | **OFF** (hard-blocked at Mainnet boot) | Validator keys live exclusively inside isolated `bsc-signer-1..3` containers on `bsc-signer-net`. |
-| **Unbounded Caps / Open TVL** | **OFF** (`BRIDGE_MODE=single_host_capped` required) | Launch starts with tight caps (e.g., `1 BNB / 500 USDT` daily cap, `5 BNB / 2,500 USDT` total deposit cap) until post-launch monitoring proves clean. |
+| **Unbounded Caps / Open TVL** | **OFF** (`BRIDGE_MODE=single_host_capped` required) | Launch starts with tight caps (`maxDailyWithdraw` rolling 24h outflow cap + `maxTotalDeposit` net outstanding deposit TVL cap — there is no separate 24h deposit bucket; e.g., Private Solo `0.1 BNB / 40 USDT` total TVL, then Public Capped Beta `1 BNB / 500 USDT` daily withdrawal outflow cap and `2 BNB / 1,000 USDT` total deposit TVL cap) until post-launch monitoring proves clean. |
 
 ---
 

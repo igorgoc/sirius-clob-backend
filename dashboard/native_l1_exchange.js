@@ -57,6 +57,15 @@ function roundUpWholeXpxAtomic(atomicBi) {
 }
 
 /**
+ * Floor an XPX atomic amount down to whole integer XPX (NEVER exceeds user's requested amount! rc-13 Astra M-07).
+ */
+function floorWholeXpxAtomic(atomicBi) {
+  const bi = BigInt(atomicBi || 0n);
+  if (bi <= 0n) return 0n;
+  return (bi / ONE_XPX_ATOMIC) * ONE_XPX_ATOMIC;
+}
+
+/**
  * Round an XPX atomic amount to nearest whole integer XPX (drops sub-0.5 XPX dust when allowZero=true).
  */
 function roundWholeXpxAtomic(atomicBi, { allowZero = false } = {}) {
@@ -575,18 +584,22 @@ function computeSweepPlan({
   }
 
   // Decide whether to post resting remainder as AddExchangeOffer (or atomically Replace existing offer!)
-  // Always round resting XPX offer sizes to whole integer XPX (no fractional XPX dust offers on-chain!)
+  // rc-13 (Astra M-07): Floor resting XPX remainder down to whole integer XPX so signed quantity NEVER exceeds user intent,
+  // and round quote side-safely (BUY floors quote spent <= limitPrice; SELL ceils quote received >= limitPrice).
   let remainderOffer = null;
   let existingOfferConflict = false;
   let willReplaceExisting = false;
   const roundedRemainderXpx = (normType === 'LIMIT' || normType === 'POST_ONLY') && remainingXpx > 0n
-    ? roundWholeXpxAtomic(remainingXpx, { allowZero: legs.length > 0 })
+    ? floorWholeXpxAtomic(remainingXpx)
     : 0n;
   if ((normType === 'LIMIT' || normType === 'POST_ONLY') && roundedRemainderXpx > 0n) {
     const baseScale = Math.pow(10, pairCfg.baseDecimals);
     const quoteScale = Math.pow(10, pairCfg.quoteDecimals);
+    const exactQuoteAtomic = (Number(roundedRemainderXpx) / baseScale) * limitPrice * quoteScale;
     const remainderQuoteAtomic = BigInt(
-      Math.max(1, Math.round((Number(roundedRemainderXpx) / baseScale) * limitPrice * quoteScale))
+      normSide === 'BUY'
+        ? Math.max(1, Math.floor(exactQuoteAtomic + 1e-9))
+        : Math.max(1, Math.ceil(exactQuoteAtomic - 1e-9))
     );
     // BUY XPX => SELL_OFFER (0) on QuoteMosaic (Maker sells Quote to get XPX)
     // SELL XPX => BUY_OFFER (1) on QuoteMosaic (Maker buys Quote by locking XPX)
@@ -3443,6 +3456,7 @@ module.exports = {
   u64DtoToBigInt,
   u64DtoToHex,
   roundWholeXpxAtomic,
+  floorWholeXpxAtomic,
   roundUpWholeXpxAtomic,
   computeSellOfferCost,
   computeBuyOfferCost,

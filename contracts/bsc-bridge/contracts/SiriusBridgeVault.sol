@@ -8,6 +8,7 @@ import "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import "./SiriusAddressChecksum.sol";
 
 /**
  * @title SiriusBridgeVault
@@ -706,18 +707,12 @@ contract SiriusBridgeVault is EIP712, AccessControl, Pausable, ReentrancyGuard {
     }
 
     /**
-     * @dev Validates Sirius Base32 plain address format: 40 chars, starts with 'V' (Testnet 2) or 'X' (Mainnet),
-     *      remaining 39 chars in [A-Z, 2-7]. Full SHA3-256 checksum is additionally verified by validators.
+     * @dev Validates Sirius Base32 plain address format, exact network byte (0xB8 Mainnet / 0xA8 Testnet 2),
+     *      and full 4-byte NIST FIPS-202 SHA3-256 checksum on-chain (rc-13 M-01).
      */
     function _validateSiriusAddress(string calldata addr) internal view {
-        bytes memory b = bytes(addr);
-        if (b.length != 40) revert InvalidSiriusAddress();
-        if (b[0] != siriusAddressPrefix) revert InvalidSiriusAddress();
-        for (uint256 i = 1; i < 40; ++i) {
-            bytes1 c = b[i];
-            bool isUpper = (c >= 0x41 && c <= 0x5A); // A-Z
-            bool isBase32Digit = (c >= 0x32 && c <= 0x37); // 2-7
-            if (!isUpper && !isBase32Digit) revert InvalidSiriusAddress();
+        if (!SiriusAddressChecksum.isValidSiriusAddress(addr, siriusAddressPrefix)) {
+            revert InvalidSiriusAddress();
         }
     }
 }

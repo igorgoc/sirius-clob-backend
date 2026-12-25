@@ -1080,4 +1080,108 @@ describe("SiriusBridgeVault & Keyless CREATE2 DepositForwarderFactory", function
     ).to.be.revertedWithCustomError(vault, "WithdrawalAlreadyProcessed");
     expect((await usdt.balanceOf(user.address)) - balBefore2).to.equal(withdrawAmt - feeWei);
   });
+
+  it("26. rc-13 (Astra M-01): on-chain NIST FIPS-202 SHA3-256 checksum rejects invalid-checksum & spoofed-netbyte Sirius addresses on Vault and Factory", async function () {
+    // 1. Valid Testnet addresses pass on both Vault and Factory
+    const validTestnet2 = "VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV";
+    const fwdAddr = await factory.computeAddress(validTestnet2);
+    expect(fwdAddr).to.match(/^0x[0-9a-fA-F]{40}$/);
+    const txOk = await vault.connect(user).depositBNB(validTestnet2, { value: ethers.parseEther("0.05") });
+    await expect(txOk).to.emit(vault, "Deposited");
+
+    // 2. Single-character checksum flip (E -> F at char 40) MUST revert on Vault (BNB + USDT) AND Factory
+    const flippedChecksum = "VB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F5WLG4XF";
+    await expect(
+      vault.connect(user).depositBNB(flippedChecksum, { value: ethers.parseEther("0.05") })
+    ).to.be.revertedWithCustomError(vault, "InvalidSiriusAddress");
+    await usdt.connect(user).approve(await vault.getAddress(), ethers.parseEther("20"));
+    await expect(
+      vault.connect(user).depositToken(await usdt.getAddress(), ethers.parseEther("20"), flippedChecksum)
+    ).to.be.revertedWithCustomError(vault, "InvalidSiriusAddress");
+    await expect(factory.computeAddress(flippedChecksum)).to.be.revertedWithCustomError(factory, "InvalidSiriusAddress");
+    await expect(factory.deployForwarder(flippedChecksum)).to.be.revertedWithCustomError(factory, "InvalidSiriusAddress");
+
+    // 3. All-A Base32 string starting with 'V' MUST revert
+    const allATestnet = "VAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    await expect(
+      vault.connect(user).depositBNB(allATestnet, { value: ethers.parseEther("0.05") })
+    ).to.be.revertedWithCustomError(vault, "InvalidSiriusAddress");
+    await expect(factory.computeAddress(allATestnet)).to.be.revertedWithCustomError(factory, "InvalidSiriusAddress");
+
+    // 4. Spoofed network byte 0xA9 (starts with 'V' in Base32 because top 5 bits are 10101, but byte0=0xA9 != 0xA8!)
+    //    Even with a valid NIST SHA3-256 checksum over 0xA9 + payload, exact network byte check MUST reject it!
+    const crypto = require("crypto");
+    const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    const encodeB32 = (buf25) => {
+      let bits = 0, val = 0, out = "";
+      for (const byte of buf25) {
+        val = (val << 8) | byte;
+        bits += 8;
+        while (bits >= 5) {
+          out += B32[(val >>> (bits - 5)) & 31];
+          bits -= 5;
+        }
+      }
+      return out;
+    };
+    const spoofBody = Buffer.alloc(21, 0x11);
+    spoofBody[0] = 0xa9; // starts with 'V', NOT 0xA8!
+    const spoofCsum = crypto.createHash("sha3-256").update(spoofBody).digest().subarray(0, 4);
+    const spoofAddr = encodeB32(Buffer.concat([spoofBody, spoofCsum]));
+    expect(spoofAddr[0]).to.equal("V");
+    await expect(
+      vault.connect(user).depositBNB(spoofAddr, { value: ethers.parseEther("0.05") })
+    ).to.be.revertedWithCustomError(vault, "InvalidSiriusAddress");
+    await expect(factory.computeAddress(spoofAddr)).to.be.revertedWithCustomError(factory, "InvalidSiriusAddress");
+
+    // 5. EVM Keccak-256 forged checksum (wrong hash family!) MUST revert (proves NIST SHA3-256, NOT Keccak-256!)
+    const kecBody = Buffer.alloc(21, 0x22);
+    kecBody[0] = 0xa8;
+    const kecCsum = Buffer.from(ethers.keccak256(kecBody).slice(2, 10), "hex");
+    const kecAddr = encodeB32(Buffer.concat([kecBody, kecCsum]));
+    await expect(
+      vault.connect(user).depositBNB(kecAddr, { value: ethers.parseEther("0.05") })
+    ).to.be.revertedWithCustomError(vault, "InvalidSiriusAddress");
+
+    // 6. Mainnet vault ('X' / 0xB8): valid SDK Mainnet addresses pass, invalid checksums revert
+    const Vault = await ethers.getContractFactory("SiriusBridgeVault");
+    const Factory = await ethers.getContractFactory("DepositForwarderFactory");
+    const mainVault = await Vault.deploy(
+      admin.address,
+      guardian.address,
+      admin.address,
+      ethers.toUtf8Bytes("X"),
+      [v1.address, v2.address, v3.address],
+      2
+    );
+    await mainVault.connect(admin).configureToken(
+      ethers.ZeroAddress,
+      true,
+      ethers.parseEther("0.01"),
+      ethers.parseEther("0.05"),
+      ethers.parseEther("0.1"),
+      ethers.parseEther("0.1"),
+      ethers.parseEther("0.002"),
+      15
+    );
+    const mainFactory = await Factory.deploy(await mainVault.getAddress());
+    const validMainnet2 = "XARW26ZW24WKHUHWIX4YA4OZGTD2LJILR54ZH3I4";
+    expect(await mainFactory.computeAddress(validMainnet2)).to.match(/^0x[0-9a-fA-F]{40}$/);
+    await expect(
+      mainVault.connect(user).depositBNB(validMainnet2, { value: ethers.parseEther("0.02") })
+    ).to.emit(mainVault, "Deposited");
+    // Invalid Mainnet checksum reverts
+    await expect(
+      mainVault.connect(user).depositBNB("XAOWUS66CI4S4FOUHCG3XPJZYWRQMW6KGJNLFXNG", { value: ethers.parseEther("0.02") })
+    ).to.be.revertedWithCustomError(mainVault, "InvalidSiriusAddress");
+    await expect(
+      mainFactory.computeAddress("XAOWUS66CI4S4FOUHCG3XPJZYWRQMW6KGJNLFXNG")
+    ).to.be.revertedWithCustomError(mainFactory, "InvalidSiriusAddress");
+
+    // 7. Verify deployed bytecode sizes stay well under EIP-170 24,576-byte limit
+    const vaultCodeBytes = (await ethers.provider.getCode(await mainVault.getAddress())).length / 2 - 1;
+    const factoryCodeBytes = (await ethers.provider.getCode(await mainFactory.getAddress())).length / 2 - 1;
+    expect(vaultCodeBytes).to.be.lessThan(24576);
+    expect(factoryCodeBytes).to.be.lessThan(24576);
+  });
 });
