@@ -1,7 +1,14 @@
 #!/usr/bin/env node
 import assert from 'node:assert';
 import { createRequire } from 'node:module';
-import worker, { SELECTORS, TOPICS, encodedHexToSiriusPlain, runWatchtowerCycle } from './src/index.js';
+import worker, {
+  SELECTORS,
+  TOPICS,
+  checkReserveSolvency,
+  encodedHexToSiriusPlain,
+  runWatchtowerCycle,
+  verifySiriusBurnMatchesWithdrawn,
+} from './src/index.js';
 
 const require = createRequire(import.meta.url);
 const { ethers } = require('../node_modules/ethers');
@@ -96,6 +103,8 @@ const mockFetch = async (url, opts = {}) => {
         meta: { height: [1000, 0], hash: validHash },
         transaction: {
           type: 16724,
+          version: (168 << 24) | 1,
+          signer: '11'.repeat(32),
           recipient: encodedHex,
           mosaics: [{ id: [Number(mBi & 0xffffffffn), Number((mBi >> 32n) & 0xffffffffn)], amount: [50_000, 0] }],
           message: { type: 0, payload: Buffer.from(`BSC:${recipient}`, 'utf8').toString('hex') },
@@ -284,14 +293,27 @@ function makeSolvencyMockFetch({
   console.log('  [PASS] 5. Mainnet refuses silent run & alerts loudly on every tick when ALERT_ON_RESERVE_DEFICIT != "true"');
 }
 
+const CANONICAL_MAINNET_USDT = '0x55d398326f99059fF775485246999027B3197955';
+const VALID_MAINNET_BRIDGE = 'XB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F537V4JZ';
+const VALID_MAINNET_HOT_FLOAT = 'XARW26ZW24WKHUHWIX4YA4OZGTD2LJILR54ZH3I4';
+const VALID_MAINNET_COLD = 'XCVBGX22LJSOBSXNYNCD5DTGEBSSGTNYWWA6N3HR';
+const mainnetBaseEnv = {
+  ...env,
+  SIRIUS_NETWORK: 'mainnet',
+  ALERT_ON_RESERVE_DEFICIT: 'true',
+  BSC_USDT_ADDRESS: CANONICAL_MAINNET_USDT,
+  SIRIUS_RPC_URLS: 'https://sirius-rpc-1.test,https://sirius-rpc-2.test',
+  SIRIUS_BRIDGE_ADDRESS: VALID_MAINNET_BRIDGE,
+  SIRIUS_HOT_FLOAT_ADDRESS: VALID_MAINNET_HOT_FLOAT,
+  SIRIUS_COLD_ISSUER_ADDRESS: VALID_MAINNET_COLD,
+};
+
 // 6. Mainnet Solvency: passes when 1:1 backed; alerts on deficit & IGNORES faucet exclusions on Mainnet!
 {
   const tgOk = [];
   const hbOk = { pinged: false };
   const mainnetEnv = {
-    ...env,
-    SIRIUS_NETWORK: 'mainnet',
-    ALERT_ON_RESERVE_DEFICIT: 'true',
+    ...mainnetBaseEnv,
     // Even if someone left a faucet exclusion env var set, Mainnet MUST ignore it!
     SHADOW_SOLVENCY_EXCLUDE_BNB_ATOMIC: '999999999',
   };
@@ -437,12 +459,24 @@ function makeSolvencyMockFetch({
     return { ok: false, status: 404, json: async () => ({}) };
   };
 
+  // Tick 1 (60000 -> 65536, gap=5536 > 4000): scans bounded sequential batch [60001..64000], does NOT skip history, holds heartbeat!
+  const r8a = await runWatchtowerCycle({ ...env, WATCHTOWER_KV: mockKv }, mockFetch8);
+  assert.strictEqual(r8a.ok, true);
+  assert.strictEqual(r8a.catchingUp, true, 'Must report catchingUp=true when backlog remains');
+  assert.strictEqual(r8a.heartbeatOk, false, 'Must suppress dead-man-switch heartbeat while catching up backlog');
+  assert.ok(
+    r8a.alerts.some((a) => a.type === 'scan_gap' && a.missedBlocks === 5536 && a.scannedFrom === 60001 && a.scannedTo === 64000),
+    'Must alert on scan backlog and scan strictly from storedLastBlock+1 (60001..64000)'
+  );
+  assert.strictEqual(
+    kvStore.get(`last_verified_block:testnet2:${env.BSC_VAULT_ADDRESS.toLowerCase()}`),
+    '64000',
+    'KV cursor must advance only to actually scanned batch end (64000), never jump over unscanned history'
+  );
+
+  // Tick 2 (64000 -> 65536): catches up through 65536, discovers unverifiable withdrawal at 65000, holds cursor at 64999!
   const r8 = await runWatchtowerCycle({ ...env, WATCHTOWER_KV: mockKv }, mockFetch8);
   assert.strictEqual(r8.ok, true);
-  assert.ok(
-    r8.alerts.some((a) => a.type === 'scan_gap' && a.missedBlocks === 5536),
-    'Must alert on scan gap when lastVerifiedBlock lags > LOOKBACK_BLOCKS'
-  );
   assert.ok(
     r8.alerts.some((a) => a.type === 'unverifiable_withdrawal'),
     'Must alert loudly when Sirius RPC outage makes withdrawal verification inconclusive (valid === null)'
@@ -452,7 +486,7 @@ function makeSolvencyMockFetch({
     '64999',
     'Hunt #11 M-4: Must hold KV cursor right before unverified withdrawal block (65000 - 1 = 64999) so next tick re-verifies'
   );
-  console.log('  [PASS] 8. Hunt #6 M-1/M-2 & Hunt #11 M-4: Watchtower alerts on Sirius RPC outage, detects KV gap, and holds cursor before unverified withdrawal');
+  console.log('  [PASS] 8. Hunt #6 M-1/M-2, Hunt #11 M-4 & rc-13 M-03: Sequential backlog catch-up + Sirius outage alert + cursor hold');
 }
 
 // 9. Hunt #11 H-6 & M-4: First-node 404 on /mosaic/<id> fails over (never 0 supply), equal head does not re-fire duplicate alerts, and failed solvency suppresses dead-man's-switch!
@@ -463,12 +497,8 @@ function makeSolvencyMockFetch({
   const toPair = (bi) => [Number(bi & 0xffffffffn), Number((bi >> 32n) & 0xffffffffn)];
 
   const multiNodeEnv = {
-    ...env,
-    SIRIUS_NETWORK: 'mainnet',
-    ALERT_ON_RESERVE_DEFICIT: 'true',
+    ...mainnetBaseEnv,
     SIRIUS_RPC_URLS: 'https://lagging-node1.sirius.test,https://healthy-node2.sirius.test',
-    BSC_USDT_ADDRESS: '',
-    SIRIUS_USDT_MOSAIC_ID: '',
   };
 
   const mockFetch9 = async (url, opts = {}) => {
@@ -486,8 +516,11 @@ function makeSolvencyMockFetch({
       // Node 1 returns HTTP 404 on /mosaic/<id> — MUST NOT zero out supply!
       return { ok: false, status: 404 };
     }
-    if (s.startsWith('https://healthy-node2.sirius.test/mosaic/')) {
+    if (s.startsWith('https://healthy-node2.sirius.test/mosaic/' + bnbMosaic)) {
       return { ok: true, status: 200, json: async () => ({ mosaic: { supply: toPair(100_000_000n) } }) };
+    }
+    if (s.startsWith('https://healthy-node2.sirius.test/mosaic/')) {
+      return { ok: true, status: 200, json: async () => ({ mosaic: { supply: toPair(0n) } }) };
     }
     if (s.includes('/account/')) {
       return { ok: false, status: 404 };
@@ -667,12 +700,7 @@ function makeSolvencyMockFetch({
 {
   const tg12 = [];
   const mainWrongChainEnv = {
-    ...env,
-    SIRIUS_NETWORK: 'mainnet',
-    ALERT_ON_RESERVE_DEFICIT: 'true',
-    SIRIUS_BRIDGE_ADDRESS: 'XC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV',
-    SIRIUS_HOT_FLOAT_ADDRESS: 'XCVBGX22LJSOBSXNYNCD5DTGEBSSGTNYWWA6N3HR',
-    SIRIUS_COLD_ISSUER_ADDRESS: 'XC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV',
+    ...mainnetBaseEnv,
   };
   let hb12 = false;
   const fetchWrongChain = async (u, o = {}) => {
@@ -702,5 +730,214 @@ function makeSolvencyMockFetch({
     'Wrong BSC chainId on Mainnet must raise BSC_CHAIN_ID_MISMATCH CRITICAL alert'
   );
   assert.ok(tg12.length >= 1, 'Telegram alert must fire on BSC_CHAIN_ID_MISMATCH');
-  console.log('  [PASS] 12. Hunt #21 I-10 (rc-10): Mainnet watchtower rejects wrong eth_chainId (0x61 != 0x38) with alert & suppressed heartbeat\n');
+  console.log('  [PASS] 12. Hunt #21 I-10 (rc-10): Mainnet watchtower rejects wrong eth_chainId (0x61 != 0x38) with alert & suppressed heartbeat');
+}
+
+// 13. rc-13 (Astra M-02): Mainnet MUST reject missing/non-canonical USDT, missing inventory addresses, or <2 Sirius RPC hosts
+{
+  const dummyTgFetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  // 13a. Missing BSC_USDT_ADDRESS on Mainnet -> fail closed, NO heartbeat!
+  const rNoUsdt = await runWatchtowerCycle({ ...mainnetBaseEnv, BSC_USDT_ADDRESS: '', SIRIUS_USDT_MOSAIC_ID: '' }, dummyTgFetch);
+  assert.strictEqual(rNoUsdt.ok, false);
+  assert.strictEqual(rNoUsdt.error, 'WATCHTOWER_CONFIG_INCOMPLETE');
+  assert.strictEqual(rNoUsdt.heartbeatOk, false);
+  assert.ok(rNoUsdt.missingBindings.some((m) => m.includes('BSC_USDT_ADDRESS')));
+
+  // 13b. Testnet USDT address mistakenly set on Mainnet -> fail closed!
+  const rWrongUsdt = await runWatchtowerCycle(
+    { ...mainnetBaseEnv, BSC_USDT_ADDRESS: '0x337610d27c682E347C9cD60BD4b3b107C9d34dDd' },
+    dummyTgFetch
+  );
+  assert.strictEqual(rWrongUsdt.ok, false);
+  assert.strictEqual(rWrongUsdt.heartbeatOk, false);
+
+  // 13c. Missing SIRIUS_HOT_FLOAT_ADDRESS or SIRIUS_COLD_ISSUER_ADDRESS or <2 distinct Sirius RPCs -> fail closed!
+  const rNoHot = await runWatchtowerCycle({ ...mainnetBaseEnv, SIRIUS_HOT_FLOAT_ADDRESS: '' }, dummyTgFetch);
+  assert.strictEqual(rNoHot.ok, false);
+  assert.strictEqual(rNoHot.heartbeatOk, false);
+  const rOneSirius = await runWatchtowerCycle({ ...mainnetBaseEnv, SIRIUS_RPC_URLS: 'https://only-one.test' }, dummyTgFetch);
+  assert.strictEqual(rOneSirius.ok, false);
+  assert.strictEqual(rOneSirius.heartbeatOk, false);
+  console.log('  [PASS] 13. rc-13 (Astra M-02): Mainnet rejects missing/wrong USDT, missing inventory addresses & single Sirius RPC');
+}
+
+// 14. rc-13 (Astra M-03): Long outage (cursor=1000, tip=10000) NEVER skips historical blocks (scans 1001..5000 -> 5001..9000 -> 9001..10000)
+{
+  const kv14 = new Map([[`last_verified_block:testnet2:${vaultAddr.toLowerCase()}`, '1000']]);
+  const mockKv14 = { get: async (k) => kv14.get(k) ?? null, put: async (k, v) => kv14.set(k, v) };
+  const historicPaused = [{ address: vaultAddr, blockNumber: '0x5dc', transactionHash: '0x' + '44'.repeat(32), topics: pausedEnc.topics, data: pausedEnc.data }]; // block 1500
+  const queriedRanges = [];
+  const fetch14 = async (u, o = {}) => {
+    const s = String(u);
+    if (s.includes('/api/clob/health')) return { ok: true, status: 200, json: async () => ({ ok: true, network: 'testnet2' }) };
+    if (s.includes('api.telegram.org')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    if (s.includes('hc-ping.com')) return { ok: true, status: 200 };
+    if (s.includes('bsc-rpc.test')) {
+      const body = JSON.parse(o.body);
+      if (body.method === 'eth_blockNumber') return { ok: true, status: 200, json: async () => ({ result: '0x' + (10000).toString(16) }) };
+      if (body.method === 'eth_getLogs') {
+        const fb = Number(BigInt(body.params[0].fromBlock));
+        const tb = Number(BigInt(body.params[0].toBlock));
+        if (String(body.params[0].address).toLowerCase() === vaultAddr.toLowerCase()) {
+          queriedRanges.push([fb, tb]);
+          const hits = historicPaused.filter((l) => Number(BigInt(l.blockNumber)) >= fb && Number(BigInt(l.blockNumber)) <= tb);
+          return { ok: true, status: 200, json: async () => ({ result: hits }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ result: [] }) };
+      }
+    }
+    throw new Error(`Unexpected URL in test 14: ${s}`);
+  };
+
+  // Tick 1: starts at 1001, stops at 5000, catches historical Paused at block 1500, holds heartbeat!
+  const t1 = await runWatchtowerCycle({ ...env, WATCHTOWER_KV: mockKv14 }, fetch14);
+  assert.strictEqual(queriedRanges[0][0], 1001, 'Tick 1 MUST start strictly at storedCursor + 1 (1001)');
+  assert.strictEqual(kv14.get(`last_verified_block:testnet2:${vaultAddr.toLowerCase()}`), '5000');
+  assert.strictEqual(t1.catchingUp, true);
+  assert.strictEqual(t1.heartbeatOk, false);
+  assert.ok(t1.alerts.some((a) => a.type === 'vault_gov' && a.event === 'Paused'), 'Must detect historical event at block 1500');
+
+  // Tick 2: scans 5001..9000, holds heartbeat!
+  const t2 = await runWatchtowerCycle({ ...env, WATCHTOWER_KV: mockKv14 }, fetch14);
+  assert.strictEqual(kv14.get(`last_verified_block:testnet2:${vaultAddr.toLowerCase()}`), '9000');
+  assert.strictEqual(t2.catchingUp, true);
+  assert.strictEqual(t2.heartbeatOk, false);
+
+  // Tick 3: scans through 10000, caught up, heartbeat resumes!
+  const t3 = await runWatchtowerCycle({ ...env, WATCHTOWER_KV: mockKv14 }, fetch14);
+  assert.strictEqual(kv14.get(`last_verified_block:testnet2:${vaultAddr.toLowerCase()}`), '10000');
+  assert.strictEqual(t3.catchingUp, false);
+  assert.strictEqual(t3.heartbeatOk, true);
+  console.log('  [PASS] 14. rc-13 (Astra M-03): Long outage catches up sequentially (1001..5000..9000..10000) without skipping a single block');
+}
+
+// 15. rc-13 (Astra M-04): Incomplete Sirius burn evidence (missing hash/signer/version/height or <2 Mainnet RPCs) NEVER returns valid=true!
+{
+  const mainBridgeHex = Buffer.from(sdk.RawAddress.stringToAddress(VALID_MAINNET_BRIDGE)).toString('hex').toUpperCase();
+  const h15 = 'AB'.repeat(32);
+  const mBi = BigInt('0x' + bnbMosaic);
+  const fullTx = {
+    meta: { hash: h15, height: [5000, 0] },
+    transaction: {
+      type: 16724,
+      version: (184 << 24) | 1,
+      signer: '22'.repeat(32),
+      recipient: mainBridgeHex,
+      mosaics: [{ id: [Number(mBi & 0xffffffffn), Number((mBi >> 32n) & 0xffffffffn)], amount: [1, 0] }],
+      message: { type: 0, payload: Buffer.from(`BSC:${recipient}`, 'utf8').toString('hex') },
+    },
+  };
+  const claim = { siriusTxHash: h15, token: ethers.ZeroAddress, recipient, amountWei: '1000000000000' };
+
+  // 15a. Missing hash, signer, version, height (Astra exact PoC!) -> MUST NOT be valid=true!
+  const rIncomplete = await verifySiriusBurnMatchesWithdrawn(
+    mainnetBaseEnv,
+    claim,
+    async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        meta: {},
+        transaction: {
+          type: 16724,
+          recipient: mainBridgeHex,
+          mosaics: [{ id: bnbMosaic, amount: [1, 0] }],
+          message: { type: 0, payload: Buffer.from(`BSC:${recipient}`, 'utf8').toString('hex') },
+        },
+      }),
+    }),
+    new Set()
+  );
+  assert.strictEqual(rIncomplete.valid, null, 'Missing hash/signer/version/height MUST be inconclusive (null), NEVER valid=true');
+
+  // 15b. Only 1 of 2 Mainnet Sirius RPCs agrees (node 2 unreachable) -> MUST be inconclusive (null)!
+  const rSingleNode = await verifySiriusBurnMatchesWithdrawn(
+    mainnetBaseEnv,
+    claim,
+    async (u) => {
+      const s = String(u);
+      if (s.includes('sirius-rpc-2.test')) throw new Error('Node 2 unreachable');
+      if (s.includes('/chain/height')) return { ok: true, status: 200, json: async () => ({ height: [5010, 0] }) };
+      return { ok: true, status: 200, json: async () => fullTx };
+    },
+    new Set()
+  );
+  assert.strictEqual(rSingleNode.valid, null, 'Single Sirius RPC alone MUST NOT pass Mainnet 2-node agreement');
+
+  // 15c. Only 1 confirmation (tip == txHeight) on Mainnet -> MUST be inconclusive until >=2 confirmations!
+  const rLowConf = await verifySiriusBurnMatchesWithdrawn(
+    mainnetBaseEnv,
+    claim,
+    async (u) => {
+      if (String(u).includes('/chain/height')) return { ok: true, status: 200, json: async () => ({ height: [5000, 0] }) };
+      return { ok: true, status: 200, json: async () => fullTx };
+    },
+    new Set()
+  );
+  assert.strictEqual(rLowConf.valid, null, '1 confirmation (<2 floor) on Mainnet MUST be inconclusive');
+
+  // 15d. Both independent Sirius RPCs return complete matching payload with >=2 confirmations -> valid=true!
+  const rTwoNodes = await verifySiriusBurnMatchesWithdrawn(
+    mainnetBaseEnv,
+    claim,
+    async (u) => {
+      if (String(u).includes('/chain/height')) return { ok: true, status: 200, json: async () => ({ height: [5005, 0] }) };
+      return { ok: true, status: 200, json: async () => fullTx };
+    },
+    new Set()
+  );
+  assert.strictEqual(rTwoNodes.valid, true);
+  assert.strictEqual(rTwoNodes.agreeingNodes, 2);
+  console.log('  [PASS] 15. rc-13 (Astra M-04): Watchtower enforces complete Sirius burn fields, >=2 confs & 2-node Mainnet agreement');
+}
+
+// 16. rc-13 (Astra M-05): Per-endpoint chainId verification prevents failover to unchecked/wrong-chain BSC RPC & rejects empty '0x' ABI!
+{
+  const wrongEndpointCalls = [];
+  const fetch16 = async (u, o = {}) => {
+    const s = String(u);
+    if (s.includes('/account/')) return { ok: true, status: 200, json: async () => ({ account: { mosaics: [] } }) };
+    if (s.includes('/mosaic/')) return { ok: true, status: 200, json: async () => ({ mosaic: { supply: [0, 0] } }) };
+    if (s.includes('primary.bsc.test')) {
+      const body = JSON.parse(o.body);
+      if (body.method === 'eth_chainId') return { ok: true, status: 200, json: async () => ({ result: '0x38' }) };
+      throw new Error('primary unavailable after eth_chainId');
+    }
+    if (s.includes('wrong.bsc.test')) {
+      const body = JSON.parse(o.body);
+      wrongEndpointCalls.push(body.method);
+      if (body.method === 'eth_chainId') return { ok: true, status: 200, json: async () => ({ result: '0x61' }) }; // Wrong chain!
+      return { ok: true, status: 200, json: async () => ({ result: '0x' + '0'.repeat(64) }) };
+    }
+    throw new Error(`Unexpected URL in test 16: ${s}`);
+  };
+  await assert.rejects(
+    () => checkReserveSolvency({ ...mainnetBaseEnv, BSC_RPC_URLS: 'https://primary.bsc.test,https://wrong.bsc.test' }, fetch16),
+    /primary unavailable/
+  );
+  assert.deepStrictEqual(
+    wrongEndpointCalls,
+    ['eth_chainId'],
+    'Wrong-chain secondary BSC RPC must ONLY receive eth_chainId and NEVER be used as failover for eth_getBalance/eth_call!'
+  );
+
+  // Empty '0x' eth_call response MUST throw MALFORMED_ABI_UINT256 (never coerce to 0n!)
+  await assert.rejects(
+    () =>
+      checkReserveSolvency(
+        mainnetBaseEnv,
+        async (u, o = {}) => {
+          const s = String(u);
+          if (s.includes('/account/')) return { ok: true, status: 200, json: async () => ({ account: { mosaics: [] } }) };
+          if (s.includes('/mosaic/')) return { ok: true, status: 200, json: async () => ({ mosaic: { supply: [0, 0] } }) };
+          const body = JSON.parse(o.body);
+          if (body.method === 'eth_chainId') return { ok: true, status: 200, json: async () => ({ result: '0x38' }) };
+          if (body.method === 'eth_getBalance') return { ok: true, status: 200, json: async () => ({ result: '0x0' }) };
+          if (body.method === 'eth_call') return { ok: true, status: 200, json: async () => ({ result: '0x' }) }; // Empty ABI!
+          throw new Error(`Unexpected method: ${body.method}`);
+        }
+      ),
+    /MALFORMED_ABI_UINT256/
+  );
+  console.log('  [PASS] 16. rc-13 (Astra M-05): Per-endpoint BSC chainId verification blocks unchecked failover & rejects empty 0x ABI\n');
 }

@@ -837,7 +837,10 @@ async function testAsync(name, fn) {
     assert.strictEqual(feePlan.uiFee.amountAtomic, '2000000');
     assert.strictEqual(feePlan.summary.estimatedMaxFeeWholeXpx, 1);
 
-    // Resting Limit with fractional 15.6 XPX remainder rounds cleanly to 16 XPX (16_000_000n)
+    // rc-13 (Astra M-07): Resting Limit with fractional 15.6 XPX remainder FLOORS down to 15 XPX (NEVER exceeds user intent!)
+    // and rounds BUY quote down so effective resting price <= limitPrice!
+    assert.strictEqual(l1.floorWholeXpxAtomic(15_600_000n), 15_000_000n);
+    assert.strictEqual(l1.floorWholeXpxAtomic(900_000n), 0n);
     const restPlan = l1.computeSweepPlan({
       depthSnapshot: depth,
       pairCfg,
@@ -848,7 +851,11 @@ async function testAsync(name, fn) {
       takerPublicKey: TAKER,
     });
     assert.strictEqual(restPlan.ok, true);
-    assert.strictEqual(restPlan.remainderOffer.costXpxAtomic, '16000000');
+    assert.strictEqual(restPlan.remainderOffer.costXpxAtomic, '15000000');
+    assert.ok(
+      Number(restPlan.remainderOffer.mosaicAmountAtomic) / Number(restPlan.remainderOffer.costXpxAtomic) <= 0.0045 + 1e-12,
+      'BUY resting offer effective price must never exceed limitPrice'
+    );
   });
 
   test('25. Sirius L1 Block Timing & Countdown estimator computes accurate ETA from live block cadence', () => {

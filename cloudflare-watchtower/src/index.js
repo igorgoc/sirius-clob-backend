@@ -45,16 +45,51 @@ const TOPIC_NAMES = {
   [TOPICS.CALL_EXECUTED]: 'CallExecuted',
 };
 
-const LOOKBACK_BLOCKS = 4800; // Hunt #11 M-4: Covers ~36-60 min on fast 0.45s-0.75s BSC blocks with safety overlap
+const LOOKBACK_BLOCKS = 4800; // Initial bootstrap lookback when KV has no prior cursor
+const MAX_BLOCKS_PER_CYCLE = 4000; // rc-13 (Astra M-03): Bounded forward catch-up per tick (never skip historical blocks!)
+const REORG_OVERLAP_BLOCKS = 12; // Overlap window to catch shallow BSC reorgs without losing history
 const CHUNK_SIZE = 1000; // Supported by publicnode & thirdweb (cuts eth_getLogs burst volume by 50%)
 const BSC_TO_SIRIUS_SCALE = 1_000_000_000_000n; // 1e12 (18 dec -> 6 dec)
 const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
+const CANONICAL_BSC_MAINNET_USDT = '0x55d398326f99059ff775485246999027b3197955';
 
 function parseList(raw) {
   return String(raw || '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+function dedupeDistinctHostUrls(urls) {
+  const seenHosts = new Set();
+  const out = [];
+  for (const raw of urls) {
+    try {
+      const u = new URL(raw);
+      const host = u.host.toLowerCase();
+      if (!host || seenHosts.has(host)) continue;
+      seenHosts.add(host);
+      out.push(raw);
+    } catch (_) {}
+  }
+  return out;
+}
+
+function parseStrictHexQuantity(raw, label) {
+  const s = String(raw ?? '').trim();
+  if (!/^0x[0-9a-fA-F]+$/.test(s)) {
+    throw new Error(`MALFORMED_HEX_QUANTITY (${label}): got "${s}"`);
+  }
+  return BigInt(s);
+}
+
+function parseStrictAbiUint256(raw, label) {
+  const s = String(raw ?? '').trim();
+  // Reject empty '0x' or truncated/non-hex ABI responses (never silently coerce missing contract calls to 0n!)
+  if (!/^0x[0-9a-fA-F]{64}$/.test(s)) {
+    throw new Error(`MALFORMED_ABI_UINT256 (${label}): expected 32-byte hex word, got "${s}"`);
+  }
+  return BigInt(s);
 }
 
 function u64PairToBigInt(pair) {
@@ -125,19 +160,26 @@ export async function sendTelegramAlert(env, title, body, fetchFn = fetch) {
   return { sent: res.ok, status: res.status };
 }
 
+async function bscRpcCallSingle(url, method, params, fetchFn = fetch) {
+  const res = await fetchFn(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const json = await res.json();
+  if (json.error) throw new Error(json.error.message || 'RPC error');
+  if (!Object.prototype.hasOwnProperty.call(json, 'result') || json.result === undefined || json.result === null) {
+    throw new Error(`Missing JSON-RPC result for ${method}`);
+  }
+  return json.result;
+}
+
 async function bscRpcCall(rpcUrls, method, params, fetchFn = fetch) {
   const errors = [];
   for (const url of rpcUrls) {
     try {
-      const res = await fetchFn(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = await res.json();
-      if (json.error) throw new Error(json.error.message || 'RPC error');
-      return json.result;
+      return await bscRpcCallSingle(url, method, params, fetchFn);
     } catch (err) {
       let host = url;
       try { host = new URL(url).host; } catch (_) {}
@@ -148,16 +190,33 @@ async function bscRpcCall(rpcUrls, method, params, fetchFn = fetch) {
 }
 
 /**
- * rc-10 (Hunt #21 I-10): Verify BSC RPC serves the expected chainId (0x38 = 56 on Mainnet)
- * so a stale testnet RPC URL or misconfigured endpoint can NEVER fool Mainnet solvency/log checks!
+ * rc-13 (Astra M-05): Independently verify eth_chainId on EVERY candidate BSC RPC endpoint
+ * before marking it eligible for any subsequent read/log failover. Never fail over to an unchecked endpoint!
  */
-async function assertMainnetBscChainId(rpcUrls, fetchFn = fetch) {
-  const rawChainId = await bscRpcCall(rpcUrls, 'eth_chainId', [], fetchFn);
-  const parsedChainId = Number(BigInt(rawChainId));
-  if (parsedChainId !== 56) {
-    throw new Error(`BSC_CHAIN_ID_MISMATCH: expected BSC Mainnet chainId 56 (0x38), got ${parsedChainId} (${rawChainId})`);
+async function resolveVerifiedMainnetBscRpcUrls(rpcUrls, fetchFn = fetch) {
+  const verified = [];
+  const mismatches = [];
+  const errors = [];
+  for (const url of rpcUrls) {
+    let host = url;
+    try { host = new URL(url).host; } catch (_) {}
+    try {
+      const rawChainId = await bscRpcCallSingle(url, 'eth_chainId', [], fetchFn);
+      const parsedChainId = Number(parseStrictHexQuantity(rawChainId, `eth_chainId@${host}`));
+      if (parsedChainId !== 56) {
+        mismatches.push(`${host}: got chainId ${parsedChainId} (${rawChainId}), expected 56 (0x38)`);
+        continue;
+      }
+      verified.push(url);
+    } catch (err) {
+      errors.push(`${host}: ${err?.message || err}`);
+    }
   }
-  return parsedChainId;
+  if (verified.length === 0) {
+    const detail = [...mismatches, ...errors].join('; ');
+    throw new Error(`BSC_CHAIN_ID_MISMATCH: zero BSC Mainnet (chainId 56) endpoints verified (${detail || 'no endpoints'})`);
+  }
+  return { verified, mismatches, errors };
 }
 
 export async function checkApiHealth(env, fetchFn = fetch) {
@@ -191,7 +250,8 @@ export async function verifySiriusBurnMatchesWithdrawn(
   env,
   { siriusTxHash, token, recipient, amountWei },
   fetchFn = fetch,
-  sharedForbiddenPubkeys = null
+  sharedForbiddenPubkeys = null,
+  sharedSiriusChainHeights = null
 ) {
   const cleanHash = String(siriusTxHash || '').replace(/^0x/i, '').trim().toUpperCase();
   if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
@@ -199,11 +259,17 @@ export async function verifySiriusBurnMatchesWithdrawn(
   }
   const isMainnet = String(env.SIRIUS_NETWORK || 'testnet2').trim().toLowerCase() === 'mainnet';
   const expectedNetByte = isMainnet ? 184 : 168;
-  const siriusUrls = parseList(env.SIRIUS_RPC_URLS);
+  const siriusUrls = dedupeDistinctHostUrls(parseList(env.SIRIUS_RPC_URLS));
+  const minSiriusAgreement = isMainnet ? 2 : Math.min(2, Math.max(1, siriusUrls.length));
+  const minConfirmations = isMainnet ? 2n : 1n;
   const bridgeAddr = String(env.SIRIUS_BRIDGE_ADDRESS || '').replace(/[- ]/g, '').trim().toUpperCase();
   const bnbMosaic = String(env.SIRIUS_BNB_MOSAIC_ID || '').trim().toUpperCase();
   const usdtMosaic = String(env.SIRIUS_USDT_MOSAIC_ID || '').trim().toUpperCase();
   const usdtBsc = String(env.BSC_USDT_ADDRESS || '').trim().toLowerCase();
+
+  if (siriusUrls.length < minSiriusAgreement) {
+    return { valid: null, reason: `INSUFFICIENT_SIRIUS_RPC_URLS (${siriusUrls.length}/${minSiriusAgreement})` };
+  }
 
   const forbiddenBurnPubkeys =
     sharedForbiddenPubkeys instanceof Set
@@ -234,8 +300,13 @@ export async function verifySiriusBurnMatchesWithdrawn(
           )
         );
 
+  const chainHeightsMap = sharedSiriusChainHeights instanceof Map ? sharedSiriusChainHeights : new Map();
+
   let anyReachable = false;
   let all404 = true;
+  let hardInvalidReasons = [];
+  let incompleteReasons = [];
+  const validFingerprints = new Map(); // fingerprint -> count of agreeing distinct-host Sirius RPCs
 
   for (const rawBase of siriusUrls) {
     const base = rawBase.replace(/\/$/, '');
@@ -251,50 +322,127 @@ export async function verifySiriusBurnMatchesWithdrawn(
 
       const wrap = await res.json();
       const tx = wrap?.transaction;
-      const meta = wrap?.meta || {};
-      if (!tx || Number(tx.type) !== 16724) return { valid: false, reason: 'NOT_TRANSFER_TX' };
-      if (meta.aggregateHash) return { valid: false, reason: 'AGGREGATE_INNER_TX' };
-      if (meta.hash && String(meta.hash).toUpperCase() !== cleanHash) return { valid: false, reason: 'META_HASH_MISMATCH' };
-
-      // Hunt #11 H-6: Enforce Sirius network byte when tx.version is present
-      if (tx.version !== undefined && tx.version !== null) {
-        const txNetByte = (Number(tx.version) >>> 24) & 0xff;
-        if (!Number.isFinite(Number(tx.version)) || txNetByte !== expectedNetByte) {
-          return { valid: false, reason: `WRONG_SIRIUS_NETWORK_BYTE (${txNetByte} != ${expectedNetByte})` };
-        }
+      const meta = wrap?.meta;
+      if (!tx || typeof tx !== 'object' || !meta || typeof meta !== 'object') {
+        incompleteReasons.push('MISSING_TX_OR_META');
+        continue;
+      }
+      if (Number(tx.type) !== 16724) {
+        hardInvalidReasons.push('NOT_TRANSFER_TX');
+        continue;
+      }
+      if (meta.aggregateHash) {
+        hardInvalidReasons.push('AGGREGATE_INNER_TX');
+        continue;
       }
 
-      // Hunt #11 H-6: Reject forbidden self-transfers / hot-float / cold-issuer burns!
+      // rc-13 (Astra M-04): Require ALL mandatory identity fields — NEVER skip missing hash, height, version, or signer!
+      const metaHash = String(meta.hash || '').trim().toUpperCase();
+      if (!/^[0-9A-F]{64}$/.test(metaHash)) {
+        incompleteReasons.push('MISSING_META_HASH');
+        continue;
+      }
+      if (metaHash !== cleanHash) {
+        hardInvalidReasons.push('META_HASH_MISMATCH');
+        continue;
+      }
+
+      if (meta.height === undefined || meta.height === null) {
+        incompleteReasons.push('MISSING_META_HEIGHT');
+        continue;
+      }
+      const txHeight = u64PairToBigInt(meta.height);
+      if (txHeight <= 0n) {
+        incompleteReasons.push('INVALID_META_HEIGHT');
+        continue;
+      }
+
+      if (tx.version === undefined || tx.version === null || !Number.isFinite(Number(tx.version))) {
+        incompleteReasons.push('MISSING_TX_VERSION');
+        continue;
+      }
+      const txNetByte = (Number(tx.version) >>> 24) & 0xff;
+      if (txNetByte !== expectedNetByte) {
+        hardInvalidReasons.push(`WRONG_SIRIUS_NETWORK_BYTE (${txNetByte} != ${expectedNetByte})`);
+        continue;
+      }
+
       const signerPub = String(tx.signer || '').trim().toUpperCase();
-      if (signerPub) {
-        if (forbiddenBurnPubkeys.has(signerPub)) {
-          return { valid: false, reason: `FORBIDDEN_BURN_SENDER (${signerPub.slice(0, 12)}...)` };
-        }
-        // Also cross-check /account/<forbiddenAddr> publicKey if configured (best-effort without failing when unmocked)
-        for (const fAddr of forbiddenBurnAddrs) {
+      if (!/^[0-9A-F]{64}$/.test(signerPub)) {
+        incompleteReasons.push('MISSING_TX_SIGNER');
+        continue;
+      }
+
+      // Conservative confirmation floor check on Mainnet (or whenever chain height is available)
+      if (minConfirmations > 1n) {
+        let tipHeight = chainHeightsMap.get(base);
+        if (tipHeight === undefined) {
           try {
-            const aRes = await fetchFn(`${base}/account/${fAddr}`, { method: 'GET' });
-            if (aRes && aRes.ok) {
-              const aJson = await aRes.json().catch(() => null);
-              const fPub = String(aJson?.account?.publicKey || '').trim().toUpperCase();
-              if (/^[0-9A-F]{64}$/.test(fPub)) {
-                forbiddenBurnPubkeys.add(fPub);
-                if (fPub === signerPub) {
-                  return { valid: false, reason: `FORBIDDEN_BURN_SENDER (${fAddr})` };
-                }
+            const hRes = await fetchFn(`${base}/chain/height`, { method: 'GET' });
+            if (hRes && hRes.ok) {
+              const hJson = await hRes.json();
+              if (hJson && hJson.height !== undefined && hJson.height !== null) {
+                tipHeight = u64PairToBigInt(hJson.height);
+                chainHeightsMap.set(base, tipHeight);
               }
             }
           } catch (_) {}
         }
+        if (tipHeight === undefined || tipHeight < txHeight) {
+          incompleteReasons.push('UNVERIFIED_CHAIN_HEIGHT');
+          continue;
+        }
+        const confirmations = tipHeight - txHeight + 1n;
+        if (confirmations < minConfirmations) {
+          incompleteReasons.push(`INSUFFICIENT_CONFIRMATIONS (${confirmations} < ${minConfirmations})`);
+          continue;
+        }
       }
 
+      // Reject forbidden self-transfers / hot-float / cold-issuer burns!
+      if (forbiddenBurnPubkeys.has(signerPub)) {
+        hardInvalidReasons.push(`FORBIDDEN_BURN_SENDER (${signerPub.slice(0, 12)}...)`);
+        continue;
+      }
+      let forbiddenCheckComplete = true;
+      for (const fAddr of forbiddenBurnAddrs) {
+        try {
+          const aRes = await fetchFn(`${base}/account/${fAddr}`, { method: 'GET' });
+          if (aRes && aRes.ok) {
+            const aJson = await aRes.json().catch(() => null);
+            const fPub = String(aJson?.account?.publicKey || '').trim().toUpperCase();
+            if (/^[0-9A-F]{64}$/.test(fPub)) {
+              forbiddenBurnPubkeys.add(fPub);
+              if (fPub === signerPub) {
+                hardInvalidReasons.push(`FORBIDDEN_BURN_SENDER (${fAddr})`);
+                forbiddenCheckComplete = false;
+                break;
+              }
+            }
+          } else if (aRes && aRes.status !== 404) {
+            incompleteReasons.push(`FORBIDDEN_ACCOUNT_LOOKUP_FAILED (${fAddr})`);
+            forbiddenCheckComplete = false;
+            break;
+          }
+        } catch (_) {
+          incompleteReasons.push(`FORBIDDEN_ACCOUNT_LOOKUP_ERROR (${fAddr})`);
+          forbiddenCheckComplete = false;
+          break;
+        }
+      }
+      if (!forbiddenCheckComplete) continue;
+
       const recipPlain = encodedHexToSiriusPlain(tx.recipient);
-      if (bridgeAddr && recipPlain !== bridgeAddr) {
-        return { valid: false, reason: `RECIPIENT_MISMATCH (${recipPlain} != ${bridgeAddr})` };
+      if (!recipPlain || (bridgeAddr && recipPlain !== bridgeAddr)) {
+        hardInvalidReasons.push(`RECIPIENT_MISMATCH (${recipPlain || 'empty'} != ${bridgeAddr})`);
+        continue;
       }
 
       const mosaics = Array.isArray(tx.mosaics) ? tx.mosaics : [];
-      if (mosaics.length !== 1) return { valid: false, reason: `INVALID_MOSAIC_COUNT (${mosaics.length})` };
+      if (mosaics.length !== 1) {
+        hardInvalidReasons.push(`INVALID_MOSAIC_COUNT (${mosaics.length})`);
+        continue;
+      }
 
       const rawId = mosaics[0].id;
       const mosaicHex =
@@ -305,30 +453,50 @@ export async function verifySiriusBurnMatchesWithdrawn(
 
       const tokenLower = String(token || '').toLowerCase();
       const expectedMosaic = tokenLower === ZERO_ADDR ? bnbMosaic : (tokenLower === usdtBsc ? usdtMosaic : '');
-      // Hunt #11 M-4 / H-6: Fail CLOSED if BSC token is unknown or Sirius mosaic ID is unconfigured!
       if (!expectedMosaic) {
-        return { valid: false, reason: `UNKNOWN_BSC_TOKEN_OR_UNCONFIGURED_MOSAIC (${tokenLower})` };
+        hardInvalidReasons.push(`UNKNOWN_BSC_TOKEN_OR_UNCONFIGURED_MOSAIC (${tokenLower})`);
+        continue;
       }
       if (mosaicHex !== expectedMosaic) {
-        return { valid: false, reason: `TOKEN_MOSAIC_MISMATCH (${mosaicHex} != ${expectedMosaic})` };
+        hardInvalidReasons.push(`TOKEN_MOSAIC_MISMATCH (${mosaicHex} != ${expectedMosaic})`);
+        continue;
       }
       if (burnedWei !== BigInt(amountWei)) {
-        return { valid: false, reason: `AMOUNT_MISMATCH (sirius=${burnedWei} != bsc=${amountWei})` };
+        hardInvalidReasons.push(`AMOUNT_MISMATCH (sirius=${burnedWei} != bsc=${amountWei})`);
+        continue;
       }
 
       const msg = tx.message || {};
       const msgText = Number(msg.type) === 0 ? hexToUtf8(msg.payload) : '';
       const memoMatch = msgText.match(/^BSC:(0x[0-9a-fA-F]{40})$/);
       if (!memoMatch || memoMatch[1].toLowerCase() !== String(recipient || '').toLowerCase()) {
-        return { valid: false, reason: `MEMO_RECIPIENT_MISMATCH (${msgText || 'empty'} != ${recipient})` };
+        hardInvalidReasons.push(`MEMO_RECIPIENT_MISMATCH (${msgText || 'empty'} != ${recipient})`);
+        continue;
       }
 
-      return { valid: true, reason: 'MATCHED_ON_SIRIUS' };
+      const fp = `${metaHash}|${txHeight}|${txNetByte}|${signerPub}|${recipPlain}|${mosaicHex}|${burnedWei}|${memoMatch[1].toLowerCase()}`;
+      const agreeCount = (validFingerprints.get(fp) || 0) + 1;
+      validFingerprints.set(fp, agreeCount);
+      if (agreeCount >= minSiriusAgreement) {
+        return { valid: true, reason: 'MATCHED_ON_SIRIUS', agreeingNodes: agreeCount };
+      }
     } catch (_) {}
   }
 
+  if (validFingerprints.size > 1) {
+    return { valid: null, reason: 'SIRIUS_RPC_EVIDENCE_CONFLICT' };
+  }
+  if (hardInvalidReasons.length > 0 && validFingerprints.size === 0) {
+    return { valid: false, reason: hardInvalidReasons[0] };
+  }
+  if (incompleteReasons.length > 0) {
+    return { valid: null, reason: `INCOMPLETE_SIRIUS_EVIDENCE (${incompleteReasons[0]})` };
+  }
   if (!anyReachable) return { valid: null, reason: 'SIRIUS_NODES_UNREACHABLE' };
   if (all404) return { valid: false, reason: 'NOT_FOUND_ON_SIRIUS' };
+  if (validFingerprints.size === 1) {
+    return { valid: null, reason: `INSUFFICIENT_SIRIUS_RPC_AGREEMENT (1/${minSiriusAgreement})` };
+  }
   return { valid: null, reason: 'SIRIUS_INCONCLUSIVE' };
 }
 
@@ -378,21 +546,49 @@ async function fetchSiriusJson(siriusUrls, path, fetchFn = fetch, { allow404 = f
  * - On Testnet: shadow solvency mode exercises the exact same deficit logic while subtracting
  *   documented faucet-minted Testnet baseline amounts (SHADOW_SOLVENCY_EXCLUDE_*_ATOMIC).
  */
-export async function checkReserveSolvency(env, fetchFn = fetch) {
+export async function checkReserveSolvency(env, fetchFn = fetch, preVerifiedBscUrls = null) {
   const network = env.SIRIUS_NETWORK || 'testnet2';
   const isMainnet = String(network).toLowerCase() === 'mainnet';
-  const rpcUrls = parseList(env.BSC_RPC_URLS);
-  const siriusUrls = parseList(env.SIRIUS_RPC_URLS);
+  const rawRpcUrls = parseList(env.BSC_RPC_URLS);
+  const siriusUrls = dedupeDistinctHostUrls(parseList(env.SIRIUS_RPC_URLS));
   const vaultAddr = String(env.BSC_VAULT_ADDRESS || '').trim();
   const usdtBsc = String(env.BSC_USDT_ADDRESS || '').trim();
-  const bnbMosaic = String(env.SIRIUS_BNB_MOSAIC_ID || '').trim().toUpperCase();
-  const usdtMosaic = String(env.SIRIUS_USDT_MOSAIC_ID || '').trim().toUpperCase();
+  const bnbMosaic = String(env.SIRIUS_BNB_MOSAIC_ID || '').replace(/^0x/i, '').trim().toUpperCase();
+  const usdtMosaic = String(env.SIRIUS_USDT_MOSAIC_ID || '').replace(/^0x/i, '').trim().toUpperCase();
 
-  if (rpcUrls.length === 0 || siriusUrls.length === 0 || !vaultAddr) {
+  if (rawRpcUrls.length === 0 || siriusUrls.length === 0 || !vaultAddr) {
     return { ok: false, skipped: true, reason: 'MISSING_RPC_OR_VAULT' };
   }
+
+  // rc-13 (Astra M-02): Mainnet MUST enforce both canonical BNB + USDT bindings and inventory addresses!
   if (isMainnet) {
-    await assertMainnetBscChainId(rpcUrls, fetchFn);
+    if (!usdtBsc || usdtBsc.toLowerCase() !== CANONICAL_BSC_MAINNET_USDT) {
+      throw new Error(`MAINNET_USDT_BINDING_INVALID: expected canonical BSC USDT ${CANONICAL_BSC_MAINNET_USDT}, got "${usdtBsc}"`);
+    }
+    if (!/^[0-9A-F]{16}$/.test(bnbMosaic) || !/^[0-9A-F]{16}$/.test(usdtMosaic) || bnbMosaic === usdtMosaic) {
+      throw new Error(`MAINNET_MOSAIC_BINDINGS_INVALID: BNB=${bnbMosaic || 'missing'}, USDT=${usdtMosaic || 'missing'}`);
+    }
+    for (const [label, val] of [
+      ['SIRIUS_BRIDGE_ADDRESS', env.SIRIUS_BRIDGE_ADDRESS],
+      ['SIRIUS_HOT_FLOAT_ADDRESS', env.SIRIUS_HOT_FLOAT_ADDRESS],
+      ['SIRIUS_COLD_ISSUER_ADDRESS', env.SIRIUS_COLD_ISSUER_ADDRESS],
+    ]) {
+      const clean = String(val || '').replace(/[- ]/g, '').trim().toUpperCase();
+      if (!/^X[A-Z2-7]{39}$/.test(clean)) {
+        throw new Error(`MAINNET_INVENTORY_ADDRESS_INVALID: ${label} must be a 40-char Mainnet X... address`);
+      }
+    }
+  }
+
+  // rc-13 (Astra M-05): Never fail over to any BSC RPC endpoint whose eth_chainId was not individually verified!
+  let rpcUrls = rawRpcUrls;
+  if (isMainnet) {
+    if (Array.isArray(preVerifiedBscUrls) && preVerifiedBscUrls.length > 0) {
+      rpcUrls = preVerifiedBscUrls;
+    } else {
+      const res = await resolveVerifiedMainnetBscRpcUrls(rawRpcUrls, fetchFn);
+      rpcUrls = res.verified;
+    }
   }
 
   const inventoryAddrs = Array.from(
@@ -444,15 +640,19 @@ export async function checkReserveSolvency(env, fetchFn = fetch) {
     });
   }
 
+  if (isMainnet && assetsToCheck.length < 2) {
+    throw new Error('MAINNET_DUAL_ASSET_REQUIRED: both BNB and USDT must be checked on Mainnet');
+  }
+
   const assets = {};
   const deficits = [];
 
   for (const asset of assetsToCheck) {
-    // 1. Net BSC Vault backing (gross balance minus accrued protocol fees)
+    // 1. Net BSC Vault backing (gross balance minus accrued protocol fees) — strictly reject malformed/empty ABI results!
     let grossWei = 0n;
     if (asset.isNative) {
       const balHex = await bscRpcCall(rpcUrls, 'eth_getBalance', [vaultAddr, 'latest'], fetchFn);
-      grossWei = BigInt(balHex || '0x0');
+      grossWei = parseStrictHexQuantity(balHex, `eth_getBalance(${asset.symbol})`);
     } else {
       const balHex = await bscRpcCall(
         rpcUrls,
@@ -460,7 +660,7 @@ export async function checkReserveSolvency(env, fetchFn = fetch) {
         [{ to: asset.bscToken, data: encodeAddressCall(SELECTORS.ERC20_BALANCE_OF, vaultAddr) }, 'latest'],
         fetchFn
       );
-      grossWei = BigInt(balHex && balHex !== '0x' ? balHex : '0x0');
+      grossWei = parseStrictAbiUint256(balHex, `balanceOf(${asset.symbol})`);
     }
     const feeHex = await bscRpcCall(
       rpcUrls,
@@ -468,7 +668,7 @@ export async function checkReserveSolvency(env, fetchFn = fetch) {
       [{ to: vaultAddr, data: encodeAddressCall(SELECTORS.ACCRUED_FEES, asset.bscToken) }, 'latest'],
       fetchFn
     );
-    const accruedFeesWei = BigInt(feeHex && feeHex !== '0x' ? feeHex : '0x0');
+    const accruedFeesWei = parseStrictAbiUint256(feeHex, `accruedFees(${asset.symbol})`);
     const netBackingWei = grossWei > accruedFeesWei ? grossWei - accruedFeesWei : 0n;
     const bscReserveAtomic = netBackingWei / BSC_TO_SIRIUS_SCALE;
 
@@ -504,6 +704,10 @@ export async function checkReserveSolvency(env, fetchFn = fetch) {
     }
   }
 
+  if (isMainnet && (!assets.BNB || !assets.USDT)) {
+    throw new Error('MAINNET_DUAL_ASSET_REQUIRED: solvency result missing BNB or USDT');
+  }
+
   return {
     ok: true,
     mode: isMainnet ? 'mainnet_enforced' : 'testnet_shadow',
@@ -537,30 +741,61 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     };
   }
 
-  // Hunt #12 L-3: Fail closed if critical BSC or Sirius bridge / mosaic bindings are missing!
+  // Hunt #12 L-3 + rc-13 (Astra M-02 / M-04): Fail closed if critical BSC or Sirius bridge / mosaic / inventory bindings are missing!
   const missingBindings = [];
-  if (parseList(env.BSC_RPC_URLS).length === 0) {
+  const rawBscRpcUrls = parseList(env.BSC_RPC_URLS);
+  const distinctSiriusRpcUrls = dedupeDistinctHostUrls(parseList(env.SIRIUS_RPC_URLS));
+  const cleanVault = String(env.BSC_VAULT_ADDRESS || '').trim();
+  const cleanTimelock = String(env.BSC_TIMELOCK_ADDRESS || '').trim();
+  const cleanUsdtBsc = String(env.BSC_USDT_ADDRESS || '').trim();
+  const cleanBridgeAddr = String(env.SIRIUS_BRIDGE_ADDRESS || '').replace(/[- ]/g, '').trim().toUpperCase();
+  const cleanHotFloatAddr = String(env.SIRIUS_HOT_FLOAT_ADDRESS || '').replace(/[- ]/g, '').trim().toUpperCase();
+  const cleanColdIssuerAddr = String(env.SIRIUS_COLD_ISSUER_ADDRESS || '').replace(/[- ]/g, '').trim().toUpperCase();
+  const cleanBnbMosaic = String(env.SIRIUS_BNB_MOSAIC_ID || '').replace(/^0x/i, '').trim().toUpperCase();
+  const cleanUsdtMosaic = String(env.SIRIUS_USDT_MOSAIC_ID || '').replace(/^0x/i, '').trim().toUpperCase();
+
+  if (rawBscRpcUrls.length === 0) {
     missingBindings.push('BSC_RPC_URLS');
   }
-  if (parseList(env.SIRIUS_RPC_URLS).length === 0) {
+  if (distinctSiriusRpcUrls.length === 0) {
     missingBindings.push('SIRIUS_RPC_URLS');
+  } else if (isMainnet && distinctSiriusRpcUrls.length < 2) {
+    missingBindings.push('SIRIUS_RPC_URLS (>=2 distinct hosts required on mainnet)');
   }
-  if (!String(env.BSC_VAULT_ADDRESS || '').trim()) {
+  if (!/^0x[0-9a-fA-F]{40}$/.test(cleanVault)) {
     missingBindings.push('BSC_VAULT_ADDRESS');
   }
-  if (!String(env.SIRIUS_BRIDGE_ADDRESS || '').replace(/[- ]/g, '').trim()) {
+  if (!cleanBridgeAddr || (isMainnet && !/^X[A-Z2-7]{39}$/.test(cleanBridgeAddr))) {
     missingBindings.push('SIRIUS_BRIDGE_ADDRESS');
   }
-  if (!String(env.SIRIUS_BNB_MOSAIC_ID || '').replace(/^0x/i, '').trim()) {
+  if (!/^[0-9A-F]{16}$/.test(cleanBnbMosaic)) {
     missingBindings.push('SIRIUS_BNB_MOSAIC_ID');
   }
-  if (String(env.BSC_USDT_ADDRESS || '').trim() && !String(env.SIRIUS_USDT_MOSAIC_ID || '').replace(/^0x/i, '').trim()) {
+  if (isMainnet) {
+    // rc-13 (Astra M-02): On Mainnet, BOTH canonical BNB & USDT, Timelock, and ALL bridge inventory addresses are mandatory!
+    if (!cleanUsdtBsc || cleanUsdtBsc.toLowerCase() !== CANONICAL_BSC_MAINNET_USDT) {
+      missingBindings.push(`BSC_USDT_ADDRESS (must equal canonical ${CANONICAL_BSC_MAINNET_USDT})`);
+    }
+    if (!/^[0-9A-F]{16}$/.test(cleanUsdtMosaic) || cleanUsdtMosaic === cleanBnbMosaic) {
+      missingBindings.push('SIRIUS_USDT_MOSAIC_ID');
+    }
+    if (!/^0x[0-9a-fA-F]{40}$/.test(cleanTimelock)) {
+      missingBindings.push('BSC_TIMELOCK_ADDRESS');
+    }
+    if (!/^X[A-Z2-7]{39}$/.test(cleanHotFloatAddr)) {
+      missingBindings.push('SIRIUS_HOT_FLOAT_ADDRESS');
+    }
+    if (!/^X[A-Z2-7]{39}$/.test(cleanColdIssuerAddr)) {
+      missingBindings.push('SIRIUS_COLD_ISSUER_ADDRESS');
+    }
+  } else if (cleanUsdtBsc && !/^[0-9A-F]{16}$/.test(cleanUsdtMosaic)) {
     missingBindings.push('SIRIUS_USDT_MOSAIC_ID');
   }
+
   if (missingBindings.length > 0) {
     const title = `CRITICAL: WATCHTOWER MISSING REQUIRED CONFIG (${network})`;
     const body =
-      `Missing required watchtower binding(s): ${missingBindings.join(', ')}.\n` +
+      `Missing or invalid required watchtower binding(s): ${missingBindings.join(', ')}.\n` +
       `Refusing to run weakened verification and suppressing dead-man's-switch heartbeat until configured!`;
     await sendTelegramAlert(env, title, body, fetchFn);
     return {
@@ -574,9 +809,9 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     };
   }
 
-  const rpcUrls = parseList(env.BSC_RPC_URLS);
-  const vaultAddr = String(env.BSC_VAULT_ADDRESS || '').trim();
-  const timelockAddr = String(env.BSC_TIMELOCK_ADDRESS || '').trim();
+  const rpcUrls = rawBscRpcUrls;
+  const vaultAddr = cleanVault;
+  const timelockAddr = cleanTimelock;
   const kv = env.WATCHTOWER_KV || null;
 
   // 1. Check ThinkPad API liveness
@@ -615,17 +850,29 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     }
   };
   let latestBlock = null;
+  let scannedThroughBlock = null;
+  let catchingUp = false;
   let checkedWithdrawals = 0;
   let scanOk = true;
+  let verifiedMainnetBscUrls = null;
 
-  // 2. Scan recent BSC Vault & Timelock events (persisted KV cursor + gap alert; fallback 4,800 blocks)
+  // 2. Scan BSC Vault & Timelock events (persisted KV cursor + bounded sequential catch-up — NEVER skip historical blocks!)
   if (rpcUrls.length > 0 && vaultAddr) {
     try {
+    let activeBscRpcUrls = rpcUrls;
     if (isMainnet) {
-      await assertMainnetBscChainId(rpcUrls, fetchFn);
+      const chainRes = await resolveVerifiedMainnetBscRpcUrls(rpcUrls, fetchFn);
+      verifiedMainnetBscUrls = chainRes.verified;
+      activeBscRpcUrls = chainRes.verified;
+      if (chainRes.mismatches.length > 0) {
+        const title = `WARNING: WATCHTOWER EXCLUDED WRONG-CHAIN BSC RPC (${network})`;
+        const body = `Excluded misconfigured BSC RPC endpoint(s): ${chainRes.mismatches.join('; ')}`;
+        alerts.push({ type: 'bsc_rpc_chain_mismatch', title, body });
+        await trackTelegram(title, body, `bsc_rpc_mismatch:${chainRes.mismatches.join('|').slice(0, 64)}`);
+      }
     }
-    const latestHex = await bscRpcCall(rpcUrls, 'eth_blockNumber', [], fetchFn);
-    latestBlock = Number(BigInt(latestHex));
+    const latestHex = await bscRpcCall(activeBscRpcUrls, 'eth_blockNumber', [], fetchFn);
+    latestBlock = Number(parseStrictHexQuantity(latestHex, 'eth_blockNumber'));
     const cursorKey = `last_verified_block:${network}:${vaultAddr.toLowerCase()}`;
     let storedLastBlock = null;
     if (kv && typeof kv.get === 'function') {
@@ -638,22 +885,43 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     }
 
     let fromBlock = Math.max(0, latestBlock - LOOKBACK_BLOCKS);
+    let scanEndBlock = latestBlock;
     if (storedLastBlock !== null) {
       if (storedLastBlock >= latestBlock) {
         // Hunt #11 M-4: Equal or ahead stored cursor must be a no-op (NEVER fall back to re-scanning LOOKBACK_BLOCKS!)
         fromBlock = latestBlock + 1;
+        scanEndBlock = storedLastBlock;
       } else {
         const missedBlocks = latestBlock - storedLastBlock;
-        if (missedBlocks > LOOKBACK_BLOCKS) {
-          const title = `WARNING: WATCHTOWER SCAN GAP DETECTED (${network})`;
+        if (missedBlocks > MAX_BLOCKS_PER_CYCLE) {
+          // rc-13 (Astra M-03): NEVER jump forward and permanently skip historical blocks!
+          // Process bounded sequential batches starting strictly at storedLastBlock + 1, retain backlog,
+          // and suppress dead-man's-switch heartbeat until caught up to latestBlock.
+          fromBlock = storedLastBlock + 1;
+          scanEndBlock = Math.min(latestBlock, fromBlock + MAX_BLOCKS_PER_CYCLE - 1);
+          catchingUp = scanEndBlock < latestBlock;
+          const remainingBacklogBlocks = Math.max(0, latestBlock - scanEndBlock);
+          const title = `WARNING: WATCHTOWER CATCHING UP SCAN BACKLOG (${network})`;
           const body =
-            `Watchtower missed ${missedBlocks} BSC blocks (lastVerifiedBlock=${storedLastBlock}, latestBlock=${latestBlock}, lookback=${LOOKBACK_BLOCKS}).\n` +
-            `Older blocks beyond lookback may not have been scanned automatically — inspect BscScan manually!`;
-          alerts.push({ type: 'scan_gap', missedBlocks, storedLastBlock, latestBlock, title, body });
-          await trackTelegram(title, body);
-          fromBlock = Math.max(0, latestBlock - LOOKBACK_BLOCKS);
+            `Watchtower lagged ${missedBlocks} BSC blocks (cursor=${storedLastBlock}, tip=${latestBlock}).\n` +
+            `Scanning sequential batch [${fromBlock}..${scanEndBlock}] without skipping history; ` +
+            `${remainingBacklogBlocks} block(s) remain in backlog (heartbeat held until caught up).`;
+          alerts.push({
+            type: 'scan_gap',
+            missedBlocks,
+            storedLastBlock,
+            scannedFrom: fromBlock,
+            scannedTo: scanEndBlock,
+            remainingBacklogBlocks,
+            latestBlock,
+            title,
+            body,
+          });
+          await trackTelegram(title, body, `scan_backlog:${Math.floor(storedLastBlock / MAX_BLOCKS_PER_CYCLE)}`);
         } else {
-          fromBlock = Math.max(0, storedLastBlock + 1);
+          // Small overlap window catches shallow BSC reorgs while KV dedupes already-alerted events
+          fromBlock = Math.max(0, storedLastBlock + 1 - REORG_OVERLAP_BLOCKS);
+          scanEndBlock = latestBlock;
         }
       }
     }
@@ -671,6 +939,7 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     const vaultAllTopics = [TOPICS.WITHDRAWN, ...govTopics];
     const govTopicsSet = new Set(govTopics);
     let firstUnverifiedBlock = null;
+    const cycleSiriusChainHeights = new Map();
     // Resolve forbidden burn sender pubkeys at most once per cycle (prevents Workers 50-subrequest exhaustion!)
     let cycleForbiddenPubkeys = null;
     let cycleForbiddenFailed = false;
@@ -687,7 +956,7 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
           .map((k) => String(k || '').trim().toUpperCase())
           .filter((k) => /^[0-9A-F]{64}$/.test(k))
       );
-      const siriusUrls = parseList(env.SIRIUS_RPC_URLS);
+      const siriusUrls = distinctSiriusRpcUrls;
       const fAddrs = Array.from(
         new Set(
           [
@@ -725,14 +994,14 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
       return resSet;
     };
 
-    for (let start = fromBlock; start <= latestBlock; start += CHUNK_SIZE) {
-      const end = Math.min(latestBlock, start + CHUNK_SIZE - 1);
+    for (let start = fromBlock; start <= scanEndBlock; start += CHUNK_SIZE) {
+      const end = Math.min(scanEndBlock, start + CHUNK_SIZE - 1);
       const fromHex = `0x${start.toString(16)}`;
       const toHex = `0x${end.toString(16)}`;
 
       // 2a+2b. Single merged eth_getLogs call per chunk for BOTH Vault Withdrawn + governance events (cuts subrequests by 33%!)
       const vaultLogs = await bscRpcCall(
-        rpcUrls,
+        activeBscRpcUrls,
         'eth_getLogs',
         [{ address: vaultAddr, fromBlock: fromHex, toBlock: toHex, topics: [vaultAllTopics] }],
         fetchFn
@@ -754,7 +1023,8 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
                   env,
                   { siriusTxHash, token, recipient, amountWei },
                   fetchFn,
-                  forbiddenSet
+                  forbiddenSet,
+                  cycleSiriusChainHeights
                 );
           if (verdict.valid === false) {
             const title = `CRITICAL: UNMATCHED BSC WITHDRAWAL (${network})`;
@@ -796,7 +1066,7 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
       // 2c. Timelock CallScheduled / CallExecuted logs
       if (timelockAddr) {
         const tlLogs = await bscRpcCall(
-          rpcUrls,
+          activeBscRpcUrls,
           'eth_getLogs',
           [{ address: timelockAddr, fromBlock: fromHex, toBlock: toHex, topics: [tlTopics] }],
           fetchFn
@@ -811,11 +1081,12 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
       }
     }
 
-    // Hunt #6 M-2 + Hunt #11 M-4: Do NOT advance KV cursor past an unverified withdrawal block!
+    // Hunt #6 M-2 + Hunt #11 M-4 + rc-13 M-03: NEVER advance KV cursor past an unverified withdrawal OR past scanEndBlock!
     const nextCursorBlock =
       firstUnverifiedBlock !== null
         ? Math.max(0, firstUnverifiedBlock - 1)
-        : (storedLastBlock !== null ? Math.max(storedLastBlock, latestBlock) : latestBlock);
+        : (storedLastBlock !== null ? Math.max(storedLastBlock, scanEndBlock) : scanEndBlock);
+    scannedThroughBlock = nextCursorBlock;
     if (kv && typeof kv.put === 'function' && Number.isFinite(nextCursorBlock) && nextCursorBlock >= 0) {
       try {
         await kv.put(cursorKey, String(nextCursorBlock));
@@ -838,7 +1109,7 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
   let solvency = null;
   if (isMainnet || alertOnReserveDeficit || shadowSolvencyEnabled) {
     try {
-      solvency = await checkReserveSolvency(env, fetchFn);
+      solvency = await checkReserveSolvency(env, fetchFn, verifiedMainnetBscUrls);
       if (solvency.ok && !solvency.solvent) {
         const shouldAlert = isMainnet || alertOnReserveDeficit || alertOnShadowDeficit;
         const summary = solvency.deficits
@@ -868,13 +1139,13 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     }
   }
 
-  // 4. Hunt #11 M-4: Ping healthchecks.io dead-man's-switch ONLY when API health, solvency check (if enabled),
-  // and Telegram alert delivery all succeeded without error!
+  // 4. Hunt #11 M-4 + rc-13 M-03: Ping healthchecks.io dead-man's-switch ONLY when API health, solvency check (if enabled),
+  // BSC scan catch-up (no backlog), and Telegram alert delivery all succeeded without error!
   let heartbeatOk = false;
   const hbUrl = String(env.WATCHTOWER_HEARTBEAT_URL || '').trim();
   const solvencyCheckClean = solvency === null || solvency.ok === true;
   const healthCheckClean = !health || health.ok === true;
-  if (hbUrl && scanOk && solvencyCheckClean && healthCheckClean && !telegramDeliveryFailed) {
+  if (hbUrl && scanOk && !catchingUp && solvencyCheckClean && healthCheckClean && !telegramDeliveryFailed) {
     try {
       const hbRes = await fetchFn(hbUrl, { method: 'GET' });
       heartbeatOk = hbRes.ok;
@@ -886,6 +1157,8 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     network,
     health,
     latestBlock,
+    scannedThroughBlock,
+    catchingUp,
     checkedWithdrawals,
     solvency,
     alertsCount: alerts.length,

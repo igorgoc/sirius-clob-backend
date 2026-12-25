@@ -19,11 +19,28 @@
 #   sudo bash scripts/unlock_thinkpad_ram_keys.sh --lock     # Stop & remove containers + wipe & unmount /run/sirius-secrets
 # ==============================================================================
 set -euo pipefail
+# rc-13 (Astra L-02): Prevent shell process from ever writing a core dump containing decrypted secrets
+ulimit -c 0 2>/dev/null || true
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RAM_DIR="${SIRIUS_SECRETS_DIR:-/run/sirius-secrets}"
 SEALED_FILE="${SIRIUS_RAM_KEYS_AGE:-/etc/sirius-clob/ram-keys.age}"
 COMPOSE_FILE="${SIRIUS_COMPOSE_FILE:-/opt/sirius-clob/docker-compose.prod.yml}"
+
+# Always wipe any temporary decrypted staging file on exit / Ctrl-C / signal (Astra L-02)
+TMP_SECRET_FILES=()
+cleanup_tmp_secrets() {
+  for f in "${TMP_SECRET_FILES[@]}"; do
+    if [ -n "$f" ] && [ -e "$f" ]; then
+      if command -v shred >/dev/null 2>&1; then
+        shred -u -z -n 1 "$f" 2>/dev/null || rm -f "$f"
+      else
+        rm -f "$f"
+      fi
+    fi
+  done
+}
+trap cleanup_tmp_secrets EXIT INT TERM
 
 SECRET_FILES=(
   bsc_bridge_relayer_pk
@@ -61,11 +78,64 @@ for arg in "$@"; do
   esac
 done
 
+check_swap_and_coredump_preflight() {
+  # rc-13 (Astra L-02): Refuse unencrypted host swap on Mainnet so RAM-only secrets & container memory
+  # cannot be paged to SSD swap or hibernation images!
+  local is_soak=false
+  if [[ "$COMPOSE_FILE" == *"soak"* ]]; then
+    is_soak=true
+  fi
+  local unencrypted_swaps=()
+  if [ -r /proc/swaps ]; then
+    while read -r dev _rest; do
+      [ -z "$dev" ] && continue
+      [ "$dev" = "Filename" ] && continue
+      # Allow zram (in-RAM compressed) or dm-crypt/mapper encrypted swap devices; flag raw files/partitions
+      if [[ "$dev" == /dev/zram* ]] || [[ "$dev" == /dev/mapper/*crypt* ]]; then
+        continue
+      fi
+      unencrypted_swaps+=("$dev")
+    done < /proc/swaps
+  fi
+  if [ "${#unencrypted_swaps[@]}" -gt 0 ]; then
+    if [ "$is_soak" = false ] && [ "${ALLOW_UNENCRYPTED_SWAP:-false}" != "true" ]; then
+      echo "[REFUSED] Unencrypted swap is active on this host: ${unencrypted_swaps[*]}" >&2
+      echo "          RAM-only secrets could be paged to disk under memory pressure (Astra L-02)!" >&2
+      echo "          Disable swap before Mainnet unlock:" >&2
+      echo "            sudo swapoff -a && sudo sed -i.bak '/swap/s/^/#/' /etc/fstab && sudo rm -f /swap.img /swapfile" >&2
+      echo "          (Or explicitly set ALLOW_UNENCRYPTED_SWAP=true only for non-production debugging.)" >&2
+      exit 1
+    else
+      echo "[WARN] Unencrypted swap active (${unencrypted_swaps[*]}) — acceptable on Testnet soak, MUST be disabled before Mainnet!" >&2
+    fi
+  fi
+  if [ -r /proc/sys/kernel/core_pattern ]; then
+    local cp
+    cp="$(cat /proc/sys/kernel/core_pattern 2>/dev/null || true)"
+    if [[ "$cp" == *"apport"* ]] || [[ "$cp" == *"coredump"* ]]; then
+      echo "[WARN] Host core dumps appear enabled ($cp). Recommended before Mainnet: sudo sysctl -w fs.suid_dumpable=0 && sudo systemctl disable --now apport.service" >&2
+    fi
+  fi
+}
+
 ensure_tmpfs() {
   mkdir -p "$RAM_DIR"
   chmod 700 "$RAM_DIR"
   if ! findmnt -n -o FSTYPE "$RAM_DIR" 2>/dev/null | grep -qx "tmpfs"; then
-    mount -t tmpfs -o size=4M,mode=0700,noexec,nosuid,nodev tmpfs "$RAM_DIR"
+    # rc-13 (Astra L-02): Prefer kernel 6.4+ `noswap` tmpfs mount option so pages in /run/sirius-secrets can never swap out!
+    if ! mount -t tmpfs -o size=4M,mode=0700,noexec,nosuid,nodev,noswap tmpfs "$RAM_DIR" 2>/dev/null; then
+      if [[ "$COMPOSE_FILE" != *"soak"* ]] && [ "${ALLOW_UNENCRYPTED_SWAP:-false}" != "true" ] && [ -r /proc/swaps ] && [ "$(wc -l < /proc/swaps)" -gt 1 ]; then
+        echo "[REFUSED] Kernel rejected tmpfs 'noswap' option while swap is active!" >&2
+        exit 1
+      fi
+      echo "[WARN] Kernel does not support tmpfs 'noswap' option; mounting standard tmpfs (ensure host swap is disabled)." >&2
+      mount -t tmpfs -o size=4M,mode=0700,noexec,nosuid,nodev tmpfs "$RAM_DIR"
+    fi
+  else
+    # If already mounted without noswap on a kernel that supports it, try live remount with noswap (non-fatal)
+    if ! findmnt -n -o OPTIONS "$RAM_DIR" 2>/dev/null | grep -qw "noswap"; then
+      mount -o remount,noswap "$RAM_DIR" 2>/dev/null || true
+    fi
   fi
   chmod 700 "$RAM_DIR"
 }
@@ -193,6 +263,7 @@ if [ "$MODE" = "seal" ]; then
   fi
   mkdir -p "$(dirname "$SEALED_FILE")"
   chmod 700 "$(dirname "$SEALED_FILE")"
+  check_swap_and_coredump_preflight
   ensure_tmpfs
 
   echo "=== One-Time Seal: Encrypt Hot Keys + Keystore Passphrases ==="
@@ -211,7 +282,8 @@ if [ "$MODE" = "seal" ]; then
   prompt_secret "NODE2_KEYSTORE_PASS (signer-2 keystore passphrase, or blank)" N2_PASS
   prompt_secret "NODE3_KEYSTORE_PASS (signer-3 keystore passphrase, or blank)" N3_PASS
 
-  TMP_PLAIN="$RAM_DIR/.seal_tmp"
+  TMP_PLAIN="$RAM_DIR/.seal_tmp.$$"
+  TMP_SECRET_FILES+=("$TMP_PLAIN")
   umask 077
   {
     [ -n "$RELAYER_PK" ] && echo "BSC_BRIDGE_RELAYER_PK=$RELAYER_PK"
@@ -237,6 +309,7 @@ if [ "$MODE" = "seal" ]; then
 fi
 
 # Default: UNLOCK mode
+check_swap_and_coredump_preflight
 ensure_tmpfs
 
 if [ -f "$SEALED_FILE" ]; then
@@ -245,7 +318,8 @@ if [ -f "$SEALED_FILE" ]; then
     exit 1
   fi
   echo "Unlocking $SEALED_FILE into RAM-only tmpfs ($RAM_DIR)..."
-  TMP_UNLOCK="$RAM_DIR/.unlock_tmp"
+  TMP_UNLOCK="$RAM_DIR/.unlock_tmp.$$"
+  TMP_SECRET_FILES+=("$TMP_UNLOCK")
   umask 077
   rm -f "$TMP_UNLOCK"
   age -d -o "$TMP_UNLOCK" "$SEALED_FILE"

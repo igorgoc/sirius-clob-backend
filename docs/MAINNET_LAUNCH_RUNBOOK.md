@@ -1,55 +1,48 @@
-# Sirius DEX & BSC Bridge — Mainnet Private Solo Launch Runbook (`rc-12` / `rc-12.1`)
+# Sirius DEX & BSC Bridge — Mainnet Private Solo Launch Runbook (`rc-13`)
 
-> **Release Discipline:** Never deploy untagged moving `main`. Deploy ONLY the exact frozen **`rc-12.1`** backend tag (whose runtime is identical to **`rc-12`**) and **`rc-12`** frontend tag recorded in Section 1 below.
+> **Release Discipline:** Never deploy untagged moving `main`. Deploy ONLY the exact frozen **`rc-13`** release tags recorded in Section 1 below.
 >
 > **Core Rule — Empty-Vault Gates First:** Every single safety control (Phone Pause + Safe Unpause, 48h Timelock `schedule + cancel`, ThinkPad Reboot + RAM Unlock, Mainnet External Watchtowers + real Telegram test alert, local ThinkPad `systemd` heartbeat, and 4–12 hours of quiet empty-vault observation) MUST pass **while the BSC Vault holds `$0`** — *before* you send your first real deposit!
 
 ---
 
-## 1. Frozen Release Candidate (`rc-12` / `rc-12.1`) Verification
+## 1. Frozen Release Candidate (`rc-13`) Verification
 
-**Why `rc-12.1` exists on the backend:** `scripts/update_sirius.sh` deploys the `main` branch. After `rc-12` (`6739c98`) was frozen, docs governance/refund clarifications (PR #30) and this deploy-day tag check + `scripts/update_sirius.sh` untagged-HEAD warning (PR #31) landed on `main` with **zero application, contract, or container runtime changes**. Tagging the post-PR #31 `main` head as **`rc-12.1`** ensures ThinkPad `HEAD` matches `rc-12.1` exactly after `update_sirius.sh`, while the diff check below proves runtime parity with **`rc-12`**. The wallet stays on **`rc-12`** (`cc97791`).
+`rc-13` resolves every finding from the independent Astra AI pre-Mainnet audit (H-01, M-01 through M-08, L-01, L-02, and I-02) across both repositories before Mainnet contract deployment.
 
-| Repository | Deploy Tag | Frozen Runtime Baseline | What Changed Since `rc-11` |
-|---|---|---|---|
-| **`sirius-clob-backend`** | **`rc-12.1`** *(tagged on PR #31 merge head)* | **`rc-12` (`6739c98`)** *(verified `2026-12-24`)* | **Runtime (`rc-12`):** Fail-closed Mainnet `FEE_COLLECTOR_ADDRESS` (PR #25); removed legacy cockpit HTML & added private read-only `/operator` dashboard + governance rows (PR #26–#28); fixed permanent mosaic `duration` + `createCompleteV1` in `setup_bridge_mosaics.js`; added offline 2-of-2 Sirius helper (`sirius_multisig_mosaic_helper.js`), ThinkPad `systemd` heartbeat (`thinkpad_local_heartbeat.sh`), and this runbook (PR #29). **Non-runtime (`rc-12..rc-12.1`):** Governance risk notice & Scenario C refund clarifications in `docs/` (PR #30); runbook deploy-tag check & `scripts/update_sirius.sh` untagged-HEAD warning (PR #31). Zero runtime changes since `rc-12`. |
-| **`web-wallet-exchange`** | **`rc-12`** | **`rc-12` (`cc97791`)** *(unchanged)* | Fail-closed Mainnet `TRANSFER_UI_FEE` pinning (`VITE_MAINNET_FEE_COLLECTOR_ADDRESS`, PR #14); fixed `public/configuration.js` Sirius Mainnet BSC swap chainId `56` / `bscscan.com` (PR #15). |
+| Repository | Deploy Tag | What Changed Since `rc-12` / `rc-12.1` |
+|---|---|---|
+| **`sirius-clob-backend`** | **`rc-13`** | **M-01:** On-chain NIST FIPS-202 SHA3-256 Sirius address checksum & exact network-byte verification (`SiriusAddressChecksum.sol`) in both `SiriusBridgeVault` & `DepositForwarderFactory` (plus standalone `SiriusDepositForwarder.sol` & Testnet 2 legacy factory compat). **M-02–M-05:** Hardened external Watchtower requiring canonical Mainnet USDT/BNB/inventory bindings, bounded sequential backlog catch-up (never skipping history), complete Sirius burn evidence + 2-node Mainnet quorum + confirmation floor, per-endpoint BSC `eth_chainId === 56` verification, and strict ABI uint256 parsing. **M-07:** Floor resting XPX remainder & side-safe quote rounding in `native_l1_exchange.js`. **M-08:** Already closed in `rc-11` (`Hunt #22 M-1`). **L-02:** `tmpfs noswap`, `EXIT/INT/TERM` secret-file shred traps, `ulimit -c 0`, and Mainnet unencrypted-swap fail-closed preflight in `unlock_thinkpad_ram_keys.sh`. **I-02:** Explicit daily withdrawal cap vs total deposit TVL cap wording. |
+| **`web-wallet-exchange`** | **`rc-13`** | **H-01:** Guardian fail-open fix in `public/guardian-pause.js` (uncorroborated singleton `PAUSED` treated as `UNKNOWN`, pinned-vault Pause button stays enabled, post-broadcast confirmation verifies exact `eth_getTransactionReceipt` + corroborated `paused()`). **M-01:** Updated `canonicalBridgePins.ts` with `rc-13` `SiriusDepositForwarder` bytecode (keeping live Testnet 2 factory compatibility). **M-06:** Atomic snapshot/rollback + remote public-key & readback verification in `changeAccountPassword.vue`. **M-07 & L-01:** Removed `+0.5 XPX` quantity slack & hidden worse-price allowance using exact BigInt rational checks + enforced resting order `duration <= 57600` in `nativeL1Exchange.ts`. |
 
-**Tagging Command (run on MacBook right after PR #31 merges):**
+**Tagging Commands (run on MacBook right after both `rc-13` PRs merge):**
 ```bash
-# Backend (sirius-clob-backend) — tag merged main head as rc-12.1 (wallet stays on rc-12 = cc97791)
+# Backend (sirius-clob-backend)
 cd /Users/igorgoc/Projects/sirius-clob-backend && git checkout main && git pull --ff-only
-git tag -a rc-12.1 -m "rc-12.1: docs & update_sirius tag-guard successor of rc-12 (zero runtime changes)"
-git push origin rc-12.1
-git rev-parse --short 'rc-12.1^{commit}'
+git tag -a rc-13 -m "rc-13: Astra AI audit remediation (M-01..M-07, L-02, I-02)" && git push origin rc-13
+git rev-parse --short 'rc-13^{commit}'
+
+# Frontend (web-wallet-exchange)
+cd /Users/igorgoc/Projects/web-wallet-exchange && git checkout main && git pull --ff-only
+git tag -a rc-13 -m "rc-13: Astra AI audit remediation (H-01, M-01, M-06, M-07, L-01)" && git push origin rc-13
+git rev-parse --short 'rc-13^{commit}'
 ```
 
-**Verify ThinkPad deploys exact `rc-12.1` tag AND identical `rc-12` runtime:**
-> **Note:** Always dereference annotated tags with `^{commit}` (`rc-12.1^{commit}`), because plain `git rev-parse rc-12.1` prints the tag object SHA rather than the commit SHA.
+**Verify ThinkPad deploys exact `rc-13` tag:**
+> **Note:** Always dereference annotated tags with `^{commit}` (`rc-13^{commit}`), because plain `git rev-parse rc-13` prints the tag object SHA rather than the commit SHA.
 
 ```bash
 ssh sirius-server 'cd /opt/sirius-clob && git fetch --tags && \
   HEAD_SHA=$(git rev-parse --short HEAD) && \
-  TAG_SHA=$(git rev-parse --short "rc-12.1^{commit}") && \
-  echo "HEAD=$HEAD_SHA rc-12.1=$TAG_SHA" && \
-  test "$HEAD_SHA" = "$TAG_SHA" && echo "TAG_MATCH=OK" && \
-  echo "CHANGED_FILES_SINCE_RC12:" && \
-  git diff --name-only rc-12 HEAD && \
-  NON_DOC_OR_UPDATER=$(git diff --name-only rc-12 HEAD | grep -Ev "^(docs/|scripts/update_sirius\.sh$)" || true) && \
-  test -z "$NON_DOC_OR_UPDATER" && echo "RUNTIME_DIFF_VS_RC12=NONE"'
+  TAG_SHA=$(git rev-parse --short "rc-13^{commit}") && \
+  echo "HEAD=$HEAD_SHA rc-13=$TAG_SHA" && \
+  test "$HEAD_SHA" = "$TAG_SHA" && echo "TAG_MATCH=OK"'
 ```
 **Expected Output:**
 ```text
-HEAD=<7-char-rc-12.1-sha> rc-12.1=<same-7-char-rc-12.1-sha>
+HEAD=<7-char-rc-13-sha> rc-13=<same-7-char-rc-13-sha>
 TAG_MATCH=OK
-CHANGED_FILES_SINCE_RC12:
-docs/MAINNET_FEE_POLICY_GUIDE.md
-docs/MAINNET_LAUNCH_RUNBOOK.md
-docs/THREAT_MODEL.md
-scripts/update_sirius.sh
-RUNTIME_DIFF_VS_RC12=NONE
 ```
-*(Both `TAG_MATCH=OK` and `RUNTIME_DIFF_VS_RC12=NONE` MUST print. Only `docs/*` and host-side `scripts/update_sirius.sh` — which is never executed inside any Docker container — may appear between `rc-12` and `HEAD`. If anything else appears, STOP before opening the bridge.)*
 
 ---
 
@@ -106,9 +99,10 @@ Expected: `owners` lists your 3 distinct `B1, B2, B3` addresses and `threshold: 
 
 **Exact Private-Phase `deploy.js` Environment Values (Maximum Total Blast Radius ≈ `$100`):**
 - Withdrawal fee policy: **`0.15%` (`15 bps`), min `0.002 BNB` / `1 USDT`** (built-in `deploy.js` Mainnet default).
+- **Important Cap Semantics (`SiriusBridgeVault.sol`):** `maxSingle` and `maxDaily` enforce **single-tx and rolling 24h WITHDRAWAL outflow caps** (`maxSingleWithdrawWei`, `maxDailyWithdrawWei`), while `maxTotalDeposit` enforces the **net outstanding DEPOSIT TVL cap** (`maxTotalDepositWei`). There is **no separate 24h deposit bucket** — deposits are bounded directly by `maxTotalDeposit`!
 - Private-phase caps:
-  - **BNB:** `minDeposit = 0.01`, `maxSingle = 0.05`, `maxDaily = 0.1`, `maxTotalDeposit = 0.1`
-  - **USDT:** `minDeposit = 10`, `maxSingle = 20`, `maxDaily = 40`, `maxTotalDeposit = 40`
+  - **BNB:** `minDeposit = 0.01`, `maxSingleWithdraw = 0.05`, `maxDailyWithdraw = 0.1`, `maxTotalDeposit = 0.1`
+  - **USDT:** `minDeposit = 10`, `maxSingleWithdraw = 20`, `maxDailyWithdraw = 40`, `maxTotalDeposit = 40`
 
 Run from `contracts/bsc-bridge/` (enter `BSC_BRIDGE_DEPLOYER_PK` privately via `read -rs` so it never hits shell history!):
 ```bash
@@ -198,11 +192,16 @@ unset BSC_BRIDGE_DEPLOYER_PK
    ssh -t sirius-server "sudo tailscale funnel reset && sudo tailscale status"
    ```
    Expected: `https://sirius-server.tail4843ae.ts.net` is no longer reachable from the internet (`curl` fails/refuses).
-2. **Stop Testnet soak stack, fast-forward `main` to `rc-12.1`, and verify exact tag + runtime parity:**
+2. **Stop Testnet soak stack, fast-forward `main` to `rc-13`, and verify exact tag:**
    ```bash
    ssh -t sirius-server "cd /opt/sirius-clob && sudo docker compose -f docker-compose.testnet-2of3-soak.yml down && sudo git checkout main && sudo git fetch origin main && sudo git fetch --tags origin && sudo git pull --ff-only origin main"
    ```
-   Then run the Section 1 SSH verification command and confirm `TAG_MATCH=OK` and `RUNTIME_DIFF_VS_RC12=NONE`.
+   Then run the Section 1 SSH verification command and confirm `TAG_MATCH=OK`.
+2b. **Disable unencrypted host swap, hibernation & core dumps on ThinkPad (`rc-13` Astra L-02 — REQUIRED before Mainnet RAM unlock!):**
+   ```bash
+   ssh -t sirius-server 'sudo swapoff -a && sudo sed -i.bak "/swap/s/^/#/" /etc/fstab && sudo rm -f /swap.img /swapfile && sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target && sudo systemctl disable --now apport.service 2>/dev/null || true && echo "fs.suid_dumpable = 0" | sudo tee /etc/sysctl.d/99-sirius-hardening.conf >/dev/null && sudo sysctl --system >/dev/null && swapon --show && echo "[OK] Swap disabled"'
+   ```
+   Expected: `swapon --show` prints nothing (0 active swap) and `[OK] Swap disabled`. (`unlock_thinkpad_ram_keys.sh` mounts `/run/sirius-secrets` with `tmpfs noswap` and refuses Mainnet unlock if unencrypted swap is active!)
 3. **Create `/etc/sirius-clob/api.env` (`chmod 600`, ZERO `*_PK` lines!)** from `env.template` with:
    - `SIRIUS_NETWORK=mainnet`, `BRIDGE_MODE=single_host_capped`, `BSC_MAINNET_BRIDGE_ENABLED=true`, `BSC_BRIDGE_THRESHOLD=2`, `TRUST_CLOUDFLARE_PROXY=false`
    - `BSC_MAINNET_VAULT_ADDRESS`, `BSC_MAINNET_FACTORY_ADDRESS`, `BSC_MAINNET_TIMELOCK_ADDRESS`
@@ -217,11 +216,11 @@ unset BSC_BRIDGE_DEPLOYER_PK
    ssh -t sirius-server "sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --seal"
    ```
    *(Use a fresh 5+ random word master passphrase; permanently delete temporary keys from MacBook right after!)*
-5. **Unlock RAM keys, build exact `rc-12.1` Mainnet image, start stack & verify:**
+5. **Unlock RAM keys, build exact `rc-13` Mainnet image, start stack & verify:**
    ```bash
    ssh -t sirius-server "sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --up && sudo bash /opt/sirius-clob/scripts/update_sirius.sh"
    ```
-   Expected: `[OK] Deployed HEAD (<sha>) matches exact release tag: rc-12.1` (zero untagged-HEAD warning), `network: "mainnet"`, `3/3` `bsc-signer-1..3` UP, and `[PASS] Zero plaintext bridge private keys found`.
+   Expected: `[OK] Deployed HEAD (<sha>) matches exact release tag: rc-13` (zero untagged-HEAD warning), `network: "mainnet"`, `3/3` `bsc-signer-1..3` UP, and `[PASS] Zero plaintext bridge private keys found`.
 6. **MANDATORY Mainnet Reboot + Unlock Drill:**
    ```bash
    ssh -t sirius-server "sudo reboot"
@@ -315,7 +314,7 @@ Monitors local `http://127.0.0.1:8088/api/clob/health`, `/run/sirius-secrets` RA
 
 Every cap increase requires **both**: (1) a 48-hour `BridgeTimelock` `schedule -> wait 48h -> execute` call to `SiriusBridgeVault.configureToken(...)` from your 2-of-3 Safe, AND (2) matching updates in `/etc/sirius-clob/api.env` + `scripts/update_sirius.sh` (or restart).
 
-| Phase | BNB (`minDep / single / daily / total / minFee / bps`) | USDT (`minDep / single / daily / total / minFee / bps`) | Hot Float Limits (`BNB / USDT`) | How to Raise |
+| Phase | BNB (`minDep / maxSingleWd / maxDailyWd / maxTotalDep / minFee / bps`) | USDT (`minDep / maxSingleWd / maxDailyWd / maxTotalDep / minFee / bps`) | Hot Float Limits (`BNB / USDT`) | How to Raise |
 |---|---|---|---|---|
 | **Phase 1: Private Solo** *(Deploy Day)* | `0.01 / 0.05 / 0.1 / 0.1 / 0.002 / 15` | `10 / 20 / 40 / 40 / 1 / 15` | `0.15 BNB / 60 USDT` | Passed directly to `deploy.js` |
 | **Phase 2: Public Capped Beta** *(Stage 7)* | `0.01 / 0.25 / 1 / 2 / 0.002 / 15` | `10 / 100 / 500 / 1000 / 1 / 15` | `0.5 BNB / 300 USDT` | 48h Timelock `configureToken()` + `api.env` |
