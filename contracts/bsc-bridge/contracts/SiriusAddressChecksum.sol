@@ -35,7 +35,7 @@ library SiriusAddressChecksum {
         }
 
         // Decode 40 Base32 characters (5 groups x 8 chars -> 5 groups x 5 bytes = 25 bytes)
-        uint8[25] memory raw;
+        bytes memory raw = new bytes(25);
         unchecked {
             for (uint256 g = 0; g < 5; ++g) {
                 uint256 baseIdx = g * 8;
@@ -53,23 +53,23 @@ library SiriusAddressChecksum {
                     acc = (acc << 5) | v;
                 }
                 uint256 outIdx = g * 5;
-                raw[outIdx] = uint8(acc >> 32);
-                raw[outIdx + 1] = uint8(acc >> 24);
-                raw[outIdx + 2] = uint8(acc >> 16);
-                raw[outIdx + 3] = uint8(acc >> 8);
-                raw[outIdx + 4] = uint8(acc);
+                raw[outIdx] = bytes1(uint8(acc >> 32));
+                raw[outIdx + 1] = bytes1(uint8(acc >> 24));
+                raw[outIdx + 2] = bytes1(uint8(acc >> 16));
+                raw[outIdx + 3] = bytes1(uint8(acc >> 8));
+                raw[outIdx + 4] = bytes1(uint8(acc));
             }
         }
 
         // Exact network byte check (prevents e.g. 0xB9..0xBF passing a naive b[0] == 'X' prefix test)
-        if (raw[0] != expectedNetByte) return false;
+        if (uint8(raw[0]) != expectedNetByte) return false;
 
         // Compute first 4 bytes of NIST FIPS-202 SHA3-256(raw[0..20]) as little-endian uint32
-        uint32 expectedChecksumLe = _sha3_256_first4_21bytes(raw);
-        uint32 actualChecksumLe = uint32(raw[21])
-            | (uint32(raw[22]) << 8)
-            | (uint32(raw[23]) << 16)
-            | (uint32(raw[24]) << 24);
+        uint32 expectedChecksumLe = _sha3First4Of21Bytes(raw);
+        uint32 actualChecksumLe = uint32(uint8(raw[21]))
+            | (uint32(uint8(raw[22])) << 8)
+            | (uint32(uint8(raw[23])) << 16)
+            | (uint32(uint8(raw[24])) << 24);
 
         return actualChecksumLe == expectedChecksumLe;
     }
@@ -80,32 +80,32 @@ library SiriusAddressChecksum {
      *      Domain separator + pad10*1 puts 0x06 at byte 21 (lane 2, shift 40) and 0x80 at byte 135 (lane 16, shift 56).
      *      Returns the first 4 bytes of the digest packed as a little-endian uint32 (low 32 bits of lane 0).
      */
-    function _sha3_256_first4_21bytes(uint8[25] memory raw) private pure returns (uint32) {
+    function _sha3First4Of21Bytes(bytes memory raw) private pure returns (uint32) {
         uint64[25] memory a;
         unchecked {
-            a[0] = uint64(raw[0])
-                | (uint64(raw[1]) << 8)
-                | (uint64(raw[2]) << 16)
-                | (uint64(raw[3]) << 24)
-                | (uint64(raw[4]) << 32)
-                | (uint64(raw[5]) << 40)
-                | (uint64(raw[6]) << 48)
-                | (uint64(raw[7]) << 56);
+            a[0] = uint64(uint8(raw[0]))
+                | (uint64(uint8(raw[1])) << 8)
+                | (uint64(uint8(raw[2])) << 16)
+                | (uint64(uint8(raw[3])) << 24)
+                | (uint64(uint8(raw[4])) << 32)
+                | (uint64(uint8(raw[5])) << 40)
+                | (uint64(uint8(raw[6])) << 48)
+                | (uint64(uint8(raw[7])) << 56);
 
-            a[1] = uint64(raw[8])
-                | (uint64(raw[9]) << 8)
-                | (uint64(raw[10]) << 16)
-                | (uint64(raw[11]) << 24)
-                | (uint64(raw[12]) << 32)
-                | (uint64(raw[13]) << 40)
-                | (uint64(raw[14]) << 48)
-                | (uint64(raw[15]) << 56);
+            a[1] = uint64(uint8(raw[8]))
+                | (uint64(uint8(raw[9])) << 8)
+                | (uint64(uint8(raw[10])) << 16)
+                | (uint64(uint8(raw[11])) << 24)
+                | (uint64(uint8(raw[12])) << 32)
+                | (uint64(uint8(raw[13])) << 40)
+                | (uint64(uint8(raw[14])) << 48)
+                | (uint64(uint8(raw[15])) << 56);
 
-            a[2] = uint64(raw[16])
-                | (uint64(raw[17]) << 8)
-                | (uint64(raw[18]) << 16)
-                | (uint64(raw[19]) << 24)
-                | (uint64(raw[20]) << 32)
+            a[2] = uint64(uint8(raw[16]))
+                | (uint64(uint8(raw[17])) << 8)
+                | (uint64(uint8(raw[18])) << 16)
+                | (uint64(uint8(raw[19])) << 24)
+                | (uint64(uint8(raw[20])) << 32)
                 | (uint64(0x06) << 40);
 
             // Final padding bit at byte index 135 (lane 16, byte 7)
