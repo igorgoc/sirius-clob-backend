@@ -17,6 +17,9 @@ BSC_RPC_URLS = "https://bsc-testnet-rpc.publicnode.com,https://97.rpc.thirdweb.c
 BSC_VAULT_ADDRESS = "0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3"
 BSC_TIMELOCK_ADDRESS = "0x8D06a6D31B625FD143deE45179e21B7E324EB9a0"
 BSC_USDT_ADDRESS = "0x337610d27c682E347C9cD60BD4b3b107C9d34dDd"
+# REQUIRED on Mainnet (rc-14 RC13-M-01): exact block number where SiriusBridgeVault was deployed
+# so a fresh KV namespace seeds cleanly from deployment block with zero implicit lookback fallback!
+BSC_VAULT_DEPLOY_BLOCK = ""
 
 # Sirius Testnet 2 defaults (override with Mainnet values when switching to Mainnet)
 SIRIUS_RPC_URLS = "https://api-2.testnet2.xpxsirius.io,https://api-1.testnet2.xpxsirius.io"

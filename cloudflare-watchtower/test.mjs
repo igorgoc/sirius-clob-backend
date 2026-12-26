@@ -297,15 +297,21 @@ const CANONICAL_MAINNET_USDT = '0x55d398326f99059fF775485246999027B3197955';
 const VALID_MAINNET_BRIDGE = 'XB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F537V4JZ';
 const VALID_MAINNET_HOT_FLOAT = 'XARW26ZW24WKHUHWIX4YA4OZGTD2LJILR54ZH3I4';
 const VALID_MAINNET_COLD = 'XCVBGX22LJSOBSXNYNCD5DTGEBSSGTNYWWA6N3HR';
+const makeMemoryKv = (seed = {}) => {
+  const m = new Map(Object.entries(seed));
+  return { store: m, get: async (k) => (m.has(k) ? m.get(k) : null), put: async (k, v) => { m.set(k, v); } };
+};
 const mainnetBaseEnv = {
   ...env,
   SIRIUS_NETWORK: 'mainnet',
   ALERT_ON_RESERVE_DEFICIT: 'true',
   BSC_USDT_ADDRESS: CANONICAL_MAINNET_USDT,
+  BSC_VAULT_DEPLOY_BLOCK: '0',
   SIRIUS_RPC_URLS: 'https://sirius-rpc-1.test,https://sirius-rpc-2.test',
   SIRIUS_BRIDGE_ADDRESS: VALID_MAINNET_BRIDGE,
   SIRIUS_HOT_FLOAT_ADDRESS: VALID_MAINNET_HOT_FLOAT,
   SIRIUS_COLD_ISSUER_ADDRESS: VALID_MAINNET_COLD,
+  WATCHTOWER_KV: makeMemoryKv(),
 };
 
 // 6. Mainnet Solvency: passes when 1:1 backed; alerts on deficit & IGNORES faucet exclusions on Mainnet!
@@ -314,6 +320,7 @@ const mainnetBaseEnv = {
   const hbOk = { pinged: false };
   const mainnetEnv = {
     ...mainnetBaseEnv,
+    WATCHTOWER_KV: makeMemoryKv(),
     // Even if someone left a faucet exclusion env var set, Mainnet MUST ignore it!
     SHADOW_SOLVENCY_EXCLUDE_BNB_ATOMIC: '999999999',
   };
@@ -498,6 +505,7 @@ const mainnetBaseEnv = {
 
   const multiNodeEnv = {
     ...mainnetBaseEnv,
+    WATCHTOWER_KV: makeMemoryKv(),
     SIRIUS_RPC_URLS: 'https://lagging-node1.sirius.test,https://healthy-node2.sirius.test',
   };
 
@@ -939,5 +947,160 @@ const mainnetBaseEnv = {
       ),
     /MALFORMED_ABI_UINT256/
   );
-  console.log('  [PASS] 16. rc-13 (Astra M-05): Per-endpoint BSC chainId verification blocks unchecked failover & rejects empty 0x ABI\n');
+  console.log('  [PASS] 16. rc-13 (Astra M-05): Per-endpoint BSC chainId verification blocks unchecked failover & rejects empty 0x ABI');
+}
+
+// 17. rc-14 (Astra RC13-M-01 exact PoC): KV read failure MUST NOT fall back to latest-4800, MUST NOT overwrite cursor, MUST hold heartbeat, and recovers gap-free!
+{
+  const cursorKey = `last_verified_block:mainnet:${vaultAddr.toLowerCase()}`;
+  const kvStore17 = new Map([[cursorKey, '1000']]);
+  let logCalls = [];
+  const fetch17 = async (u, o = {}) => {
+    const s = String(u);
+    if (s.includes('/api/clob/health')) return { ok: true, status: 200, json: async () => ({ ok: true, network: 'mainnet' }) };
+    if (s.includes('api.telegram.org')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    if (s.includes('hc-ping.com')) return { ok: true, status: 200 };
+    if (s.includes('/account/')) return { ok: true, status: 200, json: async () => ({ account: { mosaics: [] } }) };
+    if (s.includes('/mosaic/')) return { ok: true, status: 200, json: async () => ({ mosaic: { supply: [0, 0] } }) };
+    if (s.includes('bsc-rpc.test')) {
+      const body = JSON.parse(o.body);
+      if (body.method === 'eth_chainId') return { ok: true, status: 200, json: async () => ({ result: '0x38' }) };
+      if (body.method === 'eth_blockNumber') return { ok: true, status: 200, json: async () => ({ result: '0x' + (10000).toString(16) }) };
+      if (body.method === 'eth_getBalance') return { ok: true, status: 200, json: async () => ({ result: '0x0' }) };
+      if (body.method === 'eth_call') return { ok: true, status: 200, json: async () => ({ result: '0x' + '0'.repeat(64) }) };
+      if (body.method === 'eth_getLogs') {
+        logCalls.push([Number(BigInt(body.params[0].fromBlock)), Number(BigInt(body.params[0].toBlock))]);
+        return { ok: true, status: 200, json: async () => ({ result: [] }) };
+      }
+    }
+    throw new Error(`Unexpected URL in test 17: ${s}`);
+  };
+
+  // 17a. Failing KV.get while KV.put succeeds -> 0 eth_getLogs, cursor preserved at '1000', heartbeatOk=false!
+  const rReadFail = await runWatchtowerCycle(
+    {
+      ...mainnetBaseEnv,
+      WATCHTOWER_KV: {
+        get: async () => { throw new Error('KV transient read outage'); },
+        put: async (k, v) => { kvStore17.set(k, v); },
+      },
+    },
+    fetch17
+  );
+  assert.strictEqual(logCalls.length, 0, 'Must NOT run fallback eth_getLogs scan when KV.get throws');
+  assert.strictEqual(kvStore17.get(cursorKey), '1000', 'Durable KV cursor MUST remain 1000 (never overwritten to 10000!)');
+  assert.strictEqual(rReadFail.heartbeatOk, false, 'Must suppress heartbeat on KV read failure');
+  assert.ok(rReadFail.alerts.some((a) => a.type === 'kv_read_error'), 'Must emit dedicated kv_read_error alert');
+
+  // 17b. Once KV recovers, catch-up resumes strictly from 1001..5000 (gap-free!)
+  const rRecovered = await runWatchtowerCycle(
+    {
+      ...mainnetBaseEnv,
+      WATCHTOWER_KV: { get: async (k) => kvStore17.get(k) ?? null, put: async (k, v) => { kvStore17.set(k, v); } },
+    },
+    fetch17
+  );
+  assert.strictEqual(logCalls[0][0], 1001, 'After KV recovery, scan MUST resume strictly from 1001');
+  assert.strictEqual(kvStore17.get(cursorKey), '5000');
+  assert.strictEqual(rRecovered.catchingUp, true);
+  assert.strictEqual(rRecovered.heartbeatOk, false);
+  console.log('  [PASS] 17. rc-14 (Astra RC13-M-01): KV read outage refuses fallback scan, preserves cursor, suppresses heartbeat & recovers gap-free');
+}
+
+// 18. rc-14 (Astra RC13-M-01): KV write failure, corrupt cursor, ahead-of-tip cursor, and missing Mainnet KV/deployBlock all fail closed!
+{
+  const cursorKey = `last_verified_block:mainnet:${vaultAddr.toLowerCase()}`;
+  const fetch18 = async (u, o = {}) => {
+    const s = String(u);
+    if (s.includes('/api/clob/health')) return { ok: true, status: 200, json: async () => ({ ok: true, network: 'mainnet' }) };
+    if (s.includes('api.telegram.org')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    if (s.includes('hc-ping.com')) return { ok: true, status: 200 };
+    if (s.includes('/account/')) return { ok: true, status: 200, json: async () => ({ account: { mosaics: [] } }) };
+    if (s.includes('/mosaic/')) return { ok: true, status: 200, json: async () => ({ mosaic: { supply: [0, 0] } }) };
+    const body = JSON.parse(o.body);
+    if (body.method === 'eth_chainId') return { ok: true, status: 200, json: async () => ({ result: '0x38' }) };
+    if (body.method === 'eth_blockNumber') return { ok: true, status: 200, json: async () => ({ result: '0x' + (10000).toString(16) }) };
+    if (body.method === 'eth_getBalance') return { ok: true, status: 200, json: async () => ({ result: '0x0' }) };
+    if (body.method === 'eth_call') return { ok: true, status: 200, json: async () => ({ result: '0x' + '0'.repeat(64) }) };
+    if (body.method === 'eth_getLogs') return { ok: true, status: 200, json: async () => ({ result: [] }) };
+    throw new Error(`Unexpected: ${s}`);
+  };
+
+  // 18a. Missing WATCHTOWER_KV on Mainnet -> WATCHTOWER_CONFIG_INCOMPLETE
+  const rNoKv = await runWatchtowerCycle({ ...mainnetBaseEnv, WATCHTOWER_KV: null }, fetch18);
+  assert.strictEqual(rNoKv.ok, false);
+  assert.strictEqual(rNoKv.heartbeatOk, false);
+  assert.ok(rNoKv.missingBindings.some((b) => b.includes('WATCHTOWER_KV')));
+
+  // 18b. Missing BSC_VAULT_DEPLOY_BLOCK on Mainnet -> WATCHTOWER_CONFIG_INCOMPLETE
+  const rNoDeploy = await runWatchtowerCycle({ ...mainnetBaseEnv, BSC_VAULT_DEPLOY_BLOCK: '' }, fetch18);
+  assert.strictEqual(rNoDeploy.ok, false);
+  assert.strictEqual(rNoDeploy.heartbeatOk, false);
+  assert.ok(rNoDeploy.missingBindings.some((b) => b.includes('BSC_VAULT_DEPLOY_BLOCK')));
+
+  // 18c. Corrupt non-integer KV cursor -> kv_corrupt_cursor, cursor untouched, heartbeatOk=false
+  const corruptKv = makeMemoryKv({ [cursorKey]: 'corrupt-value' });
+  const rCorrupt = await runWatchtowerCycle({ ...mainnetBaseEnv, WATCHTOWER_KV: corruptKv }, fetch18);
+  assert.strictEqual(rCorrupt.heartbeatOk, false);
+  assert.ok(rCorrupt.alerts.some((a) => a.type === 'kv_corrupt_cursor'));
+  assert.strictEqual(corruptKv.store.get(cursorKey), 'corrupt-value');
+
+  // 18d. Ahead-of-tip cursor (20000 > 10000) -> cursor_ahead_of_tip, cursor untouched, heartbeatOk=false
+  const aheadKv = makeMemoryKv({ [cursorKey]: '20000' });
+  const rAhead = await runWatchtowerCycle({ ...mainnetBaseEnv, WATCHTOWER_KV: aheadKv }, fetch18);
+  assert.strictEqual(rAhead.heartbeatOk, false);
+  assert.ok(rAhead.alerts.some((a) => a.type === 'cursor_ahead_of_tip'));
+  assert.strictEqual(aheadKv.store.get(cursorKey), '20000');
+
+  // 18e. KV.put throws -> kv_write_error, heartbeatOk=false
+  const rWriteFail = await runWatchtowerCycle(
+    {
+      ...mainnetBaseEnv,
+      WATCHTOWER_KV: {
+        get: async () => '9990',
+        put: async () => { throw new Error('KV write quota exceeded'); },
+      },
+    },
+    fetch18
+  );
+  assert.strictEqual(rWriteFail.heartbeatOk, false, 'KV write failure MUST suppress dead-man-switch heartbeat');
+  assert.ok(rWriteFail.alerts.some((a) => a.type === 'kv_write_error'));
+
+  // 18f. Fresh Mainnet KV seeds strictly from BSC_VAULT_DEPLOY_BLOCK (2000 -> 5999, NOT 5200..10000!)
+  const freshKv = makeMemoryKv();
+  const seedRanges = [];
+  const rSeed = await runWatchtowerCycle(
+    { ...mainnetBaseEnv, BSC_VAULT_DEPLOY_BLOCK: '2000', WATCHTOWER_KV: freshKv },
+    async (u, o = {}) => {
+      if (String(u).includes('bsc-rpc.test')) {
+        const body = JSON.parse(o.body);
+        if (body.method === 'eth_getLogs' && String(body.params[0].address).toLowerCase() === vaultAddr.toLowerCase()) {
+          seedRanges.push([Number(BigInt(body.params[0].fromBlock)), Number(BigInt(body.params[0].toBlock))]);
+        }
+      }
+      return fetch18(u, o);
+    }
+  );
+  assert.strictEqual(seedRanges[0][0], 2000, 'Fresh Mainnet KV must seed strictly from BSC_VAULT_DEPLOY_BLOCK (2000)');
+  assert.strictEqual(freshKv.store.get(cursorKey), '5999');
+  assert.strictEqual(rSeed.catchingUp, true);
+  assert.strictEqual(rSeed.heartbeatOk, false);
+  console.log('  [PASS] 18. rc-14 (Astra RC13-M-01): Missing KV/deployBlock, corrupt/ahead cursors, KV.put failure & deploy-block seeding all verified');
+}
+
+// 19. rc-14 (Astra RC13-L-01): Same hostname on different ports MUST NOT count as 2 independent Sirius endpoints!
+{
+  const dummyTgFetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  const rSameHostDiffPort = await runWatchtowerCycle(
+    {
+      ...mainnetBaseEnv,
+      WATCHTOWER_KV: makeMemoryKv(),
+      SIRIUS_RPC_URLS: 'https://same.sirius.test:3000,https://same.sirius.test:3001,https://same.sirius.test./',
+    },
+    dummyTgFetch
+  );
+  assert.strictEqual(rSameHostDiffPort.ok, false, 'Same hostname across ports must fail Mainnet >=2 distinct hostnames check');
+  assert.strictEqual(rSameHostDiffPort.heartbeatOk, false);
+  assert.ok(rSameHostDiffPort.missingBindings.some((b) => b.includes('SIRIUS_RPC_URLS')));
+  console.log('  [PASS] 19. rc-14 (Astra RC13-L-01): Same-hostname different-port URLs collapse to 1 endpoint and fail Mainnet quorum check\n');
 }
