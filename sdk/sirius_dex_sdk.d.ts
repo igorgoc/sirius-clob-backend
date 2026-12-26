@@ -4,6 +4,8 @@ export type SiriusNetworkName = 'testnet2' | 'mainnet';
 export type SiriusPair = 'xpx_usdt' | 'xpx_bnb' | 'bnb_usdt';
 export type OrderSide = 'buy' | 'sell' | 'BUY' | 'SELL';
 export type OrderType = 'LIMIT' | 'MARKET' | 'POST_ONLY' | 'IOC';
+export type DecimalInput = string | number;
+export type AtomicInput = string | number | bigint;
 
 export interface SiriusDexClientOptions {
   apiBase: string;
@@ -11,6 +13,8 @@ export interface SiriusDexClientOptions {
   usdtMosaicId?: string;
   bnbMosaicId?: string;
   feeCollectorAddresses?: string[];
+  siriusNodeUrls?: string[];
+  allowInsecureLocalhost?: boolean;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }
@@ -47,10 +51,21 @@ export interface TradeBounds {
   pair: SiriusPair;
   side: 'BUY' | 'SELL';
   orderType?: OrderType;
-  limitPrice: number;
-  requestedBaseAtomic: string | number | bigint;
+  /** Exact positive decimal string (recommended) or finite positive number */
+  limitPrice: DecimalInput;
+  requestedBaseAtomic: AtomicInput;
   allowReplace?: boolean;
-  expectedDurationBlocks?: number | string | null;
+  expectedDurationBlocks?: number | string | bigint | null;
+  /** Caller-approved explicit maximum UI fee in atomic XPX (defaults to 0n) */
+  maxUiFeeAtomic?: AtomicInput;
+  /** Opt-in: permit up to 1 whole XPX rounding on UI fees for >= 5 XPX swept (still capped by maxUiFeeAtomic) */
+  allowWholeXpxUiFeeRounding?: boolean;
+  /** Opt-in: permit at most 1 atomic unit (10^-6) Catapult quantization slack on price check (default false = strict) */
+  allowOneAtomicUnitRounding?: boolean;
+  /** Optional hard maximum total quote spend in atomic units (BUY) */
+  maxTotalQuoteSpendAtomic?: AtomicInput | null;
+  /** Optional hard minimum total quote receive in atomic units (SELL) */
+  minTotalQuoteReceiveAtomic?: AtomicInput | null;
 }
 
 export interface CancelBounds {
@@ -61,27 +76,90 @@ export interface CancelBounds {
 
 export type SignBounds = TradeBounds | CancelBounds;
 
+export interface VerifiedPlanEconomics {
+  intent: 'TRADE' | 'CANCEL';
+  signedBaseAtomic: bigint;
+  signedQuoteAtomic: bigint;
+  sweepBaseAtomic: bigint;
+  addBaseAtomic: bigint;
+  maxFeeAtomic: bigint;
+  uiFeeAtomic: bigint;
+}
+
+export interface ConfirmationOptions {
+  pair?: SiriusPair | null;
+  siriusNodeUrls?: string[] | null;
+  minConfirmations?: number | null;
+  expectedSignerPublicKey?: string | null;
+  allowUnverifiedApiStatus?: boolean;
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+}
+
+export interface IndependentConfirmationResult {
+  status: 'CONFIRMED' | 'UNKNOWN';
+  verifiedOnChain: boolean;
+  trustModel: 'independent_sirius_nodes';
+  hash: string;
+  height?: number;
+  signer?: string;
+  confirmations: number;
+  agreeingNodes: number;
+  requiredNodes: number;
+  reason?: string;
+}
+
+export interface ApiReportedStatusResult {
+  status: 'API_REPORTED_CONFIRMED' | 'API_REPORTED_FAILED' | 'UNKNOWN';
+  trustModel: 'api_reported';
+  verifiedOnChain: false;
+  hash: string;
+  height?: number;
+  rawStatus?: string | null;
+  [key: string]: any;
+}
+
+export interface BroadcastAcceptanceResult {
+  ok: boolean;
+  accepted: true;
+  finalized: false;
+  hash: string;
+  node?: string;
+  [key: string]: any;
+}
+
 export interface MakeOrderParams {
   pair: 'xpx_usdt' | 'xpx_bnb';
   side: OrderSide;
-  baseAmount: number | string;
-  limitPrice: number | string;
-  durationBlocks?: number;
+  baseAmount: DecimalInput;
+  limitPrice: DecimalInput;
+  durationBlocks?: number | string | bigint;
   replaceExisting?: boolean;
+  allowOneAtomicUnitRounding?: boolean;
+  maxTotalQuoteSpendAtomic?: AtomicInput | null;
+  minTotalQuoteReceiveAtomic?: AtomicInput | null;
   confirmFatFinger?: boolean;
   waitForConfirm?: boolean;
+  confirmOptions?: ConfirmationOptions | null;
   directSiriusNodeUrl?: string | null;
 }
 
 export interface TakeOrderParams {
   pair: SiriusPair;
   side: OrderSide;
-  baseAmount: number | string;
+  baseAmount: DecimalInput;
   orderType?: 'MARKET' | 'LIMIT' | 'IOC';
-  limitPrice?: number | string;
+  /** Required independent caller worst-case price bound (max BUY / min SELL), even on MARKET orders */
+  limitPrice: DecimalInput;
   maxSlippagePct?: number;
+  maxUiFeeAtomic?: AtomicInput;
+  allowWholeXpxUiFeeRounding?: boolean;
+  allowOneAtomicUnitRounding?: boolean;
+  maxTotalQuoteSpendAtomic?: AtomicInput | null;
+  minTotalQuoteReceiveAtomic?: AtomicInput | null;
   confirmFatFinger?: boolean;
   waitForConfirm?: boolean;
+  confirmOptions?: ConfirmationOptions | null;
   directSiriusNodeUrl?: string | null;
 }
 
@@ -89,25 +167,36 @@ export interface PlaceOrderParams {
   pair: SiriusPair;
   side: OrderSide;
   orderType?: OrderType;
-  baseAmount: number | string;
-  limitPrice?: number | string;
+  baseAmount: DecimalInput;
+  /** Required independent caller worst-case price bound (max BUY / min SELL) */
+  limitPrice: DecimalInput;
   maxSlippagePct?: number;
-  durationBlocks?: number;
+  durationBlocks?: number | string | bigint;
   replaceExisting?: boolean;
+  maxUiFeeAtomic?: AtomicInput;
+  allowWholeXpxUiFeeRounding?: boolean;
+  allowOneAtomicUnitRounding?: boolean;
+  maxTotalQuoteSpendAtomic?: AtomicInput | null;
+  minTotalQuoteReceiveAtomic?: AtomicInput | null;
   confirmFatFinger?: boolean;
   waitForConfirm?: boolean;
+  confirmOptions?: ConfirmationOptions | null;
   directSiriusNodeUrl?: string | null;
 }
 
 export interface ReplaceOrderParams {
   pair: 'xpx_usdt' | 'xpx_bnb';
   side: OrderSide;
-  baseAmount: number | string;
-  limitPrice: number | string;
-  durationBlocks?: number;
+  baseAmount: DecimalInput;
+  limitPrice: DecimalInput;
+  durationBlocks?: number | string | bigint;
   orderType?: 'POST_ONLY' | 'LIMIT';
+  allowOneAtomicUnitRounding?: boolean;
+  maxTotalQuoteSpendAtomic?: AtomicInput | null;
+  minTotalQuoteReceiveAtomic?: AtomicInput | null;
   confirmFatFinger?: boolean;
   waitForConfirm?: boolean;
+  confirmOptions?: ConfirmationOptions | null;
   directSiriusNodeUrl?: string | null;
 }
 
@@ -115,6 +204,7 @@ export interface CancelOrderParams {
   pair: 'xpx_usdt' | 'xpx_bnb';
   side: OrderSide;
   waitForConfirm?: boolean;
+  confirmOptions?: ConfirmationOptions | null;
   directSiriusNodeUrl?: string | null;
 }
 
@@ -123,20 +213,28 @@ export interface OrderExecutionResult {
   plan?: any;
   signedTx: SignedTransaction;
   hash: string;
-  broadcast: any;
-  confirmation: any | null;
+  broadcast: BroadcastAcceptanceResult;
+  confirmation: IndependentConfirmationResult | ApiReportedStatusResult | null;
 }
 
 export declare const MAX_OFFER_DURATION_BLOCKS: bigint;
 export declare const CLIENT_MAX_TX_FEE_ATOMIC: bigint;
 export declare const CLIENT_MAX_UI_FEE_ATOMIC: bigint;
+export declare const MIN_UI_FEE_SWEEP_XPX_ATOMIC: bigint;
+
+export declare function parsePositiveDecimalToRational(
+  value: DecimalInput,
+  label?: string
+): { num: bigint; den: bigint; raw: string };
+
+export declare function toAtomicFloor(amount: DecimalInput, decimals?: number): bigint;
 
 export declare function verifyTxPlanBounds(
   txPlan: L1TxPlan,
   bounds: SignBounds,
   netCfg: any,
   signerPublicKey?: string
-): void;
+): VerifiedPlanEconomics;
 
 export declare function signTxPlan(
   signer: Account,
@@ -158,21 +256,39 @@ export declare class SiriusDexClient {
   getTrades(pair?: SiriusPair, opts?: { limit?: number }): Promise<any>;
   getCandles(pair?: SiriusPair, opts?: { interval?: string; limit?: number }): Promise<any>;
   getOffers(account: string, pair?: SiriusPair | null): Promise<any>;
-  getOnchainBalance(account: string): Promise<any>;
+  getOnchainBalance(addressOrPublicKey: string): Promise<any>;
   getChainTiming(): Promise<any>;
-  getTxStatus(hash: string, pair?: SiriusPair | null): Promise<any>;
-  getVerifiedOracle(pair?: SiriusPair, opts?: { side?: OrderSide; limitPrice?: number }): Promise<any>;
+  getTxStatus(hash: string, pair?: SiriusPair | null): Promise<ApiReportedStatusResult>;
+  getVerifiedOracle(pair?: SiriusPair, opts?: { side?: OrderSide; limitPrice?: DecimalInput }): Promise<any>;
   getBridgeInfo(): Promise<any>;
-  waitForConfirmation(hash: string, opts?: { pair?: SiriusPair | null; timeoutMs?: number; pollIntervalMs?: number }): Promise<any>;
+
+  verifyConfirmationOnSiriusNodes(
+    hash: string,
+    opts?: {
+      siriusNodeUrls?: string[] | null;
+      minConfirmations?: number | null;
+      expectedSignerPublicKey?: string | null;
+    }
+  ): Promise<IndependentConfirmationResult>;
+
+  waitForApiReportedStatus(
+    hash: string,
+    opts?: { pair?: SiriusPair | null; timeoutMs?: number; pollIntervalMs?: number }
+  ): Promise<ApiReportedStatusResult>;
+
+  waitForConfirmation(
+    hash: string,
+    opts?: ConfirmationOptions
+  ): Promise<IndependentConfirmationResult | ApiReportedStatusResult>;
 
   quoteOrder(params: Record<string, any>): Promise<any>;
   buildReplacePlan(params: Record<string, any>): Promise<any>;
   buildCancelPlan(params: { account: string; pair?: SiriusPair; side: OrderSide }): Promise<any>;
 
-  verifyPlan(txPlan: L1TxPlan, bounds: SignBounds, signerPublicKey?: string): void;
+  verifyPlan(txPlan: L1TxPlan, bounds: SignBounds, signerPublicKey?: string): VerifiedPlanEconomics;
   signPlan(signer: Account, txPlan: L1TxPlan, bounds: SignBounds): SignedTransaction;
-  announce(signedTx: SignedTransaction, pair?: SiriusPair): Promise<any>;
-  announceDirectToSiriusNode(siriusNodeUrl: string, signedTx: SignedTransaction): Promise<any>;
+  announce(signedTx: SignedTransaction, pair?: SiriusPair): Promise<BroadcastAcceptanceResult>;
+  announceDirectToSiriusNode(siriusNodeUrl: string, signedTx: SignedTransaction): Promise<BroadcastAcceptanceResult>;
 
   makeOrder(signer: Account, params: MakeOrderParams): Promise<OrderExecutionResult>;
   takeOrder(signer: Account, params: TakeOrderParams): Promise<OrderExecutionResult>;

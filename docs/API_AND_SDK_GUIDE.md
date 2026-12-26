@@ -80,22 +80,28 @@ Files included in this repository:
 ```js
 const { SiriusDexClient } = require('./sdk/sirius_dex_sdk');
 
-// 1. Testnet 2 (default mosaic IDs built in)
+// 1. Testnet 2 (default mosaic IDs built in; pass trusted siriusNodeUrls for independent confirmation)
 const client = new SiriusDexClient({
   apiBase: 'https://sirius-server.tail4843ae.ts.net',
   network: 'testnet2',
+  siriusNodeUrls: ['https://api-2.testnet2.xpxsirius.io'],
 });
 
-// 2. Mainnet (explicitly pin canonical bridged USDT/BNB mosaic IDs — fail-closed!)
+// 2. Mainnet (HTTPS required; pin canonical bridged USDT/BNB mosaics + >=2 distinct Sirius nodes!)
 // const client = new SiriusDexClient({
 //   apiBase: 'https://your-mainnet-dex-host',
 //   network: 'mainnet',
 //   usdtMosaicId: '<16-HEX-MAINNET-USDT-MOSAIC-ID>',
 //   bnbMosaicId: '<16-HEX-MAINNET-BNB-MOSAIC-ID>',
 //   feeCollectorAddresses: ['<40-CHAR-X-FEE-COLLECTOR-IF-ENABLED>'],
+//   siriusNodeUrls: [
+//     'https://arcturus.xpxsirius.io',
+//     'https://sirius-node-2.example.com',
+//   ],
 // });
 
-// Private key stays strictly in your local process — NEVER sent over the network
+// Private key stays strictly in your local process — NEVER sent over the network.
+// For production integrations, load keys from an HSM or encrypted keystore (not shell history).
 const signer = SiriusDexClient.accountFromPrivateKey(
   process.env.SIRIUS_TRADER_PRIVATE_KEY,
   'testnet2'
@@ -114,39 +120,43 @@ const balances = await client.getOnchainBalance(signer.publicKey);
 const made = await client.makeOrder(signer, {
   pair: 'xpx_usdt',
   side: 'buy',
-  baseAmount: 1000,         // 1,000 XPX
-  limitPrice: 0.00025,      // 0.00025 USDT per XPX
+  baseAmount: '1000',       // exact decimal string recommended (1,000 XPX)
+  limitPrice: '0.00025',    // exact decimal string (0.00025 USDT per XPX)
   durationBlocks: 57600,    // max ~10 days (bounded [1, 57600])
   replaceExisting: true,    // atomically replaces existing BUY offer if present
-  waitForConfirm: true,     // optional: poll /tx-status until confirmed on Sirius L1
+  waitForConfirm: true,     // verifies on siriusNodeUrls (or API-reported if omitted on testnet2)
 });
-console.log('Made tx:', made.hash, 'confirmed height:', made.confirmation?.height);
+console.log('Made tx:', made.hash, 'verifiedOnChain:', made.confirmation?.verifiedOnChain, 'height:', made.confirmation?.height);
 
 // 2. REPLACE — Atomic 1-block cancel+repost ([RemoveExchangeOffer, AddExchangeOffer])
 const replaced = await client.replaceOrder(signer, {
   pair: 'xpx_usdt',
   side: 'buy',
-  baseAmount: 1500,
-  limitPrice: 0.00026,
+  baseAmount: '1500',
+  limitPrice: '0.00026',
   durationBlocks: 57600,
 });
 
 // 3. TAKE (1-Hop) — Sweep resting liquidity (MARKET, LIMIT, or IOC)
+//    NOTE: Caller MUST ALWAYS pass an explicit independent worst-case `limitPrice`
+//    (maximum acceptable price for BUY / minimum acceptable price for SELL), even for MARKET!
 const taken1Hop = await client.takeOrder(signer, {
   pair: 'xpx_usdt',
   side: 'buy',
-  baseAmount: 500,
-  orderType: 'LIMIT',       // or 'MARKET' / 'IOC'
-  limitPrice: 0.00030,
+  baseAmount: '500',
+  orderType: 'MARKET',      // or 'LIMIT' / 'IOC'
+  limitPrice: '0.00030',    // hard independent caller ceiling — NEVER derived from server quote!
   maxSlippagePct: 2,
+  maxUiFeeAtomic: 0n,       // explicit UI fee authorization (defaults to 0n)
 });
 
 // 4. TAKE (2-Hop Atomic BNB/USDT) — USDT -> XPX -> BNB in 1 signature & 1 block!
 const taken2Hop = await client.takeOrder(signer, {
   pair: 'bnb_usdt',
   side: 'buy',              // BUY 0.05 BNB paying USDT
-  baseAmount: 0.05,
+  baseAmount: '0.05',
   orderType: 'MARKET',
+  limitPrice: '650.00',     // hard independent caller max USDT per 1 BNB
   maxSlippagePct: 2,
 });
 
@@ -160,10 +170,19 @@ const cancelled = await client.cancelOrder(signer, {
 const direct = await client.makeOrder(signer, {
   pair: 'xpx_usdt',
   side: 'sell',
-  baseAmount: 500,
-  limitPrice: 0.00040,
+  baseAmount: '500',
+  limitPrice: '0.00040',
   directSiriusNodeUrl: 'https://api-2.testnet2.xpxsirius.io',
 });
+
+// 7. INDEPENDENT MULTI-NODE CONFIRMATION CHECK (Mainnet requires >=2 distinct nodes & >=2 confs)
+const confirmed = await client.verifyConfirmationOnSiriusNodes(direct.hash, {
+  siriusNodeUrls: ['https://api-2.testnet2.xpxsirius.io'],
+  expectedSignerPublicKey: signer.publicKey,
+  minConfirmations: 1,
+});
+// confirmed.status === 'CONFIRMED' && confirmed.verifiedOnChain === true
+// (returns status: 'UNKNOWN', verifiedOnChain: false if incomplete or nodes disagree)
 ```
 
 ### Low-Level Step-by-Step Control (Custom Custody / Hardware / HSM / Air-Gapped Signers)
@@ -202,14 +221,18 @@ await client.announce(signedTx, 'xpx_usdt');
 ### Running the Included Example CLI
 
 ```bash
-# Safe dry-run (inspects live depth + verifies & signs locally with an ephemeral key; NO broadcast):
-node sdk/example_make_take.js --action=make --pair=xpx_usdt --side=buy --amount=100 --price=0.00025
+# 1. Inspect live book (read-only, zero signing):
+node sdk/example_make_take.js --action=inspect --pair=xpx_usdt
 
-# Live broadcast with your own key (only when --broadcast is explicitly passed):
+# 2. Dry-run with explicit caller-approved --amount and --price (queries API, verifies & signs locally, NO broadcast):
+node sdk/example_make_take.js --action=make --pair=xpx_usdt --side=buy --amount=100 --price=0.00015
+
+# 3. Live broadcast with explicit --amount, --price, --broadcast, and independent node confirmation:
 SIRIUS_TRADER_PRIVATE_KEY=<64-hex> \
-node sdk/example_make_take.js --action=make --pair=xpx_usdt --side=buy --amount=100 --price=0.00025 --broadcast --wait
+node sdk/example_make_take.js --action=make --pair=xpx_usdt --side=buy --amount=100 --price=0.00015 \
+  --broadcast --wait --sirius-nodes=https://api-2.testnet2.xpxsirius.io
 
-# Run offline SDK unit tests (zero live network calls):
+# 4. Run offline SDK unit & binary-serialization tests (zero live network calls):
 node --test sdk/test_sdk.js
 ```
 
@@ -422,13 +445,19 @@ Every data frame includes a monotonic `seq` integer and `timestamp` (epoch ms):
 Because `POST /api/l1-exchange/quote`, `/replace-plan`, and `/cancel-plan` return **unsigned** descriptors, the DEX server is treated as **untrusted** for signing. Both the web wallet and `sdk/sirius_dex_sdk.js` enforce the same hard local invariants inside `verifyTxPlanBounds(...)` before signing a single byte:
 
 1. **Canonical Network & Generation Hash Pinning:** Rejects any `txPlan` whose `networkType` or `generationHash` does not match the locally pinned Sirius network (`testnet2 = 168`, `mainnet = 184`).
-2. **Mosaic Allowlist & Mainnet Isolation:** Rejects unexpected mosaic IDs and refuses any Testnet/placeholder mosaic ID on Mainnet.
-3. **Exact BigInt Rational Price Verification:** Checks every sweep leg and resting offer against your explicit `limitPrice` using exact `BigInt` cross-multiplication — zero floating-point drift and zero hidden worse-price slack. *(Zero-trust tip: on `MARKET` orders, pass an explicit worst-case `limitPrice` rather than relying on `quote.summary` from an untrusted API host.)*
-4. **Strict Base Quantity Ceiling:** Total signed base quantity (swept + resting) can never exceed `requestedBaseAtomic`.
-5. **Bounded Resting Duration:** Every `ADD_EXCHANGE_OFFER` duration must be a canonical positive integer in `[1, 57600]` blocks (and must match `expectedDurationBlocks` when supplied).
-6. **Hard Network Fee & UI Fee Caps:** Refuses outer `maxFeeAtomic > 2 XPX` (`2,000,000` atomic), refuses non-XPX or unpinned `TRANSFER_UI_FEE` recipients, forbids `TRANSFER_UI_FEE` on non-sweeping/`POST_ONLY` maker orders and `CANCEL` plans, and enforces the `<= 1%` proportional + `<= 10 XPX` hard cap.
-7. **Self-Trade Refusal:** Rejects any `EXCHANGE_OFFER` leg whose `ownerPublicKey` matches the signer's own public key.
-8. **Descriptor Allowlist:** Only permits `EXCHANGE_OFFER`, `ADD_EXCHANGE_OFFER`, `REMOVE_EXCHANGE_OFFER`, and pinned `TRANSFER_UI_FEE` — never arbitrary transfers, multisig modifications, or account-link transactions.
+2. **Independent Caller Price Authorization (`RC16-SDK-H-01`):** Every order workflow (`makeOrder`, `takeOrder`, `placeOrder`, `replaceOrder`) — **including `MARKET` orders** — requires an explicit, valid caller-approved worst-case `limitPrice` **before** calling `/quote`. The SDK never silently substitutes server quote fields as the signing bound.
+3. **Mosaic Allowlist & Mainnet Isolation:** Rejects unexpected mosaic IDs and refuses any Testnet/placeholder mosaic ID on Mainnet. Mainnet mosaic IDs and fee collectors must be independently obtained and pinned in client config.
+4. **Exact Arbitrary-Precision BigInt Rational Verification (`RC16-SDK-M-02`):** Canonical decimal strings (`"0.00025"`) are parsed directly into exact `BigInt` rationals without passing through JavaScript `Number`. By default, **strict zero-slack integer comparisons** (`quote * den <= base * num` for BUY, `>=` for SELL) are enforced on every leg. If your strategy intentionally permits Catapult's `<= 1` atomic unit (`10^-6`) integer quantization tolerance, opt in explicitly with `allowOneAtomicUnitRounding: true`.
+5. **Strict Base Quantity & Cash-Flow Ceilings:** Total signed base quantity (swept + resting) can never exceed `requestedBaseAtomic` (validated in `[1, MAX_UINT64]`). Callers can also supply optional `maxTotalQuoteSpendAtomic` (BUY) or `minTotalQuoteReceiveAtomic` (SELL) hard cash-flow limits.
+6. **Bounded Resting Duration & Strict Order-Type Allowlist:** Only `LIMIT`, `MARKET`, `POST_ONLY`, and `IOC` are accepted. Every `ADD_EXCHANGE_OFFER` duration must be a canonical positive integer in `[1, 57600]` blocks (matching `expectedDurationBlocks` when supplied).
+7. **Hard Network Fee & Actual-Swept UI Fee Caps:** Refuses outer `maxFeeAtomic > 2 XPX` (`2,000,000` atomic), refuses non-XPX or unpinned `TRANSFER_UI_FEE` recipients, forbids `TRANSFER_UI_FEE` on `CANCEL`, `POST_ONLY`, or `< 5 XPX` swept plans, defaults caller `maxUiFeeAtomic` to **`0n`** (zero unapproved fees), and enforces `<= 1%` of **actual swept base** (never requested order size!).
+8. **Self-Trade Refusal & Descriptor Allowlist:** Rejects any `EXCHANGE_OFFER` leg whose `ownerPublicKey` matches the signer's own public key. Only permits `EXCHANGE_OFFER`, `ADD_EXCHANGE_OFFER`, `REMOVE_EXCHANGE_OFFER`, and pinned `TRANSFER_UI_FEE`.
+9. **Confirmation Trust Model & Idempotency (`RC16-SDK-M-03`):**
+   - `announce()` and `announceDirectToSiriusNode()` return `{ accepted: true, finalized: false, hash }` — HTTP 200 acceptance is **never** on-chain finality.
+   - Use the locally computed `signedTx.hash` as your deterministic idempotency & correlation key across retries; re-submitting the identical signed payload is safe on Catapult L1 (same hash deduplicates until deadline expiry). Never sign a second transaction with a new deadline before verifying whether the first hash confirmed or expired.
+   - `getTxStatus()` and `waitForApiReportedStatus()` are explicitly labeled `{ trustModel: 'api_reported', verifiedOnChain: false }`.
+   - For accounting/production finality (mandatory by default on Mainnet), pass `>= 2` distinct trusted `siriusNodeUrls` to `verifyConfirmationOnSiriusNodes()` / `waitForConfirmation()`: the SDK verifies `/block/1` `generationHash`, `/transactions/confirmed/{hash}`, exact hash, network byte, signer, inclusion height, and `>= minConfirmations` cross-node consensus — returning `status: 'UNKNOWN'` if any check is incomplete.
+10. **Transport Hardening:** On Mainnet, `SiriusDexClient` enforces `https://` for `apiBase` and every `siriusNodeUrl` (unless `allowInsecureLocalhost: true` is explicitly set for local loopback dev/SSH tunnels) and sets `redirect: 'error'` on all HTTP requests.
 
 ---
 

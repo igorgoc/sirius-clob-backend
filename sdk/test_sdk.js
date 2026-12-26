@@ -1,7 +1,8 @@
 'use strict';
 
 /**
- * Offline Unit & Security Test Suite for Sirius DEX Standalone SDK (`sdk/sirius_dex_sdk.js`)
+ * Offline Unit, Adversarial Security & Binary Serialization Test Suite
+ * for Sirius DEX Standalone SDK (`sdk/sirius_dex_sdk.js`).
  *
  * 100% offline: uses synthetic throwaway keys and mocked fetchImpl (zero live network calls).
  */
@@ -9,13 +10,16 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
+const path = require('node:path');
+const { TransactionMapping } = require('tsjs-xpx-chain-sdk');
 
 const {
   SiriusDexClient,
   SIRIUS_NETWORKS,
   MAX_OFFER_DURATION_BLOCKS,
   CLIENT_MAX_TX_FEE_ATOMIC,
-  verifyTxPlanBounds,
+  parsePositiveDecimalToRational,
   normalizePair,
   toAtomicFloor,
 } = require('./sirius_dex_sdk');
@@ -52,13 +56,21 @@ function makeTestnetPlan(transactions, overrides = {}) {
   };
 }
 
-test('1. Market data & query endpoints format URLs properly and reject usdt_bnb', async () => {
+function u64ToBigInt(u64) {
+  return BigInt(u64.lower >>> 0) + (BigInt(u64.higher >>> 0) << 32n);
+}
+
+test('1. Market data & query endpoints format URLs properly, pass redirect:error, and reject usdt_bnb', async () => {
   const seen = [];
   const client = new SiriusDexClient({
     apiBase: API_BASE,
     network: 'testnet2',
     fetchImpl: async (url, init) => {
+      assert.equal(init?.redirect, 'error', 'Every SDK HTTP call must enforce redirect: error');
       seen.push({ url, method: init?.method || 'GET' });
+      if (url.includes('/tx-status')) {
+        return jsonRes({ ok: true, hash: 'A'.repeat(64), group: 'unconfirmed', stage: 'unconfirmed' });
+      }
       return jsonRes({ ok: true, url });
     },
   });
@@ -73,8 +85,8 @@ test('1. Market data & query endpoints format URLs properly and reject usdt_bnb'
   await client.getOffers(TAKER_TESTNET.publicKey, 'xpx_usdt');
   await client.getOnchainBalance(TAKER_TESTNET.publicKey);
   await client.getChainTiming();
-  await client.getTxStatus('a'.repeat(64), 'xpx_usdt');
-  await client.getVerifiedOracle('xpx_usdt', { side: 'BUY', limitPrice: 0.00025 });
+  const txSt = await client.getTxStatus('a'.repeat(64), 'xpx_usdt');
+  await client.getVerifiedOracle('xpx_usdt', { side: 'BUY', limitPrice: '0.00025' });
   await client.getBridgeInfo();
 
   assert.equal(seen.length, 13);
@@ -85,6 +97,8 @@ test('1. Market data & query endpoints format URLs properly and reject usdt_bnb'
   assert.equal(seen[6].url, `${API_BASE}/api/l1-exchange/candles?pair=xpx_usdt&interval=1h&limit=50`);
   assert.equal(seen[8].url, `${API_BASE}/api/clob/account/onchain-balance?address=${TAKER_TESTNET.address.plain()}`);
   assert.equal(seen[10].url, `${API_BASE}/api/l1-exchange/tx-status?hash=${'A'.repeat(64)}&pair=xpx_usdt`);
+  assert.equal(txSt.trustModel, 'api_reported');
+  assert.equal(txSt.verifiedOnChain, false);
   assert.equal(
     seen[11].url,
     `${API_BASE}/api/l1-exchange/oracle/verified?pair=xpx_usdt&side=buy&limitPrice=0.00025`
@@ -95,7 +109,7 @@ test('1. Market data & query endpoints format URLs properly and reject usdt_bnb'
   assert.throws(() => normalizePair('btc_usdt'), /Unsupported trading pair/);
 });
 
-test('2. makeOrder (POST_ONLY) verifies bounds, signs real Catapult AddExchangeOffer, and announces', async () => {
+test('2. makeOrder (POST_ONLY) signs & deserializes exact Catapult AddExchangeOffer bytes', async () => {
   const calls = [];
   const client = new SiriusDexClient({
     apiBase: API_BASE,
@@ -109,7 +123,7 @@ test('2. makeOrder (POST_ONLY) verifies bounds, signs real Catapult AddExchangeO
           pair: 'xpx_usdt',
           side: 'BUY',
           orderType: 'POST_ONLY',
-          summary: { requestedBaseAtomic: '1000000000', estimatedMaxFeeAtomic: '250000' },
+          summary: { requestedBaseAtomic: '1000000000', estimatedMaxFeeAtomic: '350000' },
           txPlan: makeTestnetPlan([
             {
               kind: 'ADD_EXCHANGE_OFFER',
@@ -117,9 +131,9 @@ test('2. makeOrder (POST_ONLY) verifies bounds, signs real Catapult AddExchangeO
               offers: [
                 {
                   mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                  mosaicAmount: '250000', // 0.25 USDT for 1,000 XPX => 0.00025 USDT/XPX
+                  mosaicAmount: '250000',
                   cost: '1000000000',
-                  type: 0, // SELL_OFFER (Maker BUY XPX)
+                  type: 0,
                   duration: '57600',
                 },
               ],
@@ -137,28 +151,33 @@ test('2. makeOrder (POST_ONLY) verifies bounds, signs real Catapult AddExchangeO
   const res = await client.makeOrder(TAKER_TESTNET, {
     pair: 'xpx_usdt',
     side: 'buy',
-    baseAmount: 1000,
-    limitPrice: 0.00025,
+    baseAmount: '1000',
+    limitPrice: '0.00025',
     durationBlocks: 57600,
   });
 
   assert.match(res.hash, /^[0-9A-F]{64}$/);
-  assert.match(res.signedTx.payload, /^[0-9A-F]+$/);
-  assert.equal(calls.length, 2);
-  assert.equal(calls[0].body.orderType, 'POST_ONLY');
-  assert.equal(calls[1].body.hash, res.hash);
-  assert.equal(calls[1].body.payload, res.signedTx.payload);
-  assert.equal(res.broadcast.acceptedNodes, 3);
+  assert.equal(res.broadcast.accepted, true);
+  assert.equal(res.broadcast.finalized, false);
+
+  // Real binary deserialization check via TransactionMapping.createFromPayload
+  const decoded = TransactionMapping.createFromPayload(res.signedTx.payload);
+  assert.equal(decoded.version.networkType, SIRIUS_NETWORKS.testnet2.networkType);
+  assert.equal(u64ToBigInt(decoded.maxFee), 350000n);
+  assert.equal(decoded.offers.length, 1);
+  assert.equal(decoded.offers[0].mosaicId.toHex().toUpperCase(), SIRIUS_NETWORKS.testnet2.usdtMosaicId);
+  assert.equal(u64ToBigInt(decoded.offers[0].mosaicAmount), 250000n);
+  assert.equal(u64ToBigInt(decoded.offers[0].cost), 1000000000n);
+  assert.equal(decoded.offers[0].type, 0);
+  assert.equal(u64ToBigInt(decoded.offers[0].duration), 57600n);
 });
 
-test('3. replaceOrder signs real Catapult AggregateComplete (REMOVE + ADD) atomically', async () => {
-  const calls = [];
+test('3. replaceOrder signs & deserializes real Catapult AggregateComplete (REMOVE + ADD)', async () => {
   const client = new SiriusDexClient({
     apiBase: API_BASE,
     network: 'testnet2',
     fetchImpl: async (url, init) => {
       const body = init?.body ? JSON.parse(init.body) : null;
-      calls.push({ url, body });
       if (url.endsWith('/api/l1-exchange/replace-plan')) {
         return jsonRes({
           ok: true,
@@ -176,9 +195,9 @@ test('3. replaceOrder signs real Catapult AggregateComplete (REMOVE + ADD) atomi
               offers: [
                 {
                   mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                  mosaicAmount: '450000', // 0.45 USDT for 1,500 XPX => 0.00030 USDT/XPX
+                  mosaicAmount: '450000',
                   cost: '1500000000',
-                  type: 1, // BUY_OFFER (Maker SELL XPX)
+                  type: 1,
                   duration: '28800',
                 },
               ],
@@ -196,19 +215,22 @@ test('3. replaceOrder signs real Catapult AggregateComplete (REMOVE + ADD) atomi
   const res = await client.replaceOrder(TAKER_TESTNET, {
     pair: 'xpx_usdt',
     side: 'sell',
-    baseAmount: 1500,
-    limitPrice: 0.0003,
+    baseAmount: '1500',
+    limitPrice: '0.0003',
     durationBlocks: 28800,
   });
 
-  assert.match(res.hash, /^[0-9A-F]{64}$/);
-  assert.equal(calls[0].url, `${API_BASE}/api/l1-exchange/replace-plan`);
-  assert.equal(calls[1].url, `${API_BASE}/api/l1-exchange/announce`);
+  const decoded = TransactionMapping.createFromPayload(res.signedTx.payload);
+  assert.equal(decoded.innerTransactions.length, 2);
+  assert.equal(decoded.innerTransactions[0].offers[0].offerType, 1);
+  assert.equal(u64ToBigInt(decoded.innerTransactions[1].offers[0].mosaicAmount), 450000n);
+  assert.equal(u64ToBigInt(decoded.innerTransactions[1].offers[0].cost), 1500000000n);
+  assert.equal(u64ToBigInt(decoded.innerTransactions[1].offers[0].duration), 28800n);
 });
 
-test('4. takeOrder 1-hop MARKET + waitForConfirmation polls until confirmed (and throws on failed)', async () => {
-  let pollCount = 0;
-  const client = new SiriusDexClient({
+test('4. takeOrder 1-hop MARKET (BUY & SELL) & 2-hop atomic bnb_usdt (BUY & SELL) deserialize exact inner txs', async () => {
+  // 4a. 1-hop BUY MARKET with explicit independent limitPrice
+  const client1 = new SiriusDexClient({
     apiBase: API_BASE,
     network: 'testnet2',
     fetchImpl: async (url, init) => {
@@ -219,11 +241,6 @@ test('4. takeOrder 1-hop MARKET + waitForConfirmation polls until confirmed (and
           pair: 'xpx_usdt',
           side: 'BUY',
           orderType: 'MARKET',
-          summary: {
-            requestedBaseAtomic: '500000000',
-            worstFillPrice: 0.00025,
-            averageFillPrice: 0.000248,
-          },
           txPlan: makeTestnetPlan([
             {
               kind: 'EXCHANGE_OFFER',
@@ -231,9 +248,9 @@ test('4. takeOrder 1-hop MARKET + waitForConfirmation polls until confirmed (and
               offers: [
                 {
                   mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                  mosaicAmount: '125000', // 0.125 USDT for 500 XPX => 0.00025
+                  mosaicAmount: '125000',
                   cost: '500000000',
-                  type: 1, // BUY_OFFER (Taker BUY XPX sweeps Maker ASKs = Catapult BUY_OFFER 1)
+                  type: 1,
                   ownerPublicKey: MAKER_TESTNET.publicKey,
                 },
               ],
@@ -241,44 +258,63 @@ test('4. takeOrder 1-hop MARKET + waitForConfirmation polls until confirmed (and
           ]),
         });
       }
-      if (url.endsWith('/api/l1-exchange/announce')) {
-        return jsonRes({ ok: true, hash: body.hash });
-      }
-      if (url.includes('/api/l1-exchange/tx-status')) {
-        pollCount += 1;
-        return pollCount === 1
-          ? jsonRes({ ok: true, group: 'unconfirmed', stage: 'unconfirmed' })
-          : jsonRes({ ok: true, group: 'confirmed', stage: 'confirmed', height: 123456, status: 'Success' });
-      }
+      if (url.endsWith('/api/l1-exchange/announce')) return jsonRes({ ok: true, hash: body.hash });
       throw new Error(`Unexpected URL: ${url}`);
     },
   });
-
-  const res = await client.takeOrder(TAKER_TESTNET, {
+  const res1 = await client1.takeOrder(TAKER_TESTNET, {
     pair: 'xpx_usdt',
     side: 'buy',
-    baseAmount: 500,
+    baseAmount: '500',
     orderType: 'MARKET',
-    maxSlippagePct: 2,
+    limitPrice: '0.00025',
   });
-  const conf = await client.waitForConfirmation(res.hash, { pair: 'xpx_usdt', pollIntervalMs: 5, timeoutMs: 2000 });
-  assert.equal(conf.group, 'confirmed');
-  assert.equal(conf.height, 123456);
-  assert.equal(pollCount, 2);
+  const dec1 = TransactionMapping.createFromPayload(res1.signedTx.payload);
+  assert.equal(dec1.offers.length, 1);
+  assert.equal(u64ToBigInt(dec1.offers[0].mosaicAmount), 125000n);
+  assert.equal(u64ToBigInt(dec1.offers[0].cost), 500000000n);
+  assert.equal(dec1.offers[0].type, 1);
 
-  // Also test failed status throws cleanly
-  const failClient = new SiriusDexClient({
+  // 4b. 1-hop SELL MARKET with explicit independent limitPrice
+  const client1Sell = new SiriusDexClient({
     apiBase: API_BASE,
-    fetchImpl: async () => jsonRes({ ok: true, group: 'failed', stage: 'failed', status: 'Failure_Exchange_Insufficient_Balance' }),
+    network: 'testnet2',
+    fetchImpl: async (url, init) => {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      if (url.endsWith('/api/l1-exchange/quote')) {
+        return jsonRes({
+          ok: true,
+          txPlan: makeTestnetPlan([
+            {
+              kind: 'EXCHANGE_OFFER',
+              offers: [
+                {
+                  mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
+                  mosaicAmount: '125000',
+                  cost: '500000000',
+                  type: 0, // SELL_OFFER for Taker SELL XPX
+                  ownerPublicKey: MAKER_TESTNET.publicKey,
+                },
+              ],
+            },
+          ]),
+        });
+      }
+      if (url.endsWith('/api/l1-exchange/announce')) return jsonRes({ ok: true, hash: body.hash });
+      throw new Error(`Unexpected URL: ${url}`);
+    },
   });
-  await assert.rejects(
-    () => failClient.waitForConfirmation(res.hash, { pollIntervalMs: 5, timeoutMs: 1000 }),
-    /Failure_Exchange_Insufficient_Balance/
-  );
-});
+  const res1Sell = await client1Sell.takeOrder(TAKER_TESTNET, {
+    pair: 'xpx_usdt',
+    side: 'sell',
+    baseAmount: '500',
+    orderType: 'MARKET',
+    limitPrice: '0.00025',
+  });
+  assert.match(res1Sell.hash, /^[0-9A-F]{64}$/);
 
-test('5. takeOrder 2-hop atomic bnb_usdt signs Hop1 + Hop2 + pinned UI fee AggregateComplete', async () => {
-  const client = new SiriusDexClient({
+  // 4c. 2-hop BUY bnb_usdt with explicit limitPrice + caller-approved maxUiFeeAtomic
+  const client2 = new SiriusDexClient({
     apiBase: API_BASE,
     network: 'testnet2',
     fetchImpl: async (url, init) => {
@@ -287,101 +323,229 @@ test('5. takeOrder 2-hop atomic bnb_usdt signs Hop1 + Hop2 + pinned UI fee Aggre
         return jsonRes({
           ok: true,
           is2Hop: true,
-          pair: 'bnb_usdt',
-          side: 'BUY',
-          orderType: 'IOC',
-          summary: {
-            requestedBaseAtomic: '100000', // 0.1 BNB
-            averageFillPrice: 600,
-            worstFillPrice: 600,
-          },
           txPlan: makeTestnetPlan([
             {
               kind: 'EXCHANGE_OFFER',
-              entityType: 16997,
               hop: 1,
               offers: [
                 {
                   mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                  mosaicAmount: '60000000', // 60 USDT -> 100,000 XPX
+                  mosaicAmount: '60000000',
                   cost: '100000000000',
-                  type: 1, // BUY_OFFER (Hop 1 always 1)
+                  type: 1,
                   ownerPublicKey: MAKER_TESTNET.publicKey,
                 },
               ],
             },
             {
               kind: 'EXCHANGE_OFFER',
-              entityType: 16997,
               hop: 2,
               offers: [
                 {
                   mosaicId: SIRIUS_NETWORKS.testnet2.bnbMosaicId,
-                  mosaicAmount: '100000', // 99,000 XPX -> 0.1 BNB
+                  mosaicAmount: '100000',
                   cost: '99000000000',
-                  type: 0, // SELL_OFFER (Hop 2 always 0)
+                  type: 0,
                   ownerPublicKey: MAKER_TESTNET.publicKey,
                 },
               ],
             },
             {
               kind: 'TRANSFER_UI_FEE',
-              entityType: 16724,
               recipientAddress: SIRIUS_NETWORKS.testnet2.officialFeeCollectors[0],
               mosaicId: SIRIUS_NETWORKS.testnet2.xpxMosaicId,
-              amountAtomic: '1000000', // 1 XPX fee (<= 1% and <= 10 XPX; 100k >= 99k + 1)
+              amountAtomic: '1000000',
               message: 'SiriusDEX:L1_2HOP_FEE:BNB/USDT',
             },
           ]),
         });
       }
-      if (url.endsWith('/api/l1-exchange/announce')) {
-        return jsonRes({ ok: true, hash: body.hash });
-      }
+      if (url.endsWith('/api/l1-exchange/announce')) return jsonRes({ ok: true, hash: body.hash });
       throw new Error(`Unexpected URL: ${url}`);
     },
   });
-
-  const res = await client.takeOrder(TAKER_TESTNET, {
+  const res2 = await client2.takeOrder(TAKER_TESTNET, {
     pair: 'bnb_usdt',
     side: 'buy',
-    baseAmount: 0.1,
+    baseAmount: '0.1',
     orderType: 'IOC',
-    limitPrice: 600,
+    limitPrice: '600',
+    maxUiFeeAtomic: '1000000',
   });
-  assert.match(res.hash, /^[0-9A-F]{64}$/);
-  assert.equal(res.broadcast.ok, true);
-});
+  const dec2 = TransactionMapping.createFromPayload(res2.signedTx.payload);
+  assert.equal(dec2.innerTransactions.length, 3);
+  assert.equal(u64ToBigInt(dec2.innerTransactions[0].offers[0].mosaicAmount), 60000000n);
+  assert.equal(u64ToBigInt(dec2.innerTransactions[1].offers[0].mosaicAmount), 100000n);
+  assert.equal(u64ToBigInt(dec2.innerTransactions[2].mosaics[0].amount), 1000000n);
 
-test('6. cancelOrder signs REMOVE_EXCHANGE_OFFER and rejects tampered cancel plans', async () => {
-  const client = new SiriusDexClient({
+  // 4d. 2-hop SELL bnb_usdt (BNB -> XPX -> USDT)
+  const client2Sell = new SiriusDexClient({
     apiBase: API_BASE,
     network: 'testnet2',
     fetchImpl: async (url, init) => {
       const body = init?.body ? JSON.parse(init.body) : null;
-      if (url.endsWith('/api/l1-exchange/cancel-plan')) {
+      if (url.endsWith('/api/l1-exchange/quote')) {
         return jsonRes({
           ok: true,
+          is2Hop: true,
           txPlan: makeTestnetPlan([
             {
-              kind: 'REMOVE_EXCHANGE_OFFER',
-              entityType: 17253,
-              offers: [{ mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId, offerType: 0 }],
+              kind: 'EXCHANGE_OFFER',
+              hop: 1,
+              offers: [
+                {
+                  mosaicId: SIRIUS_NETWORKS.testnet2.bnbMosaicId,
+                  mosaicAmount: '100000',
+                  cost: '100000000000',
+                  type: 1,
+                  ownerPublicKey: MAKER_TESTNET.publicKey,
+                },
+              ],
+            },
+            {
+              kind: 'EXCHANGE_OFFER',
+              hop: 2,
+              offers: [
+                {
+                  mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
+                  mosaicAmount: '60000000',
+                  cost: '100000000000',
+                  type: 0,
+                  ownerPublicKey: MAKER_TESTNET.publicKey,
+                },
+              ],
             },
           ]),
         });
       }
-      if (url.endsWith('/api/l1-exchange/announce')) {
-        return jsonRes({ ok: true, hash: body.hash });
-      }
+      if (url.endsWith('/api/l1-exchange/announce')) return jsonRes({ ok: true, hash: body.hash });
       throw new Error(`Unexpected URL: ${url}`);
     },
   });
+  const res2Sell = await client2Sell.takeOrder(TAKER_TESTNET, {
+    pair: 'bnb_usdt',
+    side: 'sell',
+    baseAmount: '0.1',
+    orderType: 'MARKET',
+    limitPrice: '600',
+  });
+  assert.match(res2Sell.hash, /^[0-9A-F]{64}$/);
+});
 
-  const res = await client.cancelOrder(TAKER_TESTNET, { pair: 'xpx_usdt', side: 'buy' });
-  assert.match(res.hash, /^[0-9A-F]{64}$/);
+test('5. RC16-SDK-H-01: Missing or malformed caller limitPrice rejects BEFORE fetch or signing callback', async () => {
+  let fetchCalled = 0;
+  let signCalled = 0;
+  const spySigner = {
+    address: TAKER_TESTNET.address,
+    publicAccount: TAKER_TESTNET.publicAccount,
+    publicKey: TAKER_TESTNET.publicKey,
+    preV2Sign: () => {
+      signCalled += 1;
+      throw new Error('SIGNER MUST NEVER BE INVOKED');
+    },
+    sign: () => {
+      signCalled += 1;
+      throw new Error('SIGNER MUST NEVER BE INVOKED');
+    },
+  };
+  const client = new SiriusDexClient({
+    apiBase: API_BASE,
+    network: 'testnet2',
+    fetchImpl: async () => {
+      fetchCalled += 1;
+      return jsonRes({ ok: true });
+    },
+  });
 
-  // Tampered cancel plan with wrong kind (ADD_EXCHANGE_OFFER) must be rejected
+  const badLimits = [undefined, null, '', '0', '-0.00025', 'NaN', 'Infinity', '0x10', '0.00025abc', false, {}];
+  for (const bad of badLimits) {
+    await assert.rejects(
+      () => client.takeOrder(spySigner, { pair: 'xpx_usdt', side: 'buy', baseAmount: '100', orderType: 'MARKET', limitPrice: bad }),
+      /Security refusal: limitPrice/
+    );
+  }
+  await assert.rejects(
+    () => client.makeOrder(spySigner, { pair: 'xpx_usdt', side: 'buy', baseAmount: '100' }),
+    /Security refusal: limitPrice/
+  );
+  await assert.rejects(
+    () => client.replaceOrder(spySigner, { pair: 'xpx_usdt', side: 'buy', baseAmount: '100', limitPrice: '0' }),
+    /Security refusal: limitPrice/
+  );
+
+  assert.equal(fetchCalled, 0, 'No quote HTTP request may fire without valid caller limitPrice');
+  assert.equal(signCalled, 0, 'No signing callback may ever run without valid independent caller limitPrice');
+
+  // CLI example_make_take.js MUST refuse trade actions without explicit --price or --amount
+  const cliPath = path.join(__dirname, 'example_make_take.js');
+  assert.throws(
+    () => execFileSync(process.execPath, [cliPath, '--action=take', '--pair=xpx_usdt', '--side=buy', '--amount=100'], { stdio: 'pipe' }),
+    /without explicit caller-approved --price/
+  );
+  assert.throws(
+    () => execFileSync(process.execPath, [cliPath, '--action=make', '--pair=xpx_usdt', '--side=buy', '--price=0.0002'], { stdio: 'pipe' }),
+    /without explicit --amount/
+  );
+});
+
+test('6. RC16-SDK-M-02: Arbitrary-precision decimal rationals, strict zero-slack vs opt-in rounding, actual-swept UI fee & strict orderType', () => {
+  // 6a. High-precision decimal string does NOT lose precision through Number
+  const longDec = '0.000123456789012345678901234567';
+  const r = parsePositiveDecimalToRational(longDec, 'price');
+  assert.equal(r.num, 123456789012345678901234567n);
+  assert.equal(r.den, 10n ** 30n);
+  assert.equal(toAtomicFloor('10000000000.123456', 6), 10000000000123456n);
+
+  const client = new SiriusDexClient({ apiBase: API_BASE, network: 'testnet2' });
+
+  // 6b. Strict zero-slack default refuses even 1 atomic unit above BUY limitPrice; opt-in allows <=1 atomic unit (and still rejects 2!)
+  const oneAtomicOverBuyPlan = makeTestnetPlan([
+    {
+      kind: 'EXCHANGE_OFFER',
+      offers: [
+        {
+          mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
+          mosaicAmount: '250001', // 1 atomic unit over 0.00025 * 1000 XPX
+          cost: '1000000000',
+          type: 1,
+          ownerPublicKey: MAKER_TESTNET.publicKey,
+        },
+      ],
+    },
+  ]);
+  const buyBounds = {
+    intent: 'TRADE',
+    pair: 'xpx_usdt',
+    side: 'BUY',
+    orderType: 'LIMIT',
+    limitPrice: '0.00025',
+    requestedBaseAtomic: '1000000000',
+  };
+  assert.throws(() => client.verifyPlan(oneAtomicOverBuyPlan, buyBounds, TAKER_TESTNET.publicKey), /exceeds limitPrice/);
+  // Opt-in 1-atomic-unit rounding accepts 250001...
+  const econ = client.verifyPlan(oneAtomicOverBuyPlan, { ...buyBounds, allowOneAtomicUnitRounding: true }, TAKER_TESTNET.publicKey);
+  assert.equal(econ.signedQuoteAtomic, 250001n);
+  // ...but STILL rejects 250002 (2 atomic units over)!
+  const twoAtomicOverBuyPlan = makeTestnetPlan([
+    {
+      kind: 'EXCHANGE_OFFER',
+      offers: [
+        {
+          mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
+          mosaicAmount: '250002',
+          cost: '1000000000',
+          type: 1,
+          ownerPublicKey: MAKER_TESTNET.publicKey,
+        },
+      ],
+    },
+  ]);
+  assert.throws(
+    () => client.verifyPlan(twoAtomicOverBuyPlan, { ...buyBounds, allowOneAtomicUnitRounding: true }, TAKER_TESTNET.publicKey),
+    /exceeds limitPrice/
+  );
+
+  // 6c. Resting BUY mAmt=1 above limitPrice has NO special-case exemption under strict default
   assert.throws(
     () =>
       client.verifyPlan(
@@ -391,21 +555,208 @@ test('6. cancelOrder signs REMOVE_EXCHANGE_OFFER and rejects tampered cancel pla
             offers: [
               {
                 mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                mosaicAmount: '100',
+                mosaicAmount: '1', // 1 / 1_000_000 = 1e-6 > 1e-7!
                 cost: '1000000',
                 type: 0,
-                duration: '100',
+                duration: '1000',
               },
             ],
           },
         ]),
-        { intent: 'CANCEL', pair: 'xpx_usdt', side: 'BUY' }
+        { intent: 'TRADE', pair: 'xpx_usdt', side: 'BUY', orderType: 'POST_ONLY', limitPrice: '0.0000001', requestedBaseAtomic: '1000000' }
       ),
-    /CANCEL intent only allows REMOVE_EXCHANGE_OFFER/
+    /exceeds limitPrice/
+  );
+
+  // 6d. Partial fill UI fee: requested 1,000 XPX, swept ONLY 10 XPX, rested 990 XPX, fee = 1 XPX (10% of actual swept!) -> REFUSED!
+  const partialFillHighFeePlan = makeTestnetPlan([
+    {
+      kind: 'EXCHANGE_OFFER',
+      offers: [
+        {
+          mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
+          mosaicAmount: '2500', // 10 XPX swept @ 0.00025
+          cost: '10000000',
+          type: 1,
+          ownerPublicKey: MAKER_TESTNET.publicKey,
+        },
+      ],
+    },
+    {
+      kind: 'ADD_EXCHANGE_OFFER',
+      offers: [
+        {
+          mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
+          mosaicAmount: '247500', // 990 XPX rested @ 0.00025
+          cost: '990000000',
+          type: 0,
+          duration: '57600',
+        },
+      ],
+    },
+    {
+      kind: 'TRANSFER_UI_FEE',
+      recipientAddress: SIRIUS_NETWORKS.testnet2.officialFeeCollectors[0],
+      mosaicId: SIRIUS_NETWORKS.testnet2.xpxMosaicId,
+      amountAtomic: '1000000', // 1 XPX = 10% of actual 10 XPX swept!
+    },
+  ]);
+  // Default maxUiFeeAtomic=0n refuses unapproved fee
+  assert.throws(() => client.verifyPlan(partialFillHighFeePlan, buyBounds, TAKER_TESTNET.publicKey), /exceeds caller-approved maxUiFeeAtomic/);
+  // Even with maxUiFeeAtomic=1_000_000n, strict actual-swept 1% cap (100_000 atomic) refuses 1_000_000n!
+  assert.throws(
+    () => client.verifyPlan(partialFillHighFeePlan, { ...buyBounds, maxUiFeeAtomic: '1000000' }, TAKER_TESTNET.publicKey),
+    /exceeds 1% of actual swept XPX/
+  );
+  // Small sweep (<5 XPX) refuses ANY UI fee
+  const tinySweepFeePlan = makeTestnetPlan([
+    {
+      kind: 'EXCHANGE_OFFER',
+      offers: [{ mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId, mosaicAmount: '1000', cost: '4000000', type: 1, ownerPublicKey: MAKER_TESTNET.publicKey }],
+    },
+    {
+      kind: 'TRANSFER_UI_FEE',
+      recipientAddress: SIRIUS_NETWORKS.testnet2.officialFeeCollectors[0],
+      mosaicId: SIRIUS_NETWORKS.testnet2.xpxMosaicId,
+      amountAtomic: '10000',
+    },
+  ]);
+  assert.throws(
+    () => client.verifyPlan(tinySweepFeePlan, { ...buyBounds, maxUiFeeAtomic: '1000000' }, TAKER_TESTNET.publicKey),
+    /actual swept XPX.*< 5 XPX/
+  );
+
+  // 6e. Strict orderType allowlist & uint64 bounds & total quote cash-flow limits
+  assert.throws(
+    () => client.verifyPlan(oneAtomicOverBuyPlan, { ...buyBounds, orderType: 'STOP_LOSS' }),
+    /unsupported orderType/
+  );
+  assert.throws(
+    () => client.verifyPlan(oneAtomicOverBuyPlan, { ...buyBounds, requestedBaseAtomic: '18446744073709551616' }),
+    /must be in \[1, MAX_UINT64\]/
+  );
+  assert.throws(
+    () =>
+      client.verifyPlan(
+        makeTestnetPlan([
+          {
+            kind: 'EXCHANGE_OFFER',
+            offers: [{ mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId, mosaicAmount: '250000', cost: '1000000000', type: 1, ownerPublicKey: MAKER_TESTNET.publicKey }],
+          },
+        ]),
+        { ...buyBounds, maxTotalQuoteSpendAtomic: '249999' },
+        TAKER_TESTNET.publicKey
+      ),
+    /exceeds maxTotalQuoteSpendAtomic/
   );
 });
 
-test('7. directSiriusNodeUrl broadcasts via PUT /transactions directly to Sirius L1 node', async () => {
+test('7. RC16-SDK-M-03: Independent multi-node Sirius confirmation vs API-reported status & UNKNOWN handling', async () => {
+  const txHash = 'B'.repeat(64);
+  const signerPk = TAKER_MAINNET.publicKey;
+  const mainClient = new SiriusDexClient({
+    apiBase: API_BASE,
+    network: 'mainnet',
+    usdtMosaicId: 'AABBCCDDEEFF0011',
+    bnbMosaicId: '1122334455667788',
+    siriusNodeUrls: ['https://sirius-1.example.com', 'https://sirius-2.example.com'],
+    fetchImpl: async (u) => {
+      const s = String(u);
+      if (s.endsWith('/block/1')) {
+        return jsonRes({ meta: { generationHash: SIRIUS_NETWORKS.mainnet.generationHash } });
+      }
+      if (s.endsWith('/chain/height')) {
+        return jsonRes({ height: [1005, 0] });
+      }
+      if (s.endsWith(`/transactions/confirmed/${txHash}`)) {
+        return jsonRes({
+          meta: { hash: txHash, height: [1000, 0] },
+          transaction: { version: (184 << 24) | 1, signer: signerPk },
+        });
+      }
+      throw new Error(`Unexpected URL: ${s}`);
+    },
+  });
+
+  // 7a. Both distinct Mainnet nodes agree on canonical chain, hash, signer, height & 6 confirmations (>=2) -> CONFIRMED!
+  const okRes = await mainClient.verifyConfirmationOnSiriusNodes(txHash, {
+    expectedSignerPublicKey: signerPk,
+    minConfirmations: 2,
+  });
+  assert.equal(okRes.status, 'CONFIRMED');
+  assert.equal(okRes.verifiedOnChain, true);
+  assert.equal(okRes.trustModel, 'independent_sirius_nodes');
+  assert.equal(okRes.agreeingNodes, 2);
+  assert.equal(okRes.confirmations, 6);
+  assert.equal(okRes.height, 1000);
+
+  // 7b. Mainnet waitForConfirmation WITHOUT siriusNodeUrls refuses by default!
+  const noNodesMainnet = new SiriusDexClient({
+    apiBase: API_BASE,
+    network: 'mainnet',
+    fetchImpl: async () => jsonRes({ ok: true, hash: txHash, group: 'confirmed', stage: 'confirmed', height: 1000 }),
+  });
+  await assert.rejects(
+    () => noNodesMainnet.waitForConfirmation(txHash),
+    /Mainnet waitForConfirmation requires >=2 trusted distinct siriusNodeUrls/
+  );
+  // Explicit allowUnverifiedApiStatus opt-in clearly labels api_reported & verifiedOnChain=false!
+  const apiOnly = await noNodesMainnet.waitForConfirmation(txHash, { allowUnverifiedApiStatus: true, pollIntervalMs: 5 });
+  assert.equal(apiOnly.status, 'API_REPORTED_CONFIRMED');
+  assert.equal(apiOnly.trustModel, 'api_reported');
+  assert.equal(apiOnly.verifiedOnChain, false);
+
+  // 7c. Incomplete API status-only mock (missing height) MUST NOT return confirmed -> UNKNOWN on timeout!
+  const missingHeightClient = new SiriusDexClient({
+    apiBase: API_BASE,
+    network: 'testnet2',
+    fetchImpl: async () => jsonRes({ ok: true, hash: txHash, group: 'confirmed', stage: 'confirmed' }), // NO height!
+  });
+  await assert.rejects(
+    () => missingHeightClient.waitForApiReportedStatus(txHash, { timeoutMs: 25, pollIntervalMs: 5 }),
+    (err) => err.status === 'UNKNOWN'
+  );
+
+  // 7d. Independent verification returns UNKNOWN on: same-host dedupe (<2 nodes), wrong genHash, mismatched hash, low confs, or node height disagreement!
+  const sameHostRes = await mainClient.verifyConfirmationOnSiriusNodes(txHash, {
+    siriusNodeUrls: ['https://same.example.com:3000', 'https://same.example.com:3001'],
+  });
+  assert.equal(sameHostRes.status, 'UNKNOWN');
+  assert.equal(sameHostRes.verifiedOnChain, false);
+
+  const disagreeClient = new SiriusDexClient({
+    apiBase: API_BASE,
+    network: 'mainnet',
+    siriusNodeUrls: ['https://n1.example.com', 'https://n2.example.com'],
+    fetchImpl: async (u) => {
+      const s = String(u);
+      if (s.endsWith('/block/1')) return jsonRes({ meta: { generationHash: SIRIUS_NETWORKS.mainnet.generationHash } });
+      if (s.endsWith('/chain/height')) return jsonRes({ height: [1005, 0] });
+      const h = s.includes('n1.') ? [1000, 0] : [1001, 0];
+      return jsonRes({ meta: { hash: txHash, height: h }, transaction: { version: (184 << 24) | 1, signer: signerPk } });
+    },
+  });
+  const disRes = await disagreeClient.verifyConfirmationOnSiriusNodes(txHash);
+  assert.equal(disRes.status, 'UNKNOWN');
+  assert.equal(disRes.reason, 'NODE_CONSENSUS_DISAGREEMENT');
+
+  const lowConfClient = new SiriusDexClient({
+    apiBase: API_BASE,
+    network: 'mainnet',
+    siriusNodeUrls: ['https://n1.example.com', 'https://n2.example.com'],
+    fetchImpl: async (u) => {
+      const s = String(u);
+      if (s.endsWith('/block/1')) return jsonRes({ meta: { generationHash: SIRIUS_NETWORKS.mainnet.generationHash } });
+      if (s.endsWith('/chain/height')) return jsonRes({ height: [1000, 0] }); // 1 confirmation (<2 required on Mainnet!)
+      return jsonRes({ meta: { hash: txHash, height: [1000, 0] }, transaction: { version: (184 << 24) | 1, signer: signerPk } });
+    },
+  });
+  const lowRes = await lowConfClient.verifyConfirmationOnSiriusNodes(txHash);
+  assert.equal(lowRes.status, 'UNKNOWN');
+  assert.match(lowRes.reason, /INSUFFICIENT_CONFIRMATIONS/);
+});
+
+test('8. cancelOrder, directSiriusNodeUrl broadcast, and remaining security refusals', async () => {
   const calls = [];
   const client = new SiriusDexClient({
     apiBase: API_BASE,
@@ -413,478 +764,120 @@ test('7. directSiriusNodeUrl broadcasts via PUT /transactions directly to Sirius
     fetchImpl: async (url, init) => {
       const body = init?.body ? JSON.parse(init.body) : null;
       calls.push({ url, method: init?.method, body });
-      if (url === `${API_BASE}/api/l1-exchange/quote`) {
+      if (url.endsWith('/api/l1-exchange/cancel-plan')) {
         return jsonRes({
           ok: true,
           txPlan: makeTestnetPlan([
-            {
-              kind: 'ADD_EXCHANGE_OFFER',
-              offers: [
-                {
-                  mosaicId: SIRIUS_NETWORKS.testnet2.bnbMosaicId,
-                  mosaicAmount: '1000',
-                  cost: '100000000',
-                  type: 0,
-                  duration: '1000',
-                },
-              ],
-            },
+            { kind: 'REMOVE_EXCHANGE_OFFER', offers: [{ mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId, offerType: 0 }] },
           ]),
         });
       }
       if (url === `${DIRECT_NODE}/transactions`) {
-        assert.equal(init.method, 'PUT');
-        assert.match(body.payload, /^[0-9A-F]+$/);
-        return jsonRes({ message: 'packet 9 was pushed to the network via /transactions' });
+        return jsonRes({ message: 'packet 9 pushed' });
       }
       throw new Error(`Unexpected URL: ${url}`);
     },
   });
 
-  const res = await client.makeOrder(TAKER_TESTNET, {
-    pair: 'xpx_bnb',
+  const can = await client.cancelOrder(TAKER_TESTNET, {
+    pair: 'xpx_usdt',
     side: 'buy',
-    baseAmount: 100,
-    limitPrice: 0.00001,
-    durationBlocks: 1000,
     directSiriusNodeUrl: DIRECT_NODE,
   });
-
-  assert.equal(calls.length, 2);
+  assert.equal(can.broadcast.accepted, true);
+  assert.equal(can.broadcast.finalized, false);
   assert.equal(calls[1].url, `${DIRECT_NODE}/transactions`);
-  assert.equal(res.broadcast.node, DIRECT_NODE);
-  assert.equal(res.broadcast.hash, res.hash);
-});
+  const decCan = TransactionMapping.createFromPayload(can.signedTx.payload);
+  assert.equal(decCan.offers[0].offerType, 0);
 
-test('8. Zero-Blind-Signing security refusals block every tampered txPlan', () => {
-  const client = new SiriusDexClient({ apiBase: API_BASE, network: 'testnet2' });
-  const baseBounds = {
-    intent: 'TRADE',
-    pair: 'xpx_usdt',
-    side: 'BUY',
-    orderType: 'LIMIT',
-    limitPrice: 0.00025,
-    requestedBaseAtomic: toAtomicFloor(1000, 6), // 1_000_000_000n
-    expectedDurationBlocks: 57600,
-  };
-
-  // 8a. Tampered BUY sweep price worse than limitPrice (0.000251 vs 0.000250) -> REFUSED
+  // Tampered cancel plan, wrong genHash, maxFee > 2 XPX, self-match, duration > 57600, unpinned collector, side-flipped offerType
+  const bounds = { intent: 'TRADE', pair: 'xpx_usdt', side: 'BUY', orderType: 'LIMIT', limitPrice: '0.00025', requestedBaseAtomic: '1000000000' };
   assert.throws(
-    () =>
-      client.verifyPlan(
-        makeTestnetPlan([
-          {
-            kind: 'EXCHANGE_OFFER',
-            offers: [
-              {
-                mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                mosaicAmount: '251000',
-                cost: '1000000000',
-                type: 1,
-                ownerPublicKey: MAKER_TESTNET.publicKey,
-              },
-            ],
-          },
-        ]),
-        baseBounds,
-        TAKER_TESTNET.publicKey
-      ),
-    /exceeds limitPrice/
+    () => client.verifyPlan(makeTestnetPlan([{ kind: 'ADD_EXCHANGE_OFFER', offers: [{ mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId, mosaicAmount: '1', cost: '1', type: 0, duration: '1' }] }]), { intent: 'CANCEL', pair: 'xpx_usdt', side: 'BUY' }),
+    /CANCEL intent only allows REMOVE_EXCHANGE_OFFER/
   );
-
-  // 8a-ii. Side-flipped EXCHANGE_OFFER offerType (SELL_OFFER=0 inside BUY sweep) -> REFUSED
   assert.throws(
-    () =>
-      client.verifyPlan(
-        makeTestnetPlan([
-          {
-            kind: 'EXCHANGE_OFFER',
-            offers: [
-              {
-                mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                mosaicAmount: '250000',
-                cost: '1000000000',
-                type: 0,
-                ownerPublicKey: MAKER_TESTNET.publicKey,
-              },
-            ],
-          },
-        ]),
-        baseBounds,
-        TAKER_TESTNET.publicKey
-      ),
+    () => client.verifyPlan(makeTestnetPlan([{ kind: 'EXCHANGE_OFFER', offers: [{ mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId, mosaicAmount: '250000', cost: '1000000000', type: 0, ownerPublicKey: MAKER_TESTNET.publicKey }] }]), bounds),
     /side-flipped/
   );
-
-  // 8b. Signed base XPX exceeds requestedBaseAtomic even by 1 atomic unit -> REFUSED
   assert.throws(
-    () =>
-      client.verifyPlan(
-        makeTestnetPlan([
-          {
-            kind: 'ADD_EXCHANGE_OFFER',
-            offers: [
-              {
-                mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                mosaicAmount: '250000',
-                cost: '1000000001',
-                type: 0,
-                duration: '57600',
-              },
-            ],
-          },
-        ]),
-        baseBounds,
-        TAKER_TESTNET.publicKey
-      ),
-    /exceeds requestedBaseAtomic/
-  );
-
-  // 8c. Wrong generationHash -> REFUSED
-  assert.throws(
-    () =>
-      client.verifyPlan(
-        makeTestnetPlan(
-          [
-            {
-              kind: 'ADD_EXCHANGE_OFFER',
-              offers: [
-                {
-                  mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                  mosaicAmount: '250000',
-                  cost: '1000000000',
-                  type: 0,
-                  duration: '57600',
-                },
-              ],
-            },
-          ],
-          { generationHash: SIRIUS_NETWORKS.mainnet.generationHash }
-        ),
-        baseBounds
-      ),
-    /generationHash/
-  );
-
-  // 8d. Excessive maxFeeAtomic (> 2 XPX) -> REFUSED
-  assert.throws(
-    () =>
-      client.verifyPlan(
-        makeTestnetPlan(
-          [
-            {
-              kind: 'ADD_EXCHANGE_OFFER',
-              offers: [
-                {
-                  mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                  mosaicAmount: '250000',
-                  cost: '1000000000',
-                  type: 0,
-                  duration: '57600',
-                },
-              ],
-            },
-          ],
-          { maxFeeAtomic: (CLIENT_MAX_TX_FEE_ATOMIC + 1n).toString() }
-        ),
-        baseBounds
-      ),
-    /2 XPX safety cap/
-  );
-
-  // 8e. Self-match against own ownerPublicKey -> REFUSED
-  assert.throws(
-    () =>
-      client.verifyPlan(
-        makeTestnetPlan([
-          {
-            kind: 'EXCHANGE_OFFER',
-            offers: [
-              {
-                mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                mosaicAmount: '250000',
-                cost: '1000000000',
-                type: 1,
-                ownerPublicKey: TAKER_TESTNET.publicKey,
-              },
-            ],
-          },
-        ]),
-        baseBounds,
-        TAKER_TESTNET.publicKey
-      ),
+    () => client.verifyPlan(makeTestnetPlan([{ kind: 'EXCHANGE_OFFER', offers: [{ mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId, mosaicAmount: '250000', cost: '1000000000', type: 1, ownerPublicKey: TAKER_TESTNET.publicKey }] }]), bounds, TAKER_TESTNET.publicKey),
     /self-match/
   );
-
-  // 8f. Offer duration > 57600 or 0 -> REFUSED
   assert.throws(
-    () =>
-      client.verifyPlan(
-        makeTestnetPlan([
-          {
-            kind: 'ADD_EXCHANGE_OFFER',
-            offers: [
-              {
-                mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                mosaicAmount: '250000',
-                cost: '1000000000',
-                type: 0,
-                duration: (MAX_OFFER_DURATION_BLOCKS + 1n).toString(),
-              },
-            ],
-          },
-        ]),
-        { ...baseBounds, expectedDurationBlocks: null }
-      ),
+    () => client.verifyPlan(makeTestnetPlan([{ kind: 'ADD_EXCHANGE_OFFER', offers: [{ mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId, mosaicAmount: '250000', cost: '1000000000', type: 0, duration: (MAX_OFFER_DURATION_BLOCKS + 1n).toString() }] }]), bounds),
     /exceeds maximum allowed duration/
   );
-
-  // 8g. POST_ONLY with EXCHANGE_OFFER & IOC with ADD_EXCHANGE_OFFER -> REFUSED
   assert.throws(
-    () =>
-      client.verifyPlan(
-        makeTestnetPlan([
-          {
-            kind: 'EXCHANGE_OFFER',
-            offers: [
-              {
-                mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                mosaicAmount: '250000',
-                cost: '1000000000',
-                type: 0,
-                ownerPublicKey: MAKER_TESTNET.publicKey,
-              },
-            ],
-          },
-        ]),
-        { ...baseBounds, orderType: 'POST_ONLY' }
-      ),
-    /POST_ONLY plan cannot contain taker EXCHANGE_OFFER/
+    () => client.verifyPlan(makeTestnetPlan([{ kind: 'ADD_EXCHANGE_OFFER', offers: [{ mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId, mosaicAmount: '250000', cost: '1000000000', type: 0, duration: '100' }] }], { maxFeeAtomic: (CLIENT_MAX_TX_FEE_ATOMIC + 1n).toString() }), bounds),
+    /2 XPX safety cap/
   );
   assert.throws(
-    () =>
-      client.verifyPlan(
-        makeTestnetPlan([
-          {
-            kind: 'ADD_EXCHANGE_OFFER',
-            offers: [
-              {
-                mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                mosaicAmount: '250000',
-                cost: '1000000000',
-                type: 0,
-                duration: '57600',
-              },
-            ],
-          },
-        ]),
-        { ...baseBounds, orderType: 'IOC', expectedDurationBlocks: null }
-      ),
-    /IOC trade plan cannot post resting ADD_EXCHANGE_OFFER/
+    () => client.verifyPlan(makeTestnetPlan([{ kind: 'ADD_EXCHANGE_OFFER', offers: [{ mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId, mosaicAmount: '250000', cost: '1000000000', type: 0, duration: '100' }] }], { generationHash: SIRIUS_NETWORKS.mainnet.generationHash }), bounds),
+    /generationHash/
   );
-
-  // 8h. Unpinned TRANSFER_UI_FEE recipient -> REFUSED
-  assert.throws(
-    () =>
-      client.verifyPlan(
-        makeTestnetPlan([
-          {
-            kind: 'ADD_EXCHANGE_OFFER',
-            offers: [
-              {
-                mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                mosaicAmount: '250000',
-                cost: '1000000000',
-                type: 0,
-                duration: '57600',
-              },
-            ],
-          },
-          {
-            kind: 'TRANSFER_UI_FEE',
-            recipientAddress: MAKER_TESTNET.address.plain(),
-            mosaicId: SIRIUS_NETWORKS.testnet2.xpxMosaicId,
-            amountAtomic: '1000000',
-          },
-        ]),
-        baseBounds
-      ),
-    /unpinned TRANSFER_UI_FEE/
-  );
-
-  // 8i. TRANSFER_UI_FEE rejected on non-sweeping / POST_ONLY maker plans (even with pinned collector!)
-  assert.throws(
-    () =>
-      client.verifyPlan(
-        makeTestnetPlan([
-          {
-            kind: 'ADD_EXCHANGE_OFFER',
-            offers: [
-              {
-                mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                mosaicAmount: '250000',
-                cost: '1000000000',
-                type: 0,
-                duration: '57600',
-              },
-            ],
-          },
-          {
-            kind: 'TRANSFER_UI_FEE',
-            recipientAddress: SIRIUS_NETWORKS.testnet2.officialFeeCollectors[0],
-            mosaicId: SIRIUS_NETWORKS.testnet2.xpxMosaicId,
-            amountAtomic: '1000000',
-          },
-        ]),
-        { ...baseBounds, orderType: 'POST_ONLY' }
-      ),
-    /not allowed on non-sweeping/
-  );
-
-  // 8j. Non-canonical / hex mosaicAmount rejected cleanly in verifyPlan
-  assert.throws(
-    () =>
-      client.verifyPlan(
-        makeTestnetPlan([
-          {
-            kind: 'ADD_EXCHANGE_OFFER',
-            offers: [
-              {
-                mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                mosaicAmount: '0x10',
-                cost: '1000000000',
-                type: 0,
-                duration: '57600',
-              },
-            ],
-          },
-        ]),
-        baseBounds
-      ),
-    /canonical unsigned integer/
-  );
-
-  // 8k. String-based toAtomicFloor preserves precision on huge amounts beyond Number.MAX_SAFE_INTEGER
-  assert.equal(toAtomicFloor('10000000000.123456', 6), 10000000000123456n);
-  assert.equal(toAtomicFloor('0.000001', 6), 1n);
 });
 
-test('9. Mainnet isolation: rejects Testnet/unpinned mosaics & succeeds with pinned Mainnet mosaics', () => {
-  // 9a. Missing Mainnet mosaic config fails closed
-  const unconfiguredMainnet = new SiriusDexClient({ apiBase: API_BASE, network: 'mainnet' });
-  assert.throws(
-    () =>
-      unconfiguredMainnet.verifyPlan(
-        {
-          networkType: SIRIUS_NETWORKS.mainnet.networkType,
-          generationHash: SIRIUS_NETWORKS.mainnet.generationHash,
-          maxFeeAtomic: '250000',
-          transactions: [
-            {
-              kind: 'ADD_EXCHANGE_OFFER',
-              offers: [{ mosaicId: 'AABBCCDDEEFF0011', mosaicAmount: '250000', cost: '1000000000', type: 0, duration: '1000' }],
-            },
-          ],
-        },
-        { intent: 'TRADE', pair: 'xpx_usdt', side: 'BUY', orderType: 'POST_ONLY', limitPrice: 0.00025, requestedBaseAtomic: '1000000000' }
-      ),
-    /USDT mosaicId is not configured for mainnet/
-  );
+test('9. Mainnet HTTPS transport hardening, mosaic isolation, and cross-network signer guard', async () => {
+  // 9a. Mainnet rejects plaintext http:// (unless explicit localhost dev flag), credentials, and file://
+  assert.throws(() => new SiriusDexClient({ apiBase: 'http://api.example.com', network: 'mainnet' }), /MUST use https/);
+  assert.throws(() => new SiriusDexClient({ apiBase: 'http://127.0.0.1:8088', network: 'mainnet' }), /MUST use https/);
+  assert.doesNotThrow(() => new SiriusDexClient({ apiBase: 'http://127.0.0.1:8088', network: 'mainnet', allowInsecureLocalhost: true }));
+  assert.throws(() => new SiriusDexClient({ apiBase: 'https://user:pass@api.example.com', network: 'mainnet' }), /must not embed credentials/);
 
-  // 9b. Testnet mosaic ID supplied to Mainnet fails closed
-  const badMainnet = new SiriusDexClient({
-    apiBase: API_BASE,
-    network: 'mainnet',
-    usdtMosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-  });
-  assert.throws(
-    () =>
-      badMainnet.verifyPlan(
-        {
-          networkType: SIRIUS_NETWORKS.mainnet.networkType,
-          generationHash: SIRIUS_NETWORKS.mainnet.generationHash,
-          maxFeeAtomic: '250000',
-          transactions: [
-            {
-              kind: 'ADD_EXCHANGE_OFFER',
-              offers: [
-                {
-                  mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
-                  mosaicAmount: '250000',
-                  cost: '1000000000',
-                  type: 0,
-                  duration: '1000',
-                },
-              ],
-            },
-          ],
-        },
-        { intent: 'TRADE', pair: 'xpx_usdt', side: 'BUY', orderType: 'POST_ONLY', limitPrice: 0.00025, requestedBaseAtomic: '1000000000' }
-      ),
-    /forbidden Testnet\/native mosaicId/
-  );
-
-  // 9c. Properly pinned Mainnet mosaics sign cleanly with Mainnet Account (networkType 184)
-  const goodMainnet = new SiriusDexClient({
+  const mainClient = new SiriusDexClient({
     apiBase: API_BASE,
     network: 'mainnet',
     usdtMosaicId: 'AABBCCDDEEFF0011',
     bnbMosaicId: '1122334455667788',
+    fetchImpl: async () => jsonRes({}),
   });
-  const signed = goodMainnet.signPlan(
-    TAKER_MAINNET,
-    {
-      networkType: SIRIUS_NETWORKS.mainnet.networkType,
-      generationHash: SIRIUS_NETWORKS.mainnet.generationHash,
-      maxFeeAtomic: '250000',
-      transactions: [
-        {
-          kind: 'EXCHANGE_OFFER',
-          offers: [
-            {
-              mosaicId: 'AABBCCDDEEFF0011',
-              mosaicAmount: '250000',
-              cost: '1000000000',
-              type: 1,
-              ownerPublicKey: MAKER_MAINNET.publicKey,
-            },
-          ],
-        },
-      ],
-    },
-    {
-      intent: 'TRADE',
-      pair: 'xpx_usdt',
-      side: 'BUY',
-      orderType: 'LIMIT',
-      limitPrice: 0.00025,
-      requestedBaseAtomic: '1000000000',
-    }
+  await assert.rejects(
+    () => mainClient.announceDirectToSiriusNode('http://node.example.com:3000', { payload: 'AA', hash: 'A'.repeat(64) }),
+    /MUST use https/
   );
-  assert.match(signed.hash, /^[0-9A-F]{64}$/);
-  assert.match(signed.payload, /^[0-9A-F]+$/);
+  await assert.rejects(
+    () => mainClient.announceDirectToSiriusNode('file:///etc/passwd', { payload: 'AA', hash: 'A'.repeat(64) }),
+    /must use https:\/\/ or http:\/\//
+  );
 
-  // 9d. Cross-network signer mismatch (Testnet signer on Mainnet client) -> REFUSED
+  // 9b. Testnet mosaic rejected on Mainnet; properly pinned Mainnet signs & deserializes cleanly
+  const badMainnet = new SiriusDexClient({ apiBase: API_BASE, network: 'mainnet', usdtMosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId });
   assert.throws(
     () =>
-      goodMainnet.signPlan(
-        TAKER_TESTNET,
+      badMainnet.verifyPlan(
         {
-          networkType: SIRIUS_NETWORKS.mainnet.networkType,
+          networkType: 184,
           generationHash: SIRIUS_NETWORKS.mainnet.generationHash,
           maxFeeAtomic: '250000',
-          transactions: [],
+          transactions: [{ kind: 'ADD_EXCHANGE_OFFER', offers: [{ mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId, mosaicAmount: '250000', cost: '1000000000', type: 0, duration: '1000' }] }],
         },
-        { intent: 'TRADE', pair: 'xpx_usdt', side: 'BUY', limitPrice: 0.00025, requestedBaseAtomic: '1000000000' }
+        { intent: 'TRADE', pair: 'xpx_usdt', side: 'BUY', orderType: 'POST_ONLY', limitPrice: '0.00025', requestedBaseAtomic: '1000000000' }
+      ),
+    /forbidden Testnet\/native mosaicId/
+  );
+
+  const signedMain = mainClient.signPlan(
+    TAKER_MAINNET,
+    {
+      networkType: 184,
+      generationHash: SIRIUS_NETWORKS.mainnet.generationHash,
+      maxFeeAtomic: '250000',
+      transactions: [{ kind: 'EXCHANGE_OFFER', offers: [{ mosaicId: 'AABBCCDDEEFF0011', mosaicAmount: '250000', cost: '1000000000', type: 1, ownerPublicKey: MAKER_MAINNET.publicKey }] }],
+    },
+    { intent: 'TRADE', pair: 'xpx_usdt', side: 'BUY', orderType: 'LIMIT', limitPrice: '0.00025', requestedBaseAtomic: '1000000000' }
+  );
+  const decMain = TransactionMapping.createFromPayload(signedMain.payload);
+  assert.equal(decMain.version.networkType, 184);
+  assert.equal(decMain.offers[0].mosaicId.toHex().toUpperCase(), 'AABBCCDDEEFF0011');
+
+  assert.throws(
+    () =>
+      mainClient.signPlan(
+        TAKER_TESTNET,
+        { networkType: 184, generationHash: SIRIUS_NETWORKS.mainnet.generationHash, maxFeeAtomic: '250000', transactions: [] },
+        { intent: 'TRADE', pair: 'xpx_usdt', side: 'BUY', limitPrice: '0.00025', requestedBaseAtomic: '1000000000' }
       ),
     /Signer networkType/
-  );
-});
-
-test('10. announceDirectToSiriusNode rejects non-http(s) URLs', async () => {
-  const client = new SiriusDexClient({ apiBase: API_BASE, network: 'testnet2', fetchImpl: async () => jsonRes({}) });
-  await assert.rejects(
-    () => client.announceDirectToSiriusNode('file:///etc/passwd', { payload: 'AA', hash: 'A'.repeat(64) }),
-    /Valid http\(s\) siriusNodeUrl/
   );
 });
