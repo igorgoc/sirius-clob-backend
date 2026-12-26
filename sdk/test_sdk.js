@@ -16,10 +16,12 @@ const { TransactionMapping } = require('tsjs-xpx-chain-sdk');
 
 const {
   SiriusDexClient,
+  SiriusSubmissionError,
   SIRIUS_NETWORKS,
   MAX_OFFER_DURATION_BLOCKS,
   CLIENT_MAX_TX_FEE_ATOMIC,
   parsePositiveDecimalToRational,
+  parseMinConfirmationsStrict,
   normalizePair,
   toAtomicFloor,
 } = require('./sirius_dex_sdk');
@@ -97,8 +99,10 @@ test('1. Market data & query endpoints format URLs properly, pass redirect:error
   assert.equal(seen[6].url, `${API_BASE}/api/l1-exchange/candles?pair=xpx_usdt&interval=1h&limit=50`);
   assert.equal(seen[8].url, `${API_BASE}/api/clob/account/onchain-balance?address=${TAKER_TESTNET.address.plain()}`);
   assert.equal(seen[10].url, `${API_BASE}/api/l1-exchange/tx-status?hash=${'A'.repeat(64)}&pair=xpx_usdt`);
+  assert.equal(txSt.status, 'API_REPORTED_PENDING');
   assert.equal(txSt.trustModel, 'api_reported');
   assert.equal(txSt.verifiedOnChain, false);
+  assert.equal(txSt.hashMatched, true);
   assert.equal(
     seen[11].url,
     `${API_BASE}/api/l1-exchange/oracle/verified?pair=xpx_usdt&side=buy&limitPrice=0.00025`
@@ -880,4 +884,353 @@ test('9. Mainnet HTTPS transport hardening, mosaic isolation, and cross-network 
       ),
     /Signer networkType/
   );
+});
+
+test('10. RC161-SDK-M-01: Invalid minConfirmations matrix rejects with ZERO fetches, Mainnet >=2 floor, and BigInt height safety', async () => {
+  const txHash = 'C'.repeat(64);
+  let fetchCalls = 0;
+  const mainClient = new SiriusDexClient({
+    apiBase: API_BASE,
+    network: 'mainnet',
+    siriusNodeUrls: ['https://n1.example.com', 'https://n2.example.com'],
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      throw new Error('FETCH MUST NOT RUN FOR INVALID minConfirmations');
+    },
+  });
+
+  // 10a. Invalid threshold matrix on Mainnet (including NaN, Infinity, 0, -1, 1.5, 1, booleans, garbage, unsafe int) -> 0 fetches!
+  const invalidMainnetThresholds = [
+    NaN,
+    Infinity,
+    -Infinity,
+    0,
+    -1,
+    1,
+    '1',
+    1.5,
+    '1.5',
+    '',
+    '  ',
+    '0',
+    '0x2',
+    '+2',
+    '2abc',
+    true,
+    false,
+    {},
+    [],
+    Number.MAX_SAFE_INTEGER + 1,
+    100001,
+    100001n,
+  ];
+  for (const bad of invalidMainnetThresholds) {
+    assert.throws(() => parseMinConfirmationsStrict(bad, 'mainnet'), /Security refusal: minConfirmations/);
+    await assert.rejects(
+      () => mainClient.verifyConfirmationOnSiriusNodes(txHash, { minConfirmations: bad }),
+      /Security refusal: minConfirmations/
+    );
+  }
+  assert.equal(fetchCalls, 0, 'Zero network requests may run when minConfirmations is invalid');
+
+  // 10b. Default Mainnet floor (2) & boundary: 1 conf -> UNKNOWN, 2 confs -> CONFIRMED; Testnet 2 allows 1
+  assert.equal(parseMinConfirmationsStrict(undefined, 'mainnet'), 2n);
+  assert.equal(parseMinConfirmationsStrict(undefined, 'testnet2'), 1n);
+  assert.equal(parseMinConfirmationsStrict('3', 'mainnet'), 3n);
+
+  let chainTip = 1000;
+  const boundaryClient = new SiriusDexClient({
+    apiBase: API_BASE,
+    network: 'mainnet',
+    siriusNodeUrls: ['https://n1.example.com', 'https://n2.example.com'],
+    fetchImpl: async (u) => {
+      const s = String(u);
+      if (s.endsWith('/block/1')) return jsonRes({ meta: { generationHash: SIRIUS_NETWORKS.mainnet.generationHash } });
+      if (s.endsWith('/chain/height')) return jsonRes({ height: [chainTip, 0] });
+      return jsonRes({
+        meta: { hash: txHash, height: [1000, 0] },
+        transaction: { version: (184 << 24) | 1, signer: TAKER_MAINNET.publicKey },
+      });
+    },
+  });
+  const c1 = await boundaryClient.verifyConfirmationOnSiriusNodes(txHash);
+  assert.equal(c1.status, 'UNKNOWN');
+  assert.match(c1.reason, /INSUFFICIENT_CONFIRMATIONS \(1 < 2\)/);
+
+  chainTip = 1001; // 2 confirmations (1001 - 1000 + 1)
+  const c2 = await boundaryClient.verifyConfirmationOnSiriusNodes(txHash);
+  assert.equal(c2.status, 'CONFIRMED');
+  assert.equal(c2.verifiedOnChain, true);
+  assert.equal(c2.confirmations, 2);
+  assert.equal(c2.confirmationsStr, '2');
+  assert.equal(c2.heightStr, '1000');
+
+  // 10c. Unsafe > MAX_SAFE_INTEGER block height is rejected cleanly (never truncated via Number())
+  const unsafeHeightClient = new SiriusDexClient({
+    apiBase: API_BASE,
+    network: 'mainnet',
+    siriusNodeUrls: ['https://n1.example.com', 'https://n2.example.com'],
+    fetchImpl: async (u) => {
+      const s = String(u);
+      if (s.endsWith('/block/1')) return jsonRes({ meta: { generationHash: SIRIUS_NETWORKS.mainnet.generationHash } });
+      if (s.endsWith('/chain/height')) return jsonRes({ height: [0xffffffff, 0xffffffff] }); // MAX_UINT64 > MAX_SAFE_INTEGER!
+      return jsonRes({
+        meta: { hash: txHash, height: [0xfffffff0, 0xffffffff] },
+        transaction: { version: (184 << 24) | 1, signer: TAKER_MAINNET.publicKey },
+      });
+    },
+  });
+  const unsafeRes = await unsafeHeightClient.verifyConfirmationOnSiriusNodes(txHash);
+  assert.equal(unsafeRes.status, 'UNKNOWN');
+  assert.equal(unsafeRes.verifiedOnChain, false);
+  assert.equal(unsafeRes.reason, 'UNSAFE_BLOCK_HEIGHT');
+});
+
+test('11. RC161-SDK-M-02: Pre-sign confirm validation, onSigned durability, SiriusSubmissionError recovery identity & prepare/submit', async () => {
+  // 11a. Invalid confirmOptions with waitForConfirm:true rejects BEFORE any fetch or signing callback!
+  let preflightFetches = 0;
+  let preflightSigns = 0;
+  const spySigner = {
+    address: TAKER_MAINNET.address,
+    publicAccount: TAKER_MAINNET.publicAccount,
+    publicKey: TAKER_MAINNET.publicKey,
+    preV2Sign: () => {
+      preflightSigns += 1;
+      throw new Error('SIGNER MUST NOT RUN');
+    },
+  };
+  const preflightMainClient = new SiriusDexClient({
+    apiBase: API_BASE,
+    network: 'mainnet',
+    usdtMosaicId: 'AABBCCDDEEFF0011',
+    fetchImpl: async () => {
+      preflightFetches += 1;
+      return jsonRes({ ok: true });
+    },
+  });
+  await assert.rejects(
+    () =>
+      preflightMainClient.placeOrder(spySigner, {
+        pair: 'xpx_usdt',
+        side: 'buy',
+        orderType: 'POST_ONLY',
+        baseAmount: '100',
+        limitPrice: '0.00025',
+        waitForConfirm: true, // Missing >=2 siriusNodeUrls on Mainnet!
+      }),
+    /Mainnet waitForConfirmation requires >=2/
+  );
+  await assert.rejects(
+    () =>
+      preflightMainClient.placeOrder(spySigner, {
+        pair: 'xpx_usdt',
+        side: 'buy',
+        orderType: 'POST_ONLY',
+        baseAmount: '100',
+        limitPrice: '0.00025',
+        waitForConfirm: true,
+        confirmOptions: { siriusNodeUrls: ['https://n1.example.com', 'https://n2.example.com'], minConfirmations: NaN },
+      }),
+    /Security refusal: minConfirmations/
+  );
+  assert.equal(preflightFetches, 0, 'Pre-flight confirm validation must fail before quote fetch');
+  assert.equal(preflightSigns, 0, 'Pre-flight confirm validation must fail before signing');
+
+  // 11b. Transport drop during announce preserves exact hash, signedTx, economics & submissionState='UNKNOWN'
+  const makeQuotePlan = () =>
+    makeTestnetPlan([
+      {
+        kind: 'ADD_EXCHANGE_OFFER',
+        offers: [
+          {
+            mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
+            mosaicAmount: '250000',
+            cost: '1000000000',
+            type: 0,
+            duration: '57600',
+          },
+        ],
+      },
+    ]);
+
+  let announceMode = 'network_drop'; // 'network_drop' | 'http_400' | 'ok'
+  const persisted = [];
+  const recoveryClient = new SiriusDexClient({
+    apiBase: API_BASE,
+    network: 'testnet2',
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/api/l1-exchange/quote')) return jsonRes({ ok: true, txPlan: makeQuotePlan() });
+      if (url.endsWith('/api/l1-exchange/cancel-plan')) {
+        return jsonRes({
+          ok: true,
+          txPlan: makeTestnetPlan([{ kind: 'REMOVE_EXCHANGE_OFFER', offers: [{ mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId, offerType: 0 }] }]),
+        });
+      }
+      if (url.endsWith('/api/l1-exchange/announce')) {
+        if (announceMode === 'network_drop') throw new Error('ECONNRESET socket hang up');
+        if (announceMode === 'http_400') return jsonRes({ ok: false, error: 'Malformed payload' }, 400);
+        const body = JSON.parse(init.body);
+        return jsonRes({ ok: true, hash: body.hash });
+      }
+      if (url.includes('/api/l1-exchange/tx-status')) {
+        return jsonRes({ ok: true, hash: '0'.repeat(64), group: 'unconfirmed', stage: 'unconfirmed' });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  let caughtDrop = null;
+  try {
+    await recoveryClient.makeOrder(TAKER_TESTNET, {
+      pair: 'xpx_usdt',
+      side: 'buy',
+      baseAmount: '1000',
+      limitPrice: '0.00025',
+      onSigned: async (rec) => {
+        persisted.push(rec);
+      },
+    });
+  } catch (err) {
+    caughtDrop = err;
+  }
+  assert.ok(caughtDrop instanceof SiriusSubmissionError, 'Transport interruption must throw SiriusSubmissionError');
+  assert.equal(caughtDrop.phase, 'announce');
+  assert.equal(caughtDrop.submissionState, 'UNKNOWN');
+  assert.equal(persisted.length, 1, 'onSigned callback must run BEFORE announce attempt');
+  assert.equal(caughtDrop.hash, persisted[0].hash, 'Error must carry exact pre-submit hash');
+  assert.equal(caughtDrop.signedTx.payload, persisted[0].signedTx.payload, 'Error must carry exact signed payload for safe recovery');
+  assert.equal(caughtDrop.economics.signedBaseAtomic, 1000000000n);
+
+  // 11c. Deterministic HTTP 400 rejection -> submissionState='REJECTED' with identity preserved
+  announceMode = 'http_400';
+  let caughtReject = null;
+  try {
+    await recoveryClient.cancelOrder(TAKER_TESTNET, { pair: 'xpx_usdt', side: 'buy' });
+  } catch (err) {
+    caughtReject = err;
+  }
+  assert.ok(caughtReject instanceof SiriusSubmissionError);
+  assert.equal(caughtReject.phase, 'announce');
+  assert.equal(caughtReject.submissionState, 'REJECTED');
+  assert.match(caughtReject.hash, /^[0-9A-F]{64}$/);
+  assert.ok(caughtReject.signedTx.payload);
+
+  // 11d. Accepted broadcast followed by confirmation timeout -> phase='confirm', submissionState='ACCEPTED_UNCONFIRMED'
+  announceMode = 'ok';
+  let caughtConfirm = null;
+  try {
+    await recoveryClient.makeOrder(TAKER_TESTNET, {
+      pair: 'xpx_usdt',
+      side: 'buy',
+      baseAmount: '1000',
+      limitPrice: '0.00025',
+      waitForConfirm: true,
+      confirmOptions: { timeoutMs: 25, pollIntervalMs: 5 },
+    });
+  } catch (err) {
+    caughtConfirm = err;
+  }
+  assert.ok(caughtConfirm instanceof SiriusSubmissionError);
+  assert.equal(caughtConfirm.phase, 'confirm');
+  assert.equal(caughtConfirm.submissionState, 'ACCEPTED_UNCONFIRMED');
+  assert.equal(caughtConfirm.broadcast.accepted, true);
+  assert.equal(caughtConfirm.broadcast.finalized, false);
+  assert.equal(caughtConfirm.hash, caughtConfirm.signedTx.hash);
+
+  // 11e. Two-phase prepareOrder + idempotent submitSigned retry uses IDENTICAL signedTx without re-signing
+  const prepared = await recoveryClient.prepareOrder(TAKER_TESTNET, {
+    pair: 'xpx_usdt',
+    side: 'buy',
+    orderType: 'POST_ONLY',
+    baseAmount: '1000',
+    limitPrice: '0.00025',
+  });
+  announceMode = 'network_drop';
+  await assert.rejects(
+    () => recoveryClient.submitSigned(prepared.signedTx, { pair: 'xpx_usdt', economics: prepared.economics }),
+    (e) => e instanceof SiriusSubmissionError && e.submissionState === 'UNKNOWN' && e.hash === prepared.hash
+  );
+  announceMode = 'ok';
+  const retried = await recoveryClient.submitSigned(prepared.signedTx, { pair: 'xpx_usdt', economics: prepared.economics });
+  assert.equal(retried.hash, prepared.hash, 'Idempotent retry submits the exact same signedTx hash');
+  assert.equal(retried.broadcast.accepted, true);
+});
+
+test('12. RC161-SDK-L-01: Normalized getTxStatus contract (no fabricated hash, missing height/contradictory -> UNKNOWN) & quote split', async () => {
+  const reqHash = 'D'.repeat(64);
+  const wrongHash = 'E'.repeat(64);
+  let nextApiResp = {};
+  const client = new SiriusDexClient({
+    apiBase: API_BASE,
+    network: 'testnet2',
+    fetchImpl: async () => jsonRes(nextApiResp),
+  });
+
+  // 12a. Status-only confirmed response WITHOUT hash -> UNKNOWN, reportedHash=null (never fabricated!)
+  nextApiResp = { ok: true, group: 'confirmed', stage: 'confirmed', height: 5000 };
+  const sNoHash = await client.getTxStatus(reqHash);
+  assert.equal(sNoHash.status, 'UNKNOWN');
+  assert.equal(sNoHash.reportedHash, null);
+  assert.equal(sNoHash.requestedHash, reqHash);
+  assert.equal(sNoHash.hashMatched, false);
+  assert.equal(sNoHash.height, null);
+  assert.equal(sNoHash.reason, 'MISSING_RESPONSE_HASH');
+  assert.equal(sNoHash.trustModel, 'api_reported');
+  assert.equal(sNoHash.verifiedOnChain, false);
+  assert.deepEqual(sNoHash.rawResponse, nextApiResp);
+  await assert.rejects(
+    () => client.waitForApiReportedStatus(reqHash, { timeoutMs: 20, pollIntervalMs: 5 }),
+    (e) => e.status === 'UNKNOWN'
+  );
+
+  // 12b. Mismatched hash -> UNKNOWN
+  nextApiResp = { ok: true, hash: wrongHash, group: 'confirmed', stage: 'confirmed', height: 5000 };
+  const sWrongHash = await client.getTxStatus(reqHash);
+  assert.equal(sWrongHash.status, 'UNKNOWN');
+  assert.equal(sWrongHash.reportedHash, wrongHash);
+  assert.equal(sWrongHash.hashMatched, false);
+  assert.equal(sWrongHash.reason, 'MISMATCHED_RESPONSE_HASH');
+
+  // 12c. Confirmed with missing height -> UNKNOWN
+  nextApiResp = { ok: true, hash: reqHash, group: 'confirmed', stage: 'confirmed' };
+  const sNoHeight = await client.getTxStatus(reqHash);
+  assert.equal(sNoHeight.status, 'UNKNOWN');
+  assert.equal(sNoHeight.hashMatched, true);
+  assert.equal(sNoHeight.height, null);
+  assert.equal(sNoHeight.reason, 'MISSING_OR_INVALID_HEIGHT');
+
+  // 12d. Contradictory group vs stage -> UNKNOWN
+  nextApiResp = { ok: true, hash: reqHash, group: 'confirmed', stage: 'failed', height: 5000 };
+  const sContra = await client.getTxStatus(reqHash);
+  assert.equal(sContra.status, 'UNKNOWN');
+  assert.equal(sContra.reason, 'CONTRADICTORY_API_STATUS');
+
+  // 12e. Complete matching confirmed response -> API_REPORTED_CONFIRMED (still verifiedOnChain=false!)
+  nextApiResp = { ok: true, hash: reqHash, group: 'confirmed', stage: 'confirmed', height: 5000 };
+  const sOk = await client.getTxStatus(reqHash);
+  assert.equal(sOk.status, 'API_REPORTED_CONFIRMED');
+  assert.equal(sOk.hashMatched, true);
+  assert.equal(sOk.reportedHash, reqHash);
+  assert.equal(sOk.height, 5000);
+  assert.equal(sOk.trustModel, 'api_reported');
+  assert.equal(sOk.verifiedOnChain, false);
+
+  // 12f. Separate sweepQuoteAtomic vs addQuoteAtomic exposed on mixed sweep+rest LIMIT plans
+  const econ = client.verifyPlan(
+    makeTestnetPlan([
+      {
+        kind: 'EXCHANGE_OFFER',
+        offers: [{ mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId, mosaicAmount: '50000', cost: '200000000', type: 0, ownerPublicKey: MAKER_TESTNET.publicKey }],
+      },
+      {
+        kind: 'ADD_EXCHANGE_OFFER',
+        offers: [{ mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId, mosaicAmount: '200000', cost: '800000000', type: 1, duration: '57600' }],
+      },
+    ]),
+    { intent: 'TRADE', pair: 'xpx_usdt', side: 'SELL', orderType: 'LIMIT', limitPrice: '0.00025', requestedBaseAtomic: '1000000000' },
+    TAKER_TESTNET.publicKey
+  );
+  assert.equal(econ.sweepQuoteAtomic, 50000n);
+  assert.equal(econ.addQuoteAtomic, 200000n);
+  assert.equal(econ.signedQuoteAtomic, 250000n);
 });
