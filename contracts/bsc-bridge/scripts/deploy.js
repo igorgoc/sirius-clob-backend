@@ -242,10 +242,17 @@ async function main() {
   const vaultAddr = await vault.getAddress();
   const vaultDeployTx = vault.deploymentTransaction();
   const vaultDeployReceipt = vaultDeployTx ? await vaultDeployTx.wait() : null;
-  const deployedAtBlock =
-    vaultDeployReceipt && Number.isSafeInteger(Number(vaultDeployReceipt.blockNumber))
-      ? Number(vaultDeployReceipt.blockNumber)
-      : await ethers.provider.getBlockNumber();
+  if (
+    !vaultDeployReceipt ||
+    !Number.isSafeInteger(Number(vaultDeployReceipt.blockNumber)) ||
+    Number(vaultDeployReceipt.blockNumber) <= 0
+  ) {
+    throw new Error(
+      `FATAL: Could not verify SiriusBridgeVault deployment receipt blockNumber (got ${vaultDeployReceipt?.blockNumber}). ` +
+        `Refusing to publish an unverified deployment manifest anchor.`
+    );
+  }
+  const deployedAtBlock = Number(vaultDeployReceipt.blockNumber);
 
   const Factory = await ethers.getContractFactory("DepositForwarderFactory");
   const factory = await Factory.deploy(vaultAddr);

@@ -1248,5 +1248,324 @@ const mainnetBaseEnv = {
     1,
     'Cursor-ahead alerts must key strictly on storedLastBlock (not moving latestBlock)'
   );
-  console.log('  [PASS] 22. rc-15 (Hunt #26 L-26-1): KV outage & cursor-ahead alerts deduplicate cleanly across cron ticks\n');
+  console.log('  [PASS] 22. rc-15 (Hunt #26 L-26-1): KV outage & cursor-ahead alerts deduplicate cleanly across cron ticks');
+}
+
+// 23. rc-16 (Astra RC15-M-01 exact PoC): Vault RPC outage & divergence retain verified checkpoint, suppress heartbeat, and completely reinspect on recovery!
+{
+  const cursorKey = `last_verified_block:mainnet:${vaultAddr.toLowerCase()}`;
+  const kv23 = makeMemoryKv({ [cursorKey]: '1000' });
+  let mode23 = 'outage'; // 'outage' | 'recover' | 'diverge' | 'recover_div'
+  let tip23 = 1500;
+  const vaultRanges23 = [];
+  const missedPausedAt1200 = {
+    address: vaultAddr,
+    blockNumber: '0x' + (1200).toString(16),
+    transactionHash: '0x' + '77'.repeat(32),
+    logIndex: '0x0',
+    topics: pausedEnc.topics,
+    data: pausedEnc.data,
+  };
+  const fetch23 = async (u, o = {}) => {
+    const s = String(u);
+    if (s.includes('/api/clob/health')) return { ok: true, status: 200, json: async () => ({ ok: true, network: 'mainnet' }) };
+    if (s.includes('api.telegram.org')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    if (s.includes('hc-ping.com')) return { ok: true, status: 200 };
+    if (s.includes('/account/')) return { ok: true, status: 200, json: async () => ({ account: { mosaics: [] } }) };
+    if (s.includes('/mosaic/')) return { ok: true, status: 200, json: async () => ({ mosaic: { supply: [0, 0] } }) };
+    const body = JSON.parse(o.body);
+    if (body.method === 'eth_chainId') return { ok: true, status: 200, json: async () => ({ result: '0x38' }) };
+    if (body.method === 'eth_blockNumber') return { ok: true, status: 200, json: async () => ({ result: '0x' + tip23.toString(16) }) };
+    if (body.method === 'eth_getBalance') return { ok: true, status: 200, json: async () => ({ result: '0x0' }) };
+    if (body.method === 'eth_call') return { ok: true, status: 200, json: async () => ({ result: '0x' + '0'.repeat(64) }) };
+    if (body.method === 'eth_getLogs') {
+      const addr = String(body.params[0].address).toLowerCase();
+      const fb = Number(BigInt(body.params[0].fromBlock));
+      const tb = Number(BigInt(body.params[0].toBlock));
+      if (addr === vaultAddr.toLowerCase()) {
+        vaultRanges23.push({ rpc: s.includes('bsc-b') ? 'b' : 'a', fb, tb, mode: mode23 });
+        if (mode23 === 'outage' && s.includes('bsc-b')) throw new Error('RPC B eth_getLogs 503');
+        if (mode23 === 'diverge' && s.includes('bsc-b')) return { ok: true, status: 200, json: async () => ({ result: [missedPausedAt1200] }) };
+        if (mode23 === 'recover' && fb <= 1200 && tb >= 1200) return { ok: true, status: 200, json: async () => ({ result: [missedPausedAt1200] }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ result: [] }) };
+    }
+    throw new Error(`Unexpected URL in test 23: ${s}`);
+  };
+  const env23 = { ...mainnetBaseEnv, BSC_RPC_URLS: 'https://bsc-a.test,https://bsc-b.test', WATCHTOWER_KV: kv23 };
+
+  // 23a. Outage on RPC B Vault eth_getLogs -> cursor MUST stay at '1000', heartbeat MUST stay false!
+  const r23Out = await runWatchtowerCycle(env23, fetch23);
+  assert.strictEqual(r23Out.heartbeatOk, false, 'Vault RPC outage must suppress heartbeat');
+  assert.strictEqual(r23Out.verifiedThroughBlock, 1000, 'verifiedThroughBlock must retain prior verified checkpoint 1000');
+  assert.strictEqual(r23Out.observedThroughBlock, 1500, 'observedThroughBlock should record observed scan end 1500');
+  assert.strictEqual(kv23.store.get(cursorKey), '1000', 'Durable KV cursor MUST remain 1000 (never jump to 1500!)');
+  assert.ok(r23Out.alerts.some((a) => a.type === 'bsc_rpc_quorum_degraded' && a.scope === 'vault'));
+
+  // 23b. Recovery tick -> MUST re-scan entire [1001..1550] interval, catch Paused@1200, advance cursor to 1550, resume heartbeat!
+  mode23 = 'recover';
+  tip23 = 1550;
+  vaultRanges23.length = 0;
+  const r23Rec = await runWatchtowerCycle(env23, fetch23);
+  assert.ok(vaultRanges23.every((q) => q.fb <= 1001 && q.tb === 1550), 'Recovery tick MUST re-scan entire previously degraded interval [1001..1500]');
+  assert.ok(r23Rec.alerts.some((a) => a.type === 'vault_gov' && a.event === 'Paused'), 'Recovery tick MUST detect event at block 1200');
+  assert.strictEqual(kv23.store.get(cursorKey), '1550');
+  assert.strictEqual(r23Rec.heartbeatOk, true, 'Heartbeat must resume once full retained coverage is verified and persisted');
+
+  // 23c. Vault log divergence -> immediate union alert fires, cursor RETAINED at 1550, heartbeat=false, then recovers cleanly!
+  mode23 = 'diverge';
+  tip23 = 1800;
+  const r23Div = await runWatchtowerCycle(env23, fetch23);
+  assert.ok(r23Div.alerts.some((a) => a.type === 'bsc_rpc_log_divergence' && a.scope === 'vault'));
+  assert.ok(r23Div.alerts.some((a) => a.type === 'vault_gov' && a.event === 'Paused'), 'Union alert must still fire immediately on divergence');
+  assert.strictEqual(kv23.store.get(cursorKey), '1550', 'Durable KV cursor MUST be retained on Vault log divergence');
+  assert.strictEqual(r23Div.heartbeatOk, false);
+
+  mode23 = 'recover_div';
+  tip23 = 1850;
+  vaultRanges23.length = 0;
+  const r23DivRec = await runWatchtowerCycle(env23, fetch23);
+  assert.ok(vaultRanges23.every((q) => q.fb <= 1551 && q.tb === 1850), 'Recovery after divergence MUST reinspect full [1551..1850]');
+  assert.strictEqual(kv23.store.get(cursorKey), '1850');
+  assert.strictEqual(r23DivRec.heartbeatOk, true);
+  console.log('  [PASS] 23. rc-16 (Astra RC15-M-01): Vault RPC outage & divergence retain cursor, fire immediate union alerts, and recover gap-free');
+}
+
+// 24. rc-16 (Astra RC15-M-01): Timelock RPC outage & divergence retain verified checkpoint even when Vault logs are corroborated!
+{
+  const cursorKey = `last_verified_block:mainnet:${vaultAddr.toLowerCase()}`;
+  const kv24 = makeMemoryKv({ [cursorKey]: '2000' });
+  let tlMode = 'outage'; // 'outage' | 'diverge' | 'healthy'
+  let tip24 = 2400;
+  const tlRanges24 = [];
+  const tlSchedLog = {
+    address: timelockAddr,
+    blockNumber: '0x' + (2250).toString(16),
+    transactionHash: '0x' + '88'.repeat(32),
+    logIndex: '0x0',
+    topics: [TOPICS.CALL_SCHEDULED, '0x' + '99'.repeat(32)],
+    data: '0x',
+  };
+  const fetch24 = async (u, o = {}) => {
+    const s = String(u);
+    if (s.includes('/api/clob/health')) return { ok: true, status: 200, json: async () => ({ ok: true, network: 'mainnet' }) };
+    if (s.includes('api.telegram.org')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    if (s.includes('hc-ping.com')) return { ok: true, status: 200 };
+    if (s.includes('/account/')) return { ok: true, status: 200, json: async () => ({ account: { mosaics: [] } }) };
+    if (s.includes('/mosaic/')) return { ok: true, status: 200, json: async () => ({ mosaic: { supply: [0, 0] } }) };
+    const body = JSON.parse(o.body);
+    if (body.method === 'eth_chainId') return { ok: true, status: 200, json: async () => ({ result: '0x38' }) };
+    if (body.method === 'eth_blockNumber') return { ok: true, status: 200, json: async () => ({ result: '0x' + tip24.toString(16) }) };
+    if (body.method === 'eth_getBalance') return { ok: true, status: 200, json: async () => ({ result: '0x0' }) };
+    if (body.method === 'eth_call') return { ok: true, status: 200, json: async () => ({ result: '0x' + '0'.repeat(64) }) };
+    if (body.method === 'eth_getLogs') {
+      const addr = String(body.params[0].address).toLowerCase();
+      const fb = Number(BigInt(body.params[0].fromBlock));
+      const tb = Number(BigInt(body.params[0].toBlock));
+      if (addr === timelockAddr.toLowerCase()) {
+        tlRanges24.push([fb, tb]);
+        if (tlMode === 'outage' && s.includes('bsc-b')) throw new Error('RPC B Timelock timeout');
+        if (tlMode === 'diverge' && s.includes('bsc-b')) return { ok: true, status: 200, json: async () => ({ result: [tlSchedLog] }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ result: [] }) };
+    }
+    throw new Error(`Unexpected URL in test 24: ${s}`);
+  };
+  const env24 = { ...mainnetBaseEnv, BSC_RPC_URLS: 'https://bsc-a.test,https://bsc-b.test', WATCHTOWER_KV: kv24 };
+
+  const r24Out = await runWatchtowerCycle(env24, fetch24);
+  assert.strictEqual(kv24.store.get(cursorKey), '2000', 'Timelock RPC outage MUST retain durable KV cursor at 2000');
+  assert.strictEqual(r24Out.heartbeatOk, false);
+  assert.ok(r24Out.alerts.some((a) => a.type === 'bsc_rpc_quorum_degraded' && a.scope === 'timelock'));
+
+  tlMode = 'diverge';
+  const r24Div = await runWatchtowerCycle(env24, fetch24);
+  assert.strictEqual(kv24.store.get(cursorKey), '2000', 'Timelock log divergence MUST retain durable KV cursor at 2000');
+  assert.strictEqual(r24Div.heartbeatOk, false);
+  assert.ok(r24Div.alerts.some((a) => a.type === 'timelock_gov'), 'Timelock union event must still alert immediately');
+
+  tlMode = 'healthy';
+  tip24 = 2450;
+  tlRanges24.length = 0;
+  const r24Rec = await runWatchtowerCycle(env24, fetch24);
+  assert.ok(tlRanges24.every(([fb, tb]) => fb <= 2001 && tb === 2450), 'Timelock recovery MUST reinspect entire [2001..2450]');
+  assert.strictEqual(kv24.store.get(cursorKey), '2450');
+  assert.strictEqual(r24Rec.heartbeatOk, true);
+  console.log('  [PASS] 24. rc-16 (Astra RC15-M-01): Timelock RPC outage & divergence retain cursor and reinspect completely on recovery');
+}
+
+// 25. rc-16 (Astra RC15-M-01): Multi-chunk partial success advances ONLY contiguous verified chunks (and never jumps over a degraded chunk 1!)
+{
+  const cursorKey = `last_verified_block:mainnet:${vaultAddr.toLowerCase()}`;
+
+  // 25a. Chunk 1 [1001..3000] healthy (2-RPC quorum), Chunk 2 [3001..5000] degraded -> cursor advances to '3000', heartbeat=false, recovers cleanly!
+  const kv25a = makeMemoryKv({ [cursorKey]: '1000' });
+  let degradeChunk2 = true;
+  let tip25a = 5000;
+  const recRanges25a = [];
+  const fetch25a = async (u, o = {}) => {
+    const s = String(u);
+    if (s.includes('/api/clob/health')) return { ok: true, status: 200, json: async () => ({ ok: true, network: 'mainnet' }) };
+    if (s.includes('api.telegram.org')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    if (s.includes('hc-ping.com')) return { ok: true, status: 200 };
+    if (s.includes('/account/')) return { ok: true, status: 200, json: async () => ({ account: { mosaics: [] } }) };
+    if (s.includes('/mosaic/')) return { ok: true, status: 200, json: async () => ({ mosaic: { supply: [0, 0] } }) };
+    const body = JSON.parse(o.body);
+    if (body.method === 'eth_chainId') return { ok: true, status: 200, json: async () => ({ result: '0x38' }) };
+    if (body.method === 'eth_blockNumber') return { ok: true, status: 200, json: async () => ({ result: '0x' + tip25a.toString(16) }) };
+    if (body.method === 'eth_getBalance') return { ok: true, status: 200, json: async () => ({ result: '0x0' }) };
+    if (body.method === 'eth_call') return { ok: true, status: 200, json: async () => ({ result: '0x' + '0'.repeat(64) }) };
+    if (body.method === 'eth_getLogs') {
+      const fb = Number(BigInt(body.params[0].fromBlock));
+      const tb = Number(BigInt(body.params[0].toBlock));
+      if (!degradeChunk2 && String(body.params[0].address).toLowerCase() === vaultAddr.toLowerCase()) {
+        recRanges25a.push([fb, tb]);
+      }
+      if (degradeChunk2 && fb >= 2989 && s.includes('bsc-b')) {
+        throw new Error('RPC B failed on chunk 3');
+      }
+      return { ok: true, status: 200, json: async () => ({ result: [] }) };
+    }
+    throw new Error(`Unexpected URL in test 25a: ${s}`);
+  };
+  const env25a = { ...mainnetBaseEnv, BSC_RPC_URLS: 'https://bsc-a.test,https://bsc-b.test', WATCHTOWER_KV: kv25a };
+  const r25a1 = await runWatchtowerCycle(env25a, fetch25a);
+  assert.strictEqual(r25a1.verifiedThroughBlock, 2988, 'Partial multi-chunk scan must advance verifiedThroughBlock strictly to end of last verified chunk (2988)');
+  assert.strictEqual(r25a1.observedThroughBlock, 5000);
+  assert.strictEqual(kv25a.store.get(cursorKey), '2988');
+  assert.strictEqual(r25a1.heartbeatOk, false);
+
+  degradeChunk2 = false;
+  tip25a = 5050;
+  const r25a2 = await runWatchtowerCycle(env25a, fetch25a);
+  assert.ok(recRanges25a.some(([fb]) => fb <= 2989), 'Recovery must reinspect entire previously degraded chunks [2989..5000]');
+  assert.strictEqual(kv25a.store.get(cursorKey), '5050');
+  assert.strictEqual(r25a2.heartbeatOk, true);
+
+  // 25b. Chunk 1 [1001..3000] degraded, Chunk 2 [3001..5000] healthy -> cursor MUST stay pinned at '1000' (contiguous invariant!)
+  const kv25b = makeMemoryKv({ [cursorKey]: '1000' });
+  const r25b = await runWatchtowerCycle(
+    { ...mainnetBaseEnv, BSC_RPC_URLS: 'https://bsc-a.test,https://bsc-b.test', WATCHTOWER_KV: kv25b },
+    async (u, o = {}) => {
+      if (String(u).includes('bsc-b')) {
+        const body = JSON.parse(o.body);
+        if (body.method === 'eth_getLogs' && Number(BigInt(body.params[0].fromBlock)) <= 2000) {
+          throw new Error('RPC B failed on chunk 1');
+        }
+      }
+      return fetch25a(u, o);
+    }
+  );
+  assert.strictEqual(kv25b.store.get(cursorKey), '1000', 'Degraded chunk 1 + healthy chunk 2 MUST keep cursor at 1000 (no gap!)');
+  assert.strictEqual(r25b.heartbeatOk, false);
+  console.log('  [PASS] 25. rc-16 (Astra RC15-M-01): Multi-chunk partial success preserves contiguous verified checkpoint invariant');
+}
+
+// 26. rc-16 (Astra RC15-M-01): Fresh Mainnet seeding under outage/partial-chunk + KV write failure rollback
+{
+  const cursorKey = `last_verified_block:mainnet:${vaultAddr.toLowerCase()}`;
+  let tip26 = 53000;
+  let failChunkMode = 'chunk1'; // 'chunk1' | 'chunk2' | 'none'
+  const fetch26 = async (u, o = {}) => {
+    const s = String(u);
+    if (s.includes('/api/clob/health')) return { ok: true, status: 200, json: async () => ({ ok: true, network: 'mainnet' }) };
+    if (s.includes('api.telegram.org')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    if (s.includes('hc-ping.com')) return { ok: true, status: 200 };
+    if (s.includes('/account/')) return { ok: true, status: 200, json: async () => ({ account: { mosaics: [] } }) };
+    if (s.includes('/mosaic/')) return { ok: true, status: 200, json: async () => ({ mosaic: { supply: [0, 0] } }) };
+    const body = JSON.parse(o.body);
+    if (body.method === 'eth_chainId') return { ok: true, status: 200, json: async () => ({ result: '0x38' }) };
+    if (body.method === 'eth_blockNumber') return { ok: true, status: 200, json: async () => ({ result: '0x' + tip26.toString(16) }) };
+    if (body.method === 'eth_getBalance') return { ok: true, status: 200, json: async () => ({ result: '0x0' }) };
+    if (body.method === 'eth_call') return { ok: true, status: 200, json: async () => ({ result: '0x' + '0'.repeat(64) }) };
+    if (body.method === 'eth_getLogs') {
+      const fb = Number(BigInt(body.params[0].fromBlock));
+      if (failChunkMode === 'chunk1' && fb === 50000 && s.includes('bsc-b')) throw new Error('Fresh seed chunk 1 RPC B outage');
+      if (failChunkMode === 'chunk2' && fb === 52000 && s.includes('bsc-b')) throw new Error('Fresh seed chunk 2 RPC B outage');
+      return { ok: true, status: 200, json: async () => ({ result: [] }) };
+    }
+    throw new Error(`Unexpected URL in test 26: ${s}`);
+  };
+
+  // 26a. Fresh seed where chunk 1 [50000..51999] is degraded -> NO cursor written to KV at all, heartbeat=false!
+  const kv26 = makeMemoryKv();
+  const env26 = {
+    ...mainnetBaseEnv,
+    BSC_RPC_URLS: 'https://bsc-a.test,https://bsc-b.test',
+    BSC_VAULT_DEPLOY_BLOCK: '50000',
+    WATCHTOWER_KV: kv26,
+  };
+  const r26a = await runWatchtowerCycle(env26, fetch26);
+  assert.strictEqual(kv26.store.has(cursorKey), false, 'Fresh seed with degraded chunk 1 MUST NOT persist any cursor to KV');
+  assert.strictEqual(r26a.verifiedThroughBlock, null);
+  assert.strictEqual(r26a.heartbeatOk, false);
+
+  // 26b. Next tick: chunk 1 [50000..51999] healthy, chunk 2 [52000..53000] degraded -> KV persists '51999', heartbeat=false!
+  failChunkMode = 'chunk2';
+  const r26b = await runWatchtowerCycle(env26, fetch26);
+  assert.strictEqual(kv26.store.get(cursorKey), '51999', 'Fresh seed with healthy chunk 1 + degraded chunk 2 must persist 51999');
+  assert.strictEqual(r26b.heartbeatOk, false);
+
+  // 26c. Recovery tick where KV.put throws -> verifiedThroughBlock reverts to durable '51999', heartbeat=false!
+  failChunkMode = 'none';
+  const r26WriteFail = await runWatchtowerCycle(
+    {
+      ...env26,
+      WATCHTOWER_KV: {
+        get: async (k) => kv26.store.get(k) ?? null,
+        put: async () => { throw new Error('KV transient write error'); },
+      },
+    },
+    fetch26
+  );
+  assert.strictEqual(r26WriteFail.verifiedThroughBlock, 51999, 'Failed KV.put must reflect prior durable checkpoint 51999');
+  assert.strictEqual(r26WriteFail.heartbeatOk, false);
+  assert.ok(r26WriteFail.alerts.some((a) => a.type === 'kv_write_error'));
+
+  // 26d. Final healthy tick -> persists '53000', heartbeat=true!
+  const r26Done = await runWatchtowerCycle(env26, fetch26);
+  assert.strictEqual(kv26.store.get(cursorKey), '53000');
+  assert.strictEqual(r26Done.heartbeatOk, true);
+  console.log('  [PASS] 26. rc-16 (Astra RC15-M-01): Fresh seeding under outage/partial-chunk & KV write failure verified');
+}
+
+// 27. rc-16 (Astra RC15-M-01): Tip quorum degradation (<2 verified RPCs, 1-of-2 eth_blockNumber, tip divergence >50) retains checkpoint & suppresses heartbeat!
+{
+  const cursorKey = `last_verified_block:mainnet:${vaultAddr.toLowerCase()}`;
+  const runTipCase = async (tipMode) => {
+    const kv27 = makeMemoryKv({ [cursorKey]: '4000' });
+    const res = await runWatchtowerCycle(
+      { ...mainnetBaseEnv, BSC_RPC_URLS: 'https://bsc-a.test,https://bsc-b.test', WATCHTOWER_KV: kv27 },
+      async (u, o = {}) => {
+        const s = String(u);
+        if (s.includes('/api/clob/health')) return { ok: true, status: 200, json: async () => ({ ok: true, network: 'mainnet' }) };
+        if (s.includes('api.telegram.org')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        if (s.includes('hc-ping.com')) return { ok: true, status: 200 };
+        if (s.includes('/account/')) return { ok: true, status: 200, json: async () => ({ account: { mosaics: [] } }) };
+        if (s.includes('/mosaic/')) return { ok: true, status: 200, json: async () => ({ mosaic: { supply: [0, 0] } }) };
+        const body = JSON.parse(o.body);
+        if (body.method === 'eth_chainId') {
+          if (tipMode === 'one_verified' && s.includes('bsc-b')) throw new Error('RPC B down on chainId');
+          return { ok: true, status: 200, json: async () => ({ result: '0x38' }) };
+        }
+        if (body.method === 'eth_blockNumber') {
+          if (tipMode === 'one_tip' && s.includes('bsc-b')) throw new Error('RPC B down on eth_blockNumber');
+          if (tipMode === 'divergent_tip') {
+            return { ok: true, status: 200, json: async () => ({ result: s.includes('bsc-b') ? '0x' + (4500).toString(16) : '0x' + (4200).toString(16) }) };
+          }
+          return { ok: true, status: 200, json: async () => ({ result: '0x' + (4200).toString(16) }) };
+        }
+        if (body.method === 'eth_getBalance') return { ok: true, status: 200, json: async () => ({ result: '0x0' }) };
+        if (body.method === 'eth_call') return { ok: true, status: 200, json: async () => ({ result: '0x' + '0'.repeat(64) }) };
+        if (body.method === 'eth_getLogs') return { ok: true, status: 200, json: async () => ({ result: [] }) };
+        throw new Error(`Unexpected URL in test 27: ${s}`);
+      }
+    );
+    assert.strictEqual(kv27.store.get(cursorKey), '4000', `Tip mode ${tipMode} MUST retain durable KV cursor at 4000`);
+    assert.strictEqual(res.heartbeatOk, false, `Tip mode ${tipMode} MUST suppress heartbeat`);
+  };
+  await runTipCase('one_verified');
+  await runTipCase('one_tip');
+  await runTipCase('divergent_tip');
+  console.log('  [PASS] 27. rc-16 (Astra RC15-M-01): Tip quorum degradation (<2 verified RPCs, 1-of-2 tip, >50 tip divergence) retains checkpoint\n');
 }
