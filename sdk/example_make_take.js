@@ -360,5 +360,11 @@ async function main() {
 main().catch((err) => {
   console.error(`\n[ERROR] ${err.message}`);
   if (err.code) console.error(`  code: ${err.code}`);
+  if (err.name === 'SiriusSubmissionError') {
+    console.error(`  phase           : ${err.phase}`);
+    console.error(`  submissionState : ${err.submissionState}`);
+    console.error(`  recoveryHash    : ${err.hash}`);
+    console.error('  NOTE: Do NOT re-sign a new order while submissionState is UNKNOWN or ACCEPTED_UNCONFIRMED; verify recoveryHash on-chain first.');
+  }
   process.exit(1);
 });
