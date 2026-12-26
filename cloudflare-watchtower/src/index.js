@@ -47,11 +47,16 @@ const TOPIC_NAMES = {
 
 const LOOKBACK_BLOCKS = 4800; // Initial bootstrap lookback when KV has no prior cursor
 const MAX_BLOCKS_PER_CYCLE = 4000; // rc-13 (Astra M-03): Bounded forward catch-up per tick (never skip historical blocks!)
+const MAX_INITIAL_SEED_LAG_BLOCKS = 500_000; // rc-15 (Hunt #26 L-26-3): Refuse implausibly stale fresh Mainnet deploy-block seeds (~17d on BSC)
 const REORG_OVERLAP_BLOCKS = 12; // Overlap window to catch shallow BSC reorgs without losing history
 const CHUNK_SIZE = 1000; // Supported by publicnode & thirdweb (cuts eth_getLogs burst volume by 50%)
 const BSC_TO_SIRIUS_SCALE = 1_000_000_000_000n; // 1e12 (18 dec -> 6 dec)
 const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
 const CANONICAL_BSC_MAINNET_USDT = '0x55d398326f99059ff775485246999027b3197955';
+
+// rc-15 (Hunt #26 L-26-1): Per-KV-binding in-isolate alert cooldown fallback so a dead KV store
+// cannot bypass alert deduplication and spam Telegram every 10-minute cron tick!
+const isolateKvCooldowns = new WeakMap();
 
 function parseList(raw) {
   return String(raw || '')
@@ -192,16 +197,17 @@ async function bscRpcCall(rpcUrls, method, params, fetchFn = fetch) {
 }
 
 /**
- * rc-13 (Astra M-05): Independently verify eth_chainId on EVERY candidate BSC RPC endpoint
- * before marking it eligible for any subsequent read/log failover. Never fail over to an unchecked endpoint!
+ * rc-13 (Astra M-05) + rc-15 (Hunt #26 M-26-1): Independently verify eth_chainId on EVERY distinct-hostname
+ * candidate BSC RPC endpoint before marking it eligible for any subsequent read/log failover.
  */
 async function resolveVerifiedMainnetBscRpcUrls(rpcUrls, fetchFn = fetch) {
+  const distinctUrls = dedupeDistinctHostUrls(rpcUrls);
   const verified = [];
   const mismatches = [];
   const errors = [];
-  for (const url of rpcUrls) {
+  for (const url of distinctUrls) {
     let host = url;
-    try { host = new URL(url).host; } catch (_) {}
+    try { host = new URL(url).hostname.toLowerCase().replace(/\.$/, ''); } catch (_) {}
     try {
       const rawChainId = await bscRpcCallSingle(url, 'eth_chainId', [], fetchFn);
       const parsedChainId = Number(parseStrictHexQuantity(rawChainId, `eth_chainId@${host}`));
@@ -219,6 +225,93 @@ async function resolveVerifiedMainnetBscRpcUrls(rpcUrls, fetchFn = fetch) {
     throw new Error(`BSC_CHAIN_ID_MISMATCH: zero BSC Mainnet (chainId 56) endpoints verified (${detail || 'no endpoints'})`);
   }
   return { verified, mismatches, errors };
+}
+
+/**
+ * rc-15 (Hunt #26 M-26-1): On Mainnet, cross-check eth_getLogs across >=2 distinct chain-verified
+ * BSC RPC endpoints (taking the union of logs and reporting divergence or degraded quorum) so a
+ * single censoring or lagging primary BSC RPC can NEVER hide Withdrawn/Paused/Timelock logs!
+ */
+async function bscGetLogsCrossChecked(rpcUrls, filter, fetchFn = fetch, { crossCheck = false } = {}) {
+  if (!crossCheck) {
+    const logs = await bscRpcCall(rpcUrls, 'eth_getLogs', [filter], fetchFn);
+    return { logs: Array.isArray(logs) ? logs : [], queriedCount: 1, respondingCount: 1, diverged: false, errors: [] };
+  }
+  const targets = rpcUrls.slice(0, 2);
+  const settled = await Promise.allSettled(
+    targets.map(async (url) => {
+      const res = await bscRpcCallSingle(url, 'eth_getLogs', [filter], fetchFn);
+      if (!Array.isArray(res)) throw new Error('eth_getLogs did not return an array');
+      return { url, logs: res };
+    })
+  );
+  const successes = [];
+  const errors = [];
+  for (let i = 0; i < settled.length; i++) {
+    const item = settled[i];
+    if (item.status === 'fulfilled') {
+      successes.push(item.value);
+    } else {
+      let host = targets[i];
+      try { host = new URL(targets[i]).hostname; } catch (_) {}
+      errors.push(`${host}: ${item.reason?.message || item.reason}`);
+    }
+  }
+  if (successes.length < 2 && rpcUrls.length > 2) {
+    for (const url of rpcUrls.slice(2)) {
+      if (successes.length >= 2) break;
+      try {
+        const res = await bscRpcCallSingle(url, 'eth_getLogs', [filter], fetchFn);
+        if (!Array.isArray(res)) throw new Error('eth_getLogs did not return an array');
+        successes.push({ url, logs: res });
+      } catch (err) {
+        let host = url;
+        try { host = new URL(url).hostname; } catch (_) {}
+        errors.push(`${host}: ${err?.message || err}`);
+      }
+    }
+  }
+  if (successes.length === 0) {
+    throw new Error(errors.length > 0 ? errors.join('; ') : 'All BSC RPC URLs failed for eth_getLogs');
+  }
+  const logKeyOf = (l) =>
+    [
+      String(l?.transactionHash || '').toLowerCase(),
+      String(l?.logIndex ?? '').toLowerCase(),
+      String(l?.blockNumber ?? '').toLowerCase(),
+      String(l?.topics?.[0] || '').toLowerCase(),
+      String(l?.topics?.[1] || '').toLowerCase(),
+      String(l?.data || '').toLowerCase(),
+    ].join('|');
+
+  const unionByKey = new Map();
+  const keySets = [];
+  for (const s of successes) {
+    const set = new Set();
+    for (const l of s.logs) {
+      const k = logKeyOf(l);
+      set.add(k);
+      if (!unionByKey.has(k)) unionByKey.set(k, l);
+    }
+    keySets.push(set);
+  }
+  let diverged = false;
+  if (keySets.length >= 2) {
+    const totalKeys = unionByKey.size;
+    for (const set of keySets) {
+      if (set.size !== totalKeys) {
+        diverged = true;
+        break;
+      }
+    }
+  }
+  return {
+    logs: Array.from(unionByKey.values()),
+    queriedCount: targets.length,
+    respondingCount: successes.length,
+    diverged,
+    errors,
+  };
 }
 
 export async function checkApiHealth(env, fetchFn = fetch) {
@@ -582,13 +675,13 @@ export async function checkReserveSolvency(env, fetchFn = fetch, preVerifiedBscU
     }
   }
 
-  // rc-13 (Astra M-05): Never fail over to any BSC RPC endpoint whose eth_chainId was not individually verified!
-  let rpcUrls = rawRpcUrls;
+  // rc-13 (Astra M-05) + rc-15 (Hunt #26 M-26-1): Dedupe BSC RPCs by hostname & verify eth_chainId per endpoint!
+  let rpcUrls = dedupeDistinctHostUrls(rawRpcUrls);
   if (isMainnet) {
     if (Array.isArray(preVerifiedBscUrls) && preVerifiedBscUrls.length > 0) {
       rpcUrls = preVerifiedBscUrls;
     } else {
-      const res = await resolveVerifiedMainnetBscRpcUrls(rawRpcUrls, fetchFn);
+      const res = await resolveVerifiedMainnetBscRpcUrls(rpcUrls, fetchFn);
       rpcUrls = res.verified;
     }
   }
@@ -743,9 +836,10 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     };
   }
 
-  // Hunt #12 L-3 + rc-13 (Astra M-02 / M-04): Fail closed if critical BSC or Sirius bridge / mosaic / inventory bindings are missing!
+  // Hunt #12 L-3 + rc-13 (Astra M-02 / M-04) + rc-15 (Hunt #26 M-26-1 / L-26-3):
+  // Fail closed if critical BSC or Sirius bridge / mosaic / inventory bindings or >=2-host RPC quorums are missing!
   const missingBindings = [];
-  const rawBscRpcUrls = parseList(env.BSC_RPC_URLS);
+  const distinctBscRpcUrls = dedupeDistinctHostUrls(parseList(env.BSC_RPC_URLS));
   const distinctSiriusRpcUrls = dedupeDistinctHostUrls(parseList(env.SIRIUS_RPC_URLS));
   const cleanVault = String(env.BSC_VAULT_ADDRESS || '').trim();
   const cleanTimelock = String(env.BSC_TIMELOCK_ADDRESS || '').trim();
@@ -759,8 +853,10 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
   const kv = env.WATCHTOWER_KV || null;
   const hasValidKv = Boolean(kv && typeof kv.get === 'function' && typeof kv.put === 'function');
 
-  if (rawBscRpcUrls.length === 0) {
+  if (distinctBscRpcUrls.length === 0) {
     missingBindings.push('BSC_RPC_URLS');
+  } else if (isMainnet && distinctBscRpcUrls.length < 2) {
+    missingBindings.push('BSC_RPC_URLS (>=2 distinct hostnames required on mainnet)');
   }
   if (distinctSiriusRpcUrls.length === 0) {
     missingBindings.push('SIRIUS_RPC_URLS');
@@ -777,9 +873,9 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     missingBindings.push('SIRIUS_BNB_MOSAIC_ID');
   }
   if (isMainnet) {
-    // rc-13 (Astra M-02) + rc-14 (Astra RC13-M-01):
+    // rc-13 (Astra M-02) + rc-14 (Astra RC13-M-01) + rc-15 (Hunt #26 L-26-3):
     // On Mainnet, BOTH canonical BNB & USDT, Timelock, ALL bridge inventory addresses,
-    // durable WATCHTOWER_KV binding, and explicit BSC_VAULT_DEPLOY_BLOCK are mandatory!
+    // durable WATCHTOWER_KV binding, and explicit positive BSC_VAULT_DEPLOY_BLOCK (> 0) are mandatory!
     if (!cleanUsdtBsc || cleanUsdtBsc.toLowerCase() !== CANONICAL_BSC_MAINNET_USDT) {
       missingBindings.push(`BSC_USDT_ADDRESS (must equal canonical ${CANONICAL_BSC_MAINNET_USDT})`);
     }
@@ -798,8 +894,8 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     if (!hasValidKv) {
       missingBindings.push('WATCHTOWER_KV (durable checkpoint storage required on mainnet)');
     }
-    if (!/^\d+$/.test(cleanDeployBlock) || !Number.isSafeInteger(Number(cleanDeployBlock))) {
-      missingBindings.push('BSC_VAULT_DEPLOY_BLOCK (explicit vault deployment block integer required on mainnet)');
+    if (!/^\d+$/.test(cleanDeployBlock) || !Number.isSafeInteger(Number(cleanDeployBlock)) || Number(cleanDeployBlock) <= 0) {
+      missingBindings.push('BSC_VAULT_DEPLOY_BLOCK (explicit positive vault deployment block integer > 0 required on mainnet)');
     }
   } else if (cleanUsdtBsc && !/^[0-9A-F]{16}$/.test(cleanUsdtMosaic)) {
     missingBindings.push('SIRIUS_USDT_MOSAIC_ID');
@@ -822,7 +918,7 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     };
   }
 
-  const rpcUrls = rawBscRpcUrls;
+  const rpcUrls = distinctBscRpcUrls;
   const vaultAddr = cleanVault;
   const timelockAddr = cleanTimelock;
 
@@ -834,9 +930,14 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
   const cycleAlertKeys = new Set();
   const trackTelegram = async (title, body, dedupeKey = '') => {
     const cleanKey = String(dedupeKey || '').trim();
+    const isCritical = String(title || '').toUpperCase().includes('CRITICAL');
+    const ttlMs = (isCritical ? 3600 : 43200) * 1000;
+    const isolateMap = kv && typeof kv === 'object' ? isolateKvCooldowns.get(kv) : null;
     if (cleanKey) {
       if (cycleAlertKeys.has(cleanKey)) return { sent: false, deduped: true };
       cycleAlertKeys.add(cleanKey);
+      const memExp = isolateMap ? isolateMap.get(`${network}:${cleanKey}`) : 0;
+      if (memExp && Date.now() < memExp) return { sent: false, deduped: true };
       if (kv && typeof kv.get === 'function') {
         try {
           const already = await kv.get(`alerted:${network}:${cleanKey}`);
@@ -849,11 +950,20 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
       const hasTgCfg = Boolean(String(env.BRIDGE_TELEGRAM_BOT_TOKEN || '').trim() && String(env.BRIDGE_TELEGRAM_CHAT_ID || '').trim());
       if (hasTgCfg && (!r || !r.sent)) {
         telegramDeliveryFailed = true;
-      } else if (r && r.sent && cleanKey && kv && typeof kv.put === 'function') {
-        try {
-          const isCritical = String(title || '').toUpperCase().includes('CRITICAL');
-          await kv.put(`alerted:${network}:${cleanKey}`, '1', { expirationTtl: isCritical ? 3600 : 43200 });
-        } catch (_) {}
+      } else if (r && r.sent && cleanKey) {
+        if (kv && typeof kv === 'object') {
+          let map = isolateKvCooldowns.get(kv);
+          if (!map) {
+            map = new Map();
+            isolateKvCooldowns.set(kv, map);
+          }
+          map.set(`${network}:${cleanKey}`, Date.now() + ttlMs);
+        }
+        if (kv && typeof kv.put === 'function') {
+          try {
+            await kv.put(`alerted:${network}:${cleanKey}`, '1', { expirationTtl: isCritical ? 3600 : 43200 });
+          } catch (_) {}
+        }
       }
       return r;
     } catch (_) {
@@ -882,13 +992,50 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
         alerts.push({ type: 'bsc_rpc_chain_mismatch', title, body });
         await trackTelegram(title, body, `bsc_rpc_mismatch:${chainRes.mismatches.join('|').slice(0, 64)}`);
       }
+      if (activeBscRpcUrls.length < 2) {
+        scanOk = false;
+        const title = `WARNING: WATCHTOWER BSC RPC QUORUM DEGRADED (${network})`;
+        const body =
+          `Only ${activeBscRpcUrls.length} distinct BSC Mainnet (chainId 56) RPC endpoint verified (need >=2).\n` +
+          `Continuing scan on surviving endpoint(s) while suppressing heartbeat until quorum recovers!`;
+        alerts.push({ type: 'bsc_rpc_quorum_degraded', verifiedCount: activeBscRpcUrls.length, title, body });
+        await trackTelegram(title, body, 'bsc_rpc_quorum_degraded');
+      }
     }
-    const latestHex = await bscRpcCall(activeBscRpcUrls, 'eth_blockNumber', [], fetchFn);
-    latestBlock = Number(parseStrictHexQuantity(latestHex, 'eth_blockNumber'));
+    if (isMainnet && activeBscRpcUrls.length >= 2) {
+      const tipSettled = await Promise.allSettled(
+        activeBscRpcUrls.slice(0, 2).map(async (url) =>
+          Number(parseStrictHexQuantity(await bscRpcCallSingle(url, 'eth_blockNumber', [], fetchFn), 'eth_blockNumber'))
+        )
+      );
+      const tips = tipSettled.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+      if (tips.length === 0) {
+        throw new Error('All verified BSC RPCs failed eth_blockNumber');
+      }
+      if (tips.length >= 2) {
+        latestBlock = Math.min(tips[0], tips[1]);
+        if (Math.abs(tips[0] - tips[1]) > 50) {
+          scanOk = false;
+          const title = `WARNING: WATCHTOWER BSC RPC TIP DIVERGENCE (${network})`;
+          const body = `Verified BSC RPCs disagree on chain tip (${tips[0]} vs ${tips[1]}); scanning up to conservative min=${latestBlock} and holding heartbeat.`;
+          alerts.push({ type: 'bsc_rpc_tip_divergence', tips, title, body });
+          await trackTelegram(title, body, 'bsc_rpc_tip_divergence');
+        }
+      } else {
+        latestBlock = tips[0];
+        scanOk = false;
+        const title = `WARNING: WATCHTOWER BSC RPC QUORUM DEGRADED (${network})`;
+        const body = `Only 1 of ${activeBscRpcUrls.length} verified BSC RPCs answered eth_blockNumber; suppressing heartbeat.`;
+        alerts.push({ type: 'bsc_rpc_quorum_degraded', title, body });
+        await trackTelegram(title, body, 'bsc_rpc_quorum_degraded');
+      }
+    } else {
+      const latestHex = await bscRpcCall(activeBscRpcUrls, 'eth_blockNumber', [], fetchFn);
+      latestBlock = Number(parseStrictHexQuantity(latestHex, 'eth_blockNumber'));
+    }
     const cursorKey = `last_verified_block:${network}:${vaultAddr.toLowerCase()}`;
     let storedLastBlock = null;
     let checkpointReadOk = true;
-    let checkpointPersistOk = true;
     if (hasValidKv) {
       // rc-14 (Astra RC13-M-01): NEVER swallow KV read exceptions or treat corrupt/unavailable checkpoints as first-run!
       let rawCursor;
@@ -902,7 +1049,7 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
           `Could not read durable cursor "${cursorKey}" from WATCHTOWER_KV: ${kvReadErr?.message || kvReadErr}.\n` +
           `Refusing fallback scan so historical blocks are NEVER skipped; suppressing heartbeat!`;
         alerts.push({ type: 'kv_read_error', title, body });
-        await trackTelegram(title, body);
+        await trackTelegram(title, body, 'kv_read_error');
       }
       if (checkpointReadOk && rawCursor !== null && rawCursor !== undefined) {
         const trimmed = String(rawCursor).trim();
@@ -914,7 +1061,7 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
             `Durable cursor "${cursorKey}" contains invalid non-integer value ("${trimmed.slice(0, 64)}").\n` +
             `Refusing fallback scan and preserving KV state; inspect manually before resuming!`;
           alerts.push({ type: 'kv_corrupt_cursor', title, body });
-          await trackTelegram(title, body);
+          await trackTelegram(title, body, 'kv_corrupt_cursor');
         } else {
           storedLastBlock = Number(trimmed);
         }
@@ -927,7 +1074,7 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     let cursorValid = true;
     if (storedLastBlock !== null) {
       if (storedLastBlock > latestBlock) {
-        // rc-14 (Astra RC13-M-01): Cursor ahead of reported BSC tip indicates stale RPC or corrupt checkpoint — fail degraded!
+        // rc-14 (Astra RC13-M-01) + rc-15 (Hunt #26 L-26-1): Cursor ahead of reported BSC tip indicates stale RPC or corrupt checkpoint — fail degraded with stable dedupe key!
         cursorValid = false;
         scanOk = false;
         const title = `WARNING: WATCHTOWER CURSOR AHEAD OF BSC TIP (${network})`;
@@ -935,7 +1082,7 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
           `Stored cursor (${storedLastBlock}) is ahead of BSC RPC latestBlock (${latestBlock}).\n` +
           `Refusing to advance/overwrite cursor and suppressing heartbeat until BSC RPC catches up or cursor is audited!`;
         alerts.push({ type: 'cursor_ahead_of_tip', storedLastBlock, latestBlock, title, body });
-        await trackTelegram(title, body, `cursor_ahead:${storedLastBlock}:${latestBlock}`);
+        await trackTelegram(title, body, `cursor_ahead:${storedLastBlock}`);
       } else if (storedLastBlock === latestBlock) {
         // Hunt #11 M-4: Equal stored cursor is a clean no-op (NEVER fall back to re-scanning LOOKBACK_BLOCKS!)
         fromBlock = latestBlock + 1;
@@ -974,8 +1121,7 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
         }
       }
     } else if (/^\d+$/.test(cleanDeployBlock) && Number.isSafeInteger(Number(cleanDeployBlock))) {
-      // rc-14 (Astra RC13-M-01): Explicit first-run seed strictly from configured BSC_VAULT_DEPLOY_BLOCK
-      // (no implicit latestBlock - LOOKBACK_BLOCKS fallback on Mainnet!)
+      // rc-14 (Astra RC13-M-01) + rc-15 (Hunt #26 L-26-3): Explicit first-run seed strictly from configured BSC_VAULT_DEPLOY_BLOCK!
       const deployBlock = Number(cleanDeployBlock);
       if (deployBlock > latestBlock) {
         cursorValid = false;
@@ -983,7 +1129,17 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
         const title = `CRITICAL: WATCHTOWER DEPLOY BLOCK AHEAD OF BSC TIP (${network})`;
         const body = `Configured BSC_VAULT_DEPLOY_BLOCK (${deployBlock}) is ahead of latestBlock (${latestBlock}).`;
         alerts.push({ type: 'deploy_block_ahead_of_tip', deployBlock, latestBlock, title, body });
-        await trackTelegram(title, body);
+        await trackTelegram(title, body, `deploy_block_ahead:${deployBlock}`);
+      } else if (isMainnet && latestBlock - deployBlock > MAX_INITIAL_SEED_LAG_BLOCKS) {
+        cursorValid = false;
+        scanOk = false;
+        const title = `CRITICAL: WATCHTOWER DEPLOY BLOCK TOO STALE FOR FRESH SEED (${network})`;
+        const body =
+          `Configured BSC_VAULT_DEPLOY_BLOCK (${deployBlock}) is ${latestBlock - deployBlock} blocks behind BSC tip (${latestBlock}), ` +
+          `exceeding MAX_INITIAL_SEED_LAG_BLOCKS (${MAX_INITIAL_SEED_LAG_BLOCKS}).\n` +
+          `Verify deployments/bscMainnet.json deployedAtBlock (or seed verified cursor explicitly) before resuming!`;
+        alerts.push({ type: 'deploy_block_too_stale', deployBlock, latestBlock, title, body });
+        await trackTelegram(title, body, `deploy_block_too_stale:${deployBlock}`);
       } else {
         fromBlock = deployBlock;
         scanEndBlock = Math.min(latestBlock, fromBlock + MAX_BLOCKS_PER_CYCLE - 1);
@@ -1066,13 +1222,30 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
       const fromHex = `0x${start.toString(16)}`;
       const toHex = `0x${end.toString(16)}`;
 
-      // 2a+2b. Single merged eth_getLogs call per chunk for BOTH Vault Withdrawn + governance events (cuts subrequests by 33%!)
-      const vaultLogs = await bscRpcCall(
+      // 2a+2b. Merged eth_getLogs call per chunk for BOTH Vault Withdrawn + governance events,
+      // cross-checked across >=2 distinct chain-verified BSC RPCs on Mainnet (rc-15 Hunt #26 M-26-1)!
+      const vaultLogsRes = await bscGetLogsCrossChecked(
         activeBscRpcUrls,
-        'eth_getLogs',
-        [{ address: vaultAddr, fromBlock: fromHex, toBlock: toHex, topics: [vaultAllTopics] }],
-        fetchFn
+        { address: vaultAddr, fromBlock: fromHex, toBlock: toHex, topics: [vaultAllTopics] },
+        fetchFn,
+        { crossCheck: isMainnet }
       );
+      if (isMainnet && vaultLogsRes.diverged) {
+        scanOk = false;
+        const title = `WARNING: WATCHTOWER BSC RPC LOG DIVERGENCE (${network})`;
+        const body =
+          `Verified BSC RPC endpoints disagreed on Vault eth_getLogs for blocks [${start}..${end}].\n` +
+          `Merged union of all returned logs (processing every event) and suppressed heartbeat — inspect RPC providers!`;
+        alerts.push({ type: 'bsc_rpc_log_divergence', scope: 'vault', fromBlock: start, toBlock: end, title, body });
+        await trackTelegram(title, body, `bsc_log_div:vault:${start}`);
+      } else if (isMainnet && vaultLogsRes.respondingCount < 2) {
+        scanOk = false;
+        const title = `WARNING: WATCHTOWER BSC RPC QUORUM DEGRADED (${network})`;
+        const body = `Only ${vaultLogsRes.respondingCount} verified BSC RPC answered Vault eth_getLogs [${start}..${end}]; suppressing heartbeat.`;
+        alerts.push({ type: 'bsc_rpc_quorum_degraded', scope: 'vault', fromBlock: start, toBlock: end, title, body });
+        await trackTelegram(title, body, 'bsc_rpc_quorum_degraded');
+      }
+      const vaultLogs = vaultLogsRes.logs;
       for (const log of vaultLogs || []) {
         const t0 = String(log.topics?.[0] || '').toLowerCase();
         if (t0 === TOPICS.WITHDRAWN) {
@@ -1130,14 +1303,30 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
         }
       }
 
-      // 2c. Timelock CallScheduled / CallExecuted logs
+      // 2c. Timelock CallScheduled / CallExecuted logs (also cross-checked across >=2 BSC RPCs on Mainnet!)
       if (timelockAddr) {
-        const tlLogs = await bscRpcCall(
+        const tlLogsRes = await bscGetLogsCrossChecked(
           activeBscRpcUrls,
-          'eth_getLogs',
-          [{ address: timelockAddr, fromBlock: fromHex, toBlock: toHex, topics: [tlTopics] }],
-          fetchFn
+          { address: timelockAddr, fromBlock: fromHex, toBlock: toHex, topics: [tlTopics] },
+          fetchFn,
+          { crossCheck: isMainnet }
         );
+        if (isMainnet && tlLogsRes.diverged) {
+          scanOk = false;
+          const title = `WARNING: WATCHTOWER BSC RPC LOG DIVERGENCE (${network})`;
+          const body =
+            `Verified BSC RPC endpoints disagreed on Timelock eth_getLogs for blocks [${start}..${end}].\n` +
+            `Merged union of all returned logs and suppressed heartbeat — inspect RPC providers!`;
+          alerts.push({ type: 'bsc_rpc_log_divergence', scope: 'timelock', fromBlock: start, toBlock: end, title, body });
+          await trackTelegram(title, body, `bsc_log_div:timelock:${start}`);
+        } else if (isMainnet && tlLogsRes.respondingCount < 2) {
+          scanOk = false;
+          const title = `WARNING: WATCHTOWER BSC RPC QUORUM DEGRADED (${network})`;
+          const body = `Only ${tlLogsRes.respondingCount} verified BSC RPC answered Timelock eth_getLogs [${start}..${end}]; suppressing heartbeat.`;
+          alerts.push({ type: 'bsc_rpc_quorum_degraded', scope: 'timelock', fromBlock: start, toBlock: end, title, body });
+          await trackTelegram(title, body, 'bsc_rpc_quorum_degraded');
+        }
+        const tlLogs = tlLogsRes.logs;
         for (const log of tlLogs || []) {
           const evName = log.topics?.[0] === TOPICS.CALL_SCHEDULED ? 'CallScheduled' : 'CallExecuted';
           const title = `BRIDGE TIMELOCK ${evName} (${network})`;
@@ -1162,14 +1351,13 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
         try {
           await kv.put(cursorKey, String(nextCursorBlock));
         } catch (kvWriteErr) {
-          checkpointPersistOk = false;
           scanOk = false;
           const title = `CRITICAL: WATCHTOWER KV CHECKPOINT WRITE FAILED (${network})`;
           const body =
             `Could not persist durable cursor "${cursorKey}"=${nextCursorBlock} to WATCHTOWER_KV: ${kvWriteErr?.message || kvWriteErr}.\n` +
             `Suppressing dead-man's-switch heartbeat until checkpoint persistence recovers!`;
           alerts.push({ type: 'kv_write_error', nextCursorBlock, title, body });
-          await trackTelegram(title, body);
+          await trackTelegram(title, body, 'kv_write_error');
         }
       }
     }

@@ -233,7 +233,7 @@ function makeSolvencyMockFetch({
         }),
       };
     }
-    if (s.includes('bsc-rpc.test')) {
+    if (s.includes('bsc-rpc')) {
       const body = JSON.parse(opts.body);
       if (body.method === 'eth_chainId') {
         return { ok: true, status: 200, json: async () => ({ result: '0x38' }) };
@@ -305,8 +305,9 @@ const mainnetBaseEnv = {
   ...env,
   SIRIUS_NETWORK: 'mainnet',
   ALERT_ON_RESERVE_DEFICIT: 'true',
+  BSC_RPC_URLS: 'https://bsc-rpc-1.test,https://bsc-rpc-2.test',
   BSC_USDT_ADDRESS: CANONICAL_MAINNET_USDT,
-  BSC_VAULT_DEPLOY_BLOCK: '0',
+  BSC_VAULT_DEPLOY_BLOCK: '100',
   SIRIUS_RPC_URLS: 'https://sirius-rpc-1.test,https://sirius-rpc-2.test',
   SIRIUS_BRIDGE_ADDRESS: VALID_MAINNET_BRIDGE,
   SIRIUS_HOT_FLOAT_ADDRESS: VALID_MAINNET_HOT_FLOAT,
@@ -533,7 +534,7 @@ const mainnetBaseEnv = {
     if (s.includes('/account/')) {
       return { ok: false, status: 404 };
     }
-    if (s.includes('bsc-rpc.test')) {
+    if (s.includes('bsc-rpc')) {
       const body = JSON.parse(opts.body);
       if (body.method === 'eth_chainId') return { ok: true, status: 200, json: async () => ({ result: '0x38' }) };
       if (body.method === 'eth_blockNumber') return { ok: true, status: 200, json: async () => ({ result: '0x200' }) };
@@ -602,7 +603,7 @@ const mainnetBaseEnv = {
       hb10b = true;
       return { ok: true, status: 200 };
     }
-    if (s.includes('bsc-rpc.test')) {
+    if (s.includes('bsc-rpc')) {
       throw new Error('BSC RPC unreachable');
     }
     return mockFetch(u, o);
@@ -722,7 +723,7 @@ const mainnetBaseEnv = {
       hb12 = true;
       return { ok: true, status: 200 };
     }
-    if (s.includes('bsc-rpc.test')) {
+    if (s.includes('bsc-rpc')) {
       const body = JSON.parse(o.body);
       if (body.method === 'eth_chainId') {
         return { ok: true, status: 200, json: async () => ({ result: '0x61' }) }; // BSC Testnet 97 on Mainnet!
@@ -780,7 +781,7 @@ const mainnetBaseEnv = {
     if (s.includes('/api/clob/health')) return { ok: true, status: 200, json: async () => ({ ok: true, network: 'testnet2' }) };
     if (s.includes('api.telegram.org')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
     if (s.includes('hc-ping.com')) return { ok: true, status: 200 };
-    if (s.includes('bsc-rpc.test')) {
+    if (s.includes('bsc-rpc')) {
       const body = JSON.parse(o.body);
       if (body.method === 'eth_blockNumber') return { ok: true, status: 200, json: async () => ({ result: '0x' + (10000).toString(16) }) };
       if (body.method === 'eth_getLogs') {
@@ -962,7 +963,7 @@ const mainnetBaseEnv = {
     if (s.includes('hc-ping.com')) return { ok: true, status: 200 };
     if (s.includes('/account/')) return { ok: true, status: 200, json: async () => ({ account: { mosaics: [] } }) };
     if (s.includes('/mosaic/')) return { ok: true, status: 200, json: async () => ({ mosaic: { supply: [0, 0] } }) };
-    if (s.includes('bsc-rpc.test')) {
+    if (s.includes('bsc-rpc')) {
       const body = JSON.parse(o.body);
       if (body.method === 'eth_chainId') return { ok: true, status: 200, json: async () => ({ result: '0x38' }) };
       if (body.method === 'eth_blockNumber') return { ok: true, status: 200, json: async () => ({ result: '0x' + (10000).toString(16) }) };
@@ -1072,7 +1073,7 @@ const mainnetBaseEnv = {
   const rSeed = await runWatchtowerCycle(
     { ...mainnetBaseEnv, BSC_VAULT_DEPLOY_BLOCK: '2000', WATCHTOWER_KV: freshKv },
     async (u, o = {}) => {
-      if (String(u).includes('bsc-rpc.test')) {
+      if (String(u).includes('bsc-rpc')) {
         const body = JSON.parse(o.body);
         if (body.method === 'eth_getLogs' && String(body.params[0].address).toLowerCase() === vaultAddr.toLowerCase()) {
           seedRanges.push([Number(BigInt(body.params[0].fromBlock)), Number(BigInt(body.params[0].toBlock))]);
@@ -1102,5 +1103,150 @@ const mainnetBaseEnv = {
   assert.strictEqual(rSameHostDiffPort.ok, false, 'Same hostname across ports must fail Mainnet >=2 distinct hostnames check');
   assert.strictEqual(rSameHostDiffPort.heartbeatOk, false);
   assert.ok(rSameHostDiffPort.missingBindings.some((b) => b.includes('SIRIUS_RPC_URLS')));
-  console.log('  [PASS] 19. rc-14 (Astra RC13-L-01): Same-hostname different-port URLs collapse to 1 endpoint and fail Mainnet quorum check\n');
+  console.log('  [PASS] 19. rc-14 (Astra RC13-L-01): Same-hostname different-port URLs collapse to 1 endpoint and fail Mainnet quorum check');
+}
+
+// 20. rc-15 (Hunt #26 M-26-1 exact PoC): Mainnet requires >=2 distinct BSC RPC hostnames & cross-checks eth_getLogs so a censoring primary CANNOT hide a forged Withdrawn!
+{
+  const dummyTg = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  // 20a. Single BSC RPC or same-host different-port BSC RPCs MUST fail Mainnet config gate
+  const rSingleBsc = await runWatchtowerCycle(
+    { ...mainnetBaseEnv, BSC_RPC_URLS: 'https://bsc-only.test', WATCHTOWER_KV: makeMemoryKv() },
+    dummyTg
+  );
+  assert.strictEqual(rSingleBsc.ok, false);
+  assert.strictEqual(rSingleBsc.error, 'WATCHTOWER_CONFIG_INCOMPLETE');
+  assert.ok(rSingleBsc.missingBindings.some((b) => b.includes('BSC_RPC_URLS')));
+
+  const rSameHostBsc = await runWatchtowerCycle(
+    { ...mainnetBaseEnv, BSC_RPC_URLS: 'https://bsc.test:8545,https://BSC.test.:8546', WATCHTOWER_KV: makeMemoryKv() },
+    dummyTg
+  );
+  assert.strictEqual(rSameHostBsc.ok, false);
+  assert.ok(rSameHostBsc.missingBindings.some((b) => b.includes('BSC_RPC_URLS')));
+
+  // 20b. Primary returns empty eth_getLogs (censoring), secondary holds a forged Withdrawn -> MUST catch CRITICAL unmatched withdrawal + log divergence + hold heartbeat!
+  const tg20 = [];
+  const forged20 = makeWithdrawnLog('EE'.repeat(32), ethers.parseEther('1'), '0x' + '66'.repeat(32), 500);
+  const fetch20 = async (u, o = {}) => {
+    const s = String(u);
+    if (s.includes('/api/clob/health')) return { ok: true, status: 200, json: async () => ({ ok: true, network: 'mainnet' }) };
+    if (s.includes('api.telegram.org')) {
+      tg20.push(JSON.parse(o.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (s.includes('hc-ping.com')) return { ok: true, status: 200 };
+    if (s.includes('/transactions/confirmed/')) return { ok: false, status: 404 };
+    if (s.includes('/account/')) return { ok: true, status: 200, json: async () => ({ account: { mosaics: [], publicKey: 'CC'.repeat(32) } }) };
+    if (s.includes('/mosaic/')) return { ok: true, status: 200, json: async () => ({ mosaic: { supply: [0, 0] } }) };
+    const body = JSON.parse(o.body);
+    if (body.method === 'eth_chainId') return { ok: true, status: 200, json: async () => ({ result: '0x38' }) };
+    if (body.method === 'eth_blockNumber') return { ok: true, status: 200, json: async () => ({ result: '0x200' }) };
+    if (body.method === 'eth_getBalance') return { ok: true, status: 200, json: async () => ({ result: '0x0' }) };
+    if (body.method === 'eth_call') return { ok: true, status: 200, json: async () => ({ result: '0x' + '0'.repeat(64) }) };
+    if (body.method === 'eth_getLogs') {
+      if (s.includes('bsc-b.test') && String(body.params[0].address).toLowerCase() === vaultAddr.toLowerCase()) {
+        return { ok: true, status: 200, json: async () => ({ result: [forged20] }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ result: [] }) };
+    }
+    throw new Error(`Unexpected URL in test 20: ${s}`);
+  };
+  const rCensored = await runWatchtowerCycle(
+    { ...mainnetBaseEnv, BSC_RPC_URLS: 'https://bsc-a.test,https://bsc-b.test', WATCHTOWER_KV: makeMemoryKv() },
+    fetch20
+  );
+  assert.strictEqual(rCensored.checkedWithdrawals, 1, 'Secondary RPC forged Withdrawn MUST be detected despite censoring primary');
+  assert.ok(rCensored.alerts.some((a) => a.type === 'unmatched_withdrawal'), 'Must raise CRITICAL unmatched_withdrawal');
+  assert.ok(rCensored.alerts.some((a) => a.type === 'bsc_rpc_log_divergence'), 'Must alert on BSC RPC log divergence');
+  assert.strictEqual(rCensored.heartbeatOk, false, 'Log divergence MUST suppress dead-man-switch heartbeat');
+  assert.ok(tg20.some((m) => m.text.includes('UNMATCHED BSC WITHDRAWAL')));
+  console.log('  [PASS] 20. rc-15 (Hunt #26 M-26-1): Mainnet enforces >=2 distinct BSC RPC hostnames & cross-checks logs against censoring primary');
+}
+
+// 21. rc-15 (Hunt #26 L-26-3): Mainnet rejects BSC_VAULT_DEPLOY_BLOCK="0" and implausibly stale fresh seeds (>500k behind tip)
+{
+  const dummyTg = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  const rZeroDeploy = await runWatchtowerCycle(
+    { ...mainnetBaseEnv, BSC_VAULT_DEPLOY_BLOCK: '0', WATCHTOWER_KV: makeMemoryKv() },
+    dummyTg
+  );
+  assert.strictEqual(rZeroDeploy.ok, false, 'BSC_VAULT_DEPLOY_BLOCK="0" must fail Mainnet config gate');
+  assert.strictEqual(rZeroDeploy.heartbeatOk, false);
+  assert.ok(rZeroDeploy.missingBindings.some((b) => b.includes('BSC_VAULT_DEPLOY_BLOCK')));
+
+  const rStaleSeed = await runWatchtowerCycle(
+    { ...mainnetBaseEnv, BSC_VAULT_DEPLOY_BLOCK: '100', WATCHTOWER_KV: makeMemoryKv() },
+    async (u, o = {}) => {
+      const s = String(u);
+      if (s.includes('/api/clob/health')) return { ok: true, status: 200, json: async () => ({ ok: true, network: 'mainnet' }) };
+      if (s.includes('api.telegram.org')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      if (s.includes('hc-ping.com')) return { ok: true, status: 200 };
+      if (s.includes('/account/')) return { ok: true, status: 200, json: async () => ({ account: { mosaics: [] } }) };
+      if (s.includes('/mosaic/')) return { ok: true, status: 200, json: async () => ({ mosaic: { supply: [0, 0] } }) };
+      const body = JSON.parse(o.body);
+      if (body.method === 'eth_chainId') return { ok: true, status: 200, json: async () => ({ result: '0x38' }) };
+      if (body.method === 'eth_blockNumber') return { ok: true, status: 200, json: async () => ({ result: '0x' + (1_000_000).toString(16) }) };
+      if (body.method === 'eth_getBalance') return { ok: true, status: 200, json: async () => ({ result: '0x0' }) };
+      if (body.method === 'eth_call') return { ok: true, status: 200, json: async () => ({ result: '0x' + '0'.repeat(64) }) };
+      throw new Error(`Unexpected URL in test 21: ${s}`);
+    }
+  );
+  assert.strictEqual(rStaleSeed.heartbeatOk, false);
+  assert.ok(rStaleSeed.alerts.some((a) => a.type === 'deploy_block_too_stale'), 'Implausibly stale deploy block must fail closed');
+  console.log('  [PASS] 21. rc-15 (Hunt #26 L-26-3): Rejects deployBlock=0 and implausibly stale fresh Mainnet seeds');
+}
+
+// 22. rc-15 (Hunt #26 L-26-1 exact PoC): KV-read outage & cursor-ahead alerts deduplicate across repeated cron ticks!
+{
+  let tip = 100;
+  const tg22 = [];
+  const fetch22 = async (u, o = {}) => {
+    const s = String(u);
+    if (s.includes('/api/clob/health')) return { ok: true, status: 200, json: async () => ({ ok: true, network: 'mainnet' }) };
+    if (s.includes('api.telegram.org')) {
+      tg22.push(JSON.parse(o.body).text || '');
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (s.includes('hc-ping.com')) return { ok: true, status: 200 };
+    if (s.includes('/account/')) return { ok: true, status: 200, json: async () => ({ account: { mosaics: [] } }) };
+    if (s.includes('/mosaic/')) return { ok: true, status: 200, json: async () => ({ mosaic: { supply: [0, 0] } }) };
+    const body = JSON.parse(o.body);
+    if (body.method === 'eth_chainId') return { ok: true, status: 200, json: async () => ({ result: '0x38' }) };
+    if (body.method === 'eth_blockNumber') return { ok: true, status: 200, json: async () => ({ result: '0x' + tip.toString(16) }) };
+    if (body.method === 'eth_getBalance') return { ok: true, status: 200, json: async () => ({ result: '0x0' }) };
+    if (body.method === 'eth_call') return { ok: true, status: 200, json: async () => ({ result: '0x' + '0'.repeat(64) }) };
+    if (body.method === 'eth_getLogs') return { ok: true, status: 200, json: async () => ({ result: [] }) };
+    throw new Error(`Unexpected URL in test 22: ${s}`);
+  };
+
+  // 22a. 3 ticks with broken KV -> only 1 CRITICAL kv_read_error Telegram alert (not 3!)
+  const brokenKv22 = {
+    get: async () => { throw new Error('KV GET failed'); },
+    put: async () => { throw new Error('KV PUT failed'); },
+  };
+  for (let i = 0; i < 3; i++) {
+    const r = await runWatchtowerCycle({ ...mainnetBaseEnv, WATCHTOWER_KV: brokenKv22 }, fetch22);
+    assert.strictEqual(r.heartbeatOk, false);
+  }
+  assert.strictEqual(
+    tg22.filter((t) => t.includes('KV CHECKPOINT READ FAILED')).length,
+    1,
+    'Repeated KV read outages must dedupe to 1 Telegram alert within cooldown'
+  );
+
+  // 22b. 3 ticks with cursor=500 above moving tip 100..102 -> only 1 cursor_ahead Telegram alert!
+  const aheadKv22 = makeMemoryKv({ [`last_verified_block:mainnet:${vaultAddr.toLowerCase()}`]: '500' });
+  tg22.length = 0;
+  for (let i = 0; i < 3; i++) {
+    tip = 100 + i;
+    const r = await runWatchtowerCycle({ ...mainnetBaseEnv, WATCHTOWER_KV: aheadKv22 }, fetch22);
+    assert.strictEqual(r.heartbeatOk, false);
+  }
+  assert.strictEqual(
+    tg22.filter((t) => t.includes('CURSOR AHEAD OF BSC TIP')).length,
+    1,
+    'Cursor-ahead alerts must key strictly on storedLastBlock (not moving latestBlock)'
+  );
+  console.log('  [PASS] 22. rc-15 (Hunt #26 L-26-1): KV outage & cursor-ahead alerts deduplicate cleanly across cron ticks\n');
 }
