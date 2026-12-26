@@ -1,46 +1,46 @@
-# Sirius DEX & BSC Bridge — Mainnet Private Solo Launch Runbook (`rc-13`)
+# Sirius DEX & BSC Bridge — Mainnet Private Solo Launch Runbook (`rc-14`)
 
-> **Release Discipline:** Never deploy untagged moving `main`. Deploy ONLY the exact frozen **`rc-13`** release tags recorded in Section 1 below.
+> **Release Discipline:** Never deploy untagged moving `main`. Deploy ONLY the exact frozen **`rc-14`** release tags recorded in Section 1 below.
 >
 > **Core Rule — Empty-Vault Gates First:** Every single safety control (Phone Pause + Safe Unpause, 48h Timelock `schedule + cancel`, ThinkPad Reboot + RAM Unlock, Mainnet External Watchtowers + real Telegram test alert, local ThinkPad `systemd` heartbeat, and 4–12 hours of quiet empty-vault observation) MUST pass **while the BSC Vault holds `$0`** — *before* you send your first real deposit!
 
 ---
 
-## 1. Frozen Release Candidate (`rc-13`) Verification
+## 1. Frozen Release Candidate (`rc-14`) Verification
 
-`rc-13` resolves every finding from the independent Astra AI pre-Mainnet audit (H-01, M-01 through M-08, L-01, L-02, and I-02) across both repositories before Mainnet contract deployment.
+`rc-14` closes the 3 residual Medium findings and 1 Low observation from Astra AI's independent `rc-13` remediation audit (0 Critical, 0 High remaining; zero Solidity contract changes since `rc-13`).
 
-| Repository | Deploy Tag | What Changed Since `rc-12` / `rc-12.1` |
+| Repository | Deploy Tag | What Changed Since `rc-13` |
 |---|---|---|
-| **`sirius-clob-backend`** | **`rc-13`** | **M-01:** On-chain NIST FIPS-202 SHA3-256 Sirius address checksum & exact network-byte verification (`SiriusAddressChecksum.sol`) in both `SiriusBridgeVault` & `DepositForwarderFactory` (plus standalone `SiriusDepositForwarder.sol` & Testnet 2 legacy factory compat). **M-02–M-05:** Hardened external Watchtower requiring canonical Mainnet USDT/BNB/inventory bindings, bounded sequential backlog catch-up (never skipping history), complete Sirius burn evidence + 2-node Mainnet quorum + confirmation floor, per-endpoint BSC `eth_chainId === 56` verification, and strict ABI uint256 parsing. **M-07:** Floor resting XPX remainder & side-safe quote rounding in `native_l1_exchange.js`. **M-08:** Already closed in `rc-11` (`Hunt #22 M-1`). **L-02:** `tmpfs noswap`, `EXIT/INT/TERM` secret-file shred traps, `ulimit -c 0`, and Mainnet unencrypted-swap fail-closed preflight in `unlock_thinkpad_ram_keys.sh`. **I-02:** Explicit daily withdrawal cap vs total deposit TVL cap wording. |
-| **`web-wallet-exchange`** | **`rc-13`** | **H-01:** Guardian fail-open fix in `public/guardian-pause.js` (uncorroborated singleton `PAUSED` treated as `UNKNOWN`, pinned-vault Pause button stays enabled, post-broadcast confirmation verifies exact `eth_getTransactionReceipt` + corroborated `paused()`). **M-01:** Updated `canonicalBridgePins.ts` with `rc-13` `SiriusDepositForwarder` bytecode (keeping live Testnet 2 factory compatibility). **M-06:** Atomic snapshot/rollback + remote public-key & readback verification in `changeAccountPassword.vue`. **M-07 & L-01:** Removed `+0.5 XPX` quantity slack & hidden worse-price allowance using exact BigInt rational checks + enforced resting order `duration <= 57600` in `nativeL1Exchange.ts`. |
+| **`sirius-clob-backend`** | **`rc-14`** | **RC13-M-01:** Watchtower requires durable `WATCHTOWER_KV` + explicit `BSC_VAULT_DEPLOY_BLOCK` on Mainnet, fails closed (no fallback scan, no cursor advance, `heartbeatOk=false`, CRITICAL alert) on KV read error, corrupt cursor, ahead-of-tip cursor, or KV write error. **RC13-L-01:** `dedupeDistinctHostUrls` normalizes on `URL.hostname` (ignoring `:port`) so same-host different-port URLs never count as independent endpoints. **L-02:** Tightened `unlock_thinkpad_ram_keys.sh` Mainnet swap check to require zero disk-backed swap (removing filename-based `*crypt*` heuristic). |
+| **`web-wallet-exchange`** | **`rc-14`** | **RC13-M-02:** Guardian receipt verification strictly requires canonical 32-byte `transactionHash`, 20-byte `to` matching captured vault, valid `blockHash`, `blockNumber > 0`, and `status === 0x1/0x0` (zero truthiness-skip); verifies `eth_chainId` per public RPC; locks `(capturedNet, capturedVault, capturedTxHash)` across confirmation polling & handles mid-flight UI network switches cleanly. **RC13-M-03:** Wallet-scoped encrypted remote harvesting keys are now stored inside the single `sw` wallet record and committed in one single atomic `localStorage.setItem('sw', ...)` write (crash-safe & atomic under persistent storage failure, with seamless legacy `sirius_remote_key_*` migration), plus `commitAtomicStorageWrites` verifies every rollback key via readback and surfaces explicit `RECOVERY REQUIRED` errors if rollback cannot complete. |
 
-**Tagging Commands (run on MacBook right after both `rc-13` PRs merge):**
+**Tagging Commands (run on MacBook right after both `rc-14` PRs merge):**
 ```bash
 # Backend (sirius-clob-backend)
 cd /Users/igorgoc/Projects/sirius-clob-backend && git checkout main && git pull --ff-only
-git tag -a rc-13 -m "rc-13: Astra AI audit remediation (M-01..M-07, L-02, I-02)" && git push origin rc-13
-git rev-parse --short 'rc-13^{commit}'
+git tag -a rc-14 -m "rc-14: Astra RC-13 residuals (RC13-M-01, RC13-L-01, L-02)" && git push origin rc-14
+git rev-parse --short 'rc-14^{commit}'
 
 # Frontend (web-wallet-exchange)
 cd /Users/igorgoc/Projects/web-wallet-exchange && git checkout main && git pull --ff-only
-git tag -a rc-13 -m "rc-13: Astra AI audit remediation (H-01, M-01, M-06, M-07, L-01)" && git push origin rc-13
-git rev-parse --short 'rc-13^{commit}'
+git tag -a rc-14 -m "rc-14: Astra RC-13 residuals (RC13-M-02, RC13-M-03)" && git push origin rc-14
+git rev-parse --short 'rc-14^{commit}'
 ```
 
-**Verify ThinkPad deploys exact `rc-13` tag:**
-> **Note:** Always dereference annotated tags with `^{commit}` (`rc-13^{commit}`), because plain `git rev-parse rc-13` prints the tag object SHA rather than the commit SHA.
+**Verify ThinkPad deploys exact `rc-14` tag:**
+> **Note:** Always dereference annotated tags with `^{commit}` (`rc-14^{commit}`), because plain `git rev-parse rc-14` prints the tag object SHA rather than the commit SHA.
 
 ```bash
 ssh sirius-server 'cd /opt/sirius-clob && git fetch --tags && \
   HEAD_SHA=$(git rev-parse --short HEAD) && \
-  TAG_SHA=$(git rev-parse --short "rc-13^{commit}") && \
-  echo "HEAD=$HEAD_SHA rc-13=$TAG_SHA" && \
+  TAG_SHA=$(git rev-parse --short "rc-14^{commit}") && \
+  echo "HEAD=$HEAD_SHA rc-14=$TAG_SHA" && \
   test "$HEAD_SHA" = "$TAG_SHA" && echo "TAG_MATCH=OK"'
 ```
 **Expected Output:**
 ```text
-HEAD=<7-char-rc-13-sha> rc-13=<same-7-char-rc-13-sha>
+HEAD=<7-char-rc-14-sha> rc-14=<same-7-char-rc-14-sha>
 TAG_MATCH=OK
 ```
 
@@ -192,7 +192,7 @@ unset BSC_BRIDGE_DEPLOYER_PK
    ssh -t sirius-server "sudo tailscale funnel reset && sudo tailscale status"
    ```
    Expected: `https://sirius-server.tail4843ae.ts.net` is no longer reachable from the internet (`curl` fails/refuses).
-2. **Stop Testnet soak stack, fast-forward `main` to `rc-13`, and verify exact tag:**
+2. **Stop Testnet soak stack, fast-forward `main` to `rc-14`, and verify exact tag:**
    ```bash
    ssh -t sirius-server "cd /opt/sirius-clob && sudo docker compose -f docker-compose.testnet-2of3-soak.yml down && sudo git checkout main && sudo git fetch origin main && sudo git fetch --tags origin && sudo git pull --ff-only origin main"
    ```
@@ -216,11 +216,11 @@ unset BSC_BRIDGE_DEPLOYER_PK
    ssh -t sirius-server "sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --seal"
    ```
    *(Use a fresh 5+ random word master passphrase; permanently delete temporary keys from MacBook right after!)*
-5. **Unlock RAM keys, build exact `rc-13` Mainnet image, start stack & verify:**
+5. **Unlock RAM keys, build exact `rc-14` Mainnet image, start stack & verify:**
    ```bash
    ssh -t sirius-server "sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --up && sudo bash /opt/sirius-clob/scripts/update_sirius.sh"
    ```
-   Expected: `[OK] Deployed HEAD (<sha>) matches exact release tag: rc-13` (zero untagged-HEAD warning), `network: "mainnet"`, `3/3` `bsc-signer-1..3` UP, and `[PASS] Zero plaintext bridge private keys found`.
+   Expected: `[OK] Deployed HEAD (<sha>) matches exact release tag: rc-14` (zero untagged-HEAD warning), `network: "mainnet"`, `3/3` `bsc-signer-1..3` UP, and `[PASS] Zero plaintext bridge private keys found`.
 6. **MANDATORY Mainnet Reboot + Unlock Drill:**
    ```bash
    ssh -t sirius-server "sudo reboot"
@@ -238,7 +238,7 @@ unset BSC_BRIDGE_DEPLOYER_PK
 ### GATE D (EMPTY VAULT = `$0`) — Mainnet External Watchtowers + Live Telegram Alert + 4–12h Observation
 
 1. **Switch Cloudflare External Watchtower (`cloudflare-watchtower/wrangler.toml`):**
-   - Set `SIRIUS_NETWORK = "mainnet"`, **`WATCHTOWER_API_BASE_URL = ""`** *(private solo mode — skips public API ping cleanly while running 100% of on-chain BSC + Sirius solvency checks!)*, `ALERT_ON_RESERVE_DEFICIT = "true"`, Mainnet `BSC_RPC_URLS`, `BSC_VAULT_ADDRESS`, `BSC_TIMELOCK_ADDRESS`, `BSC_USDT_ADDRESS = "0x55d398326f99059fF775485246999027B3197955"`, `SIRIUS_RPC_URLS = "https://betelgeuse.xpxsirius.io,https://arcturus.xpxsirius.io,https://aldebaran.xpxsirius.io"`, and your Mainnet Sirius addresses + mosaic IDs.
+   - Set `SIRIUS_NETWORK = "mainnet"`, **`WATCHTOWER_API_BASE_URL = ""`** *(private solo mode — skips public API ping cleanly while running 100% of on-chain BSC + Sirius solvency checks!)*, `ALERT_ON_RESERVE_DEFICIT = "true"`, Mainnet `BSC_RPC_URLS`, `BSC_VAULT_ADDRESS`, **`BSC_VAULT_DEPLOY_BLOCK = "<EXACT_DEPLOY_BLOCK_FROM_bscMainnet.json>"`** *(mandatory on Mainnet so KV seeds strictly from Vault deployment block with zero implicit lookback fallback!)*, `BSC_TIMELOCK_ADDRESS`, `BSC_USDT_ADDRESS = "0x55d398326f99059fF775485246999027B3197955"`, `SIRIUS_RPC_URLS = "https://betelgeuse.xpxsirius.io,https://arcturus.xpxsirius.io,https://aldebaran.xpxsirius.io"`, and your Mainnet Sirius addresses + mosaic IDs. Confirm `WATCHTOWER_KV` binding is attached.
    - Deploy: `cd cloudflare-watchtower && npx wrangler deploy`.
 2. **Switch GitHub Actions Watchtower Repository Variables** (`SIRIUS_NETWORK=mainnet`, Mainnet contract/mosaic addresses, `WATCHTOWER_API_BASE_URL=""` during private phase) and trigger **Run workflow** manually.
 3. **Verify a REAL Telegram test alert arrives on your phone:**

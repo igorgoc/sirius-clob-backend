@@ -90,8 +90,9 @@ check_swap_and_coredump_preflight() {
     while read -r dev _rest; do
       [ -z "$dev" ] && continue
       [ "$dev" = "Filename" ] && continue
-      # Allow zram (in-RAM compressed) or dm-crypt/mapper encrypted swap devices; flag raw files/partitions
-      if [[ "$dev" == /dev/zram* ]] || [[ "$dev" == /dev/mapper/*crypt* ]]; then
+      # rc-14 (Astra L-02): Only allow in-RAM compressed /dev/zram* on Mainnet (never trust device-name heuristics
+      # like /dev/mapper/*crypt* as proof of encryption; require zero disk-backed swap on Mainnet!).
+      if [[ "$dev" == /dev/zram* ]]; then
         continue
       fi
       unencrypted_swaps+=("$dev")

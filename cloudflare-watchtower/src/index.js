@@ -61,14 +61,16 @@ function parseList(raw) {
 }
 
 function dedupeDistinctHostUrls(urls) {
-  const seenHosts = new Set();
+  // rc-14 (Astra RC13-L-01): Normalize on URL.hostname (NOT URL.host, which includes :port)
+  // so two URLs on the same host with different ports never count as independent endpoints!
+  const seenHostnames = new Set();
   const out = [];
   for (const raw of urls) {
     try {
       const u = new URL(raw);
-      const host = u.host.toLowerCase();
-      if (!host || seenHosts.has(host)) continue;
-      seenHosts.add(host);
+      const hostname = u.hostname.toLowerCase().replace(/\.$/, '');
+      if (!hostname || seenHostnames.has(hostname)) continue;
+      seenHostnames.add(hostname);
       out.push(raw);
     } catch (_) {}
   }
@@ -753,6 +755,9 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
   const cleanColdIssuerAddr = String(env.SIRIUS_COLD_ISSUER_ADDRESS || '').replace(/[- ]/g, '').trim().toUpperCase();
   const cleanBnbMosaic = String(env.SIRIUS_BNB_MOSAIC_ID || '').replace(/^0x/i, '').trim().toUpperCase();
   const cleanUsdtMosaic = String(env.SIRIUS_USDT_MOSAIC_ID || '').replace(/^0x/i, '').trim().toUpperCase();
+  const cleanDeployBlock = String(env.BSC_VAULT_DEPLOY_BLOCK ?? '').trim();
+  const kv = env.WATCHTOWER_KV || null;
+  const hasValidKv = Boolean(kv && typeof kv.get === 'function' && typeof kv.put === 'function');
 
   if (rawBscRpcUrls.length === 0) {
     missingBindings.push('BSC_RPC_URLS');
@@ -760,7 +765,7 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
   if (distinctSiriusRpcUrls.length === 0) {
     missingBindings.push('SIRIUS_RPC_URLS');
   } else if (isMainnet && distinctSiriusRpcUrls.length < 2) {
-    missingBindings.push('SIRIUS_RPC_URLS (>=2 distinct hosts required on mainnet)');
+    missingBindings.push('SIRIUS_RPC_URLS (>=2 distinct hostnames required on mainnet)');
   }
   if (!/^0x[0-9a-fA-F]{40}$/.test(cleanVault)) {
     missingBindings.push('BSC_VAULT_ADDRESS');
@@ -772,7 +777,9 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     missingBindings.push('SIRIUS_BNB_MOSAIC_ID');
   }
   if (isMainnet) {
-    // rc-13 (Astra M-02): On Mainnet, BOTH canonical BNB & USDT, Timelock, and ALL bridge inventory addresses are mandatory!
+    // rc-13 (Astra M-02) + rc-14 (Astra RC13-M-01):
+    // On Mainnet, BOTH canonical BNB & USDT, Timelock, ALL bridge inventory addresses,
+    // durable WATCHTOWER_KV binding, and explicit BSC_VAULT_DEPLOY_BLOCK are mandatory!
     if (!cleanUsdtBsc || cleanUsdtBsc.toLowerCase() !== CANONICAL_BSC_MAINNET_USDT) {
       missingBindings.push(`BSC_USDT_ADDRESS (must equal canonical ${CANONICAL_BSC_MAINNET_USDT})`);
     }
@@ -787,6 +794,12 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     }
     if (!/^X[A-Z2-7]{39}$/.test(cleanColdIssuerAddr)) {
       missingBindings.push('SIRIUS_COLD_ISSUER_ADDRESS');
+    }
+    if (!hasValidKv) {
+      missingBindings.push('WATCHTOWER_KV (durable checkpoint storage required on mainnet)');
+    }
+    if (!/^\d+$/.test(cleanDeployBlock) || !Number.isSafeInteger(Number(cleanDeployBlock))) {
+      missingBindings.push('BSC_VAULT_DEPLOY_BLOCK (explicit vault deployment block integer required on mainnet)');
     }
   } else if (cleanUsdtBsc && !/^[0-9A-F]{16}$/.test(cleanUsdtMosaic)) {
     missingBindings.push('SIRIUS_USDT_MOSAIC_ID');
@@ -812,7 +825,6 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
   const rpcUrls = rawBscRpcUrls;
   const vaultAddr = cleanVault;
   const timelockAddr = cleanTimelock;
-  const kv = env.WATCHTOWER_KV || null;
 
   // 1. Check ThinkPad API liveness
   const health = await checkApiHealth(env, fetchFn);
@@ -875,20 +887,57 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     latestBlock = Number(parseStrictHexQuantity(latestHex, 'eth_blockNumber'));
     const cursorKey = `last_verified_block:${network}:${vaultAddr.toLowerCase()}`;
     let storedLastBlock = null;
-    if (kv && typeof kv.get === 'function') {
+    let checkpointReadOk = true;
+    let checkpointPersistOk = true;
+    if (hasValidKv) {
+      // rc-14 (Astra RC13-M-01): NEVER swallow KV read exceptions or treat corrupt/unavailable checkpoints as first-run!
+      let rawCursor;
       try {
-        const raw = await kv.get(cursorKey);
-        if (raw !== null && raw !== undefined && /^\d+$/.test(String(raw).trim())) {
-          storedLastBlock = Number(raw);
+        rawCursor = await kv.get(cursorKey);
+      } catch (kvReadErr) {
+        checkpointReadOk = false;
+        scanOk = false;
+        const title = `CRITICAL: WATCHTOWER KV CHECKPOINT READ FAILED (${network})`;
+        const body =
+          `Could not read durable cursor "${cursorKey}" from WATCHTOWER_KV: ${kvReadErr?.message || kvReadErr}.\n` +
+          `Refusing fallback scan so historical blocks are NEVER skipped; suppressing heartbeat!`;
+        alerts.push({ type: 'kv_read_error', title, body });
+        await trackTelegram(title, body);
+      }
+      if (checkpointReadOk && rawCursor !== null && rawCursor !== undefined) {
+        const trimmed = String(rawCursor).trim();
+        if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(Number(trimmed))) {
+          checkpointReadOk = false;
+          scanOk = false;
+          const title = `CRITICAL: WATCHTOWER KV CHECKPOINT CORRUPT (${network})`;
+          const body =
+            `Durable cursor "${cursorKey}" contains invalid non-integer value ("${trimmed.slice(0, 64)}").\n` +
+            `Refusing fallback scan and preserving KV state; inspect manually before resuming!`;
+          alerts.push({ type: 'kv_corrupt_cursor', title, body });
+          await trackTelegram(title, body);
+        } else {
+          storedLastBlock = Number(trimmed);
         }
-      } catch (_) {}
+      }
     }
 
+    if (checkpointReadOk) {
     let fromBlock = Math.max(0, latestBlock - LOOKBACK_BLOCKS);
     let scanEndBlock = latestBlock;
+    let cursorValid = true;
     if (storedLastBlock !== null) {
-      if (storedLastBlock >= latestBlock) {
-        // Hunt #11 M-4: Equal or ahead stored cursor must be a no-op (NEVER fall back to re-scanning LOOKBACK_BLOCKS!)
+      if (storedLastBlock > latestBlock) {
+        // rc-14 (Astra RC13-M-01): Cursor ahead of reported BSC tip indicates stale RPC or corrupt checkpoint — fail degraded!
+        cursorValid = false;
+        scanOk = false;
+        const title = `WARNING: WATCHTOWER CURSOR AHEAD OF BSC TIP (${network})`;
+        const body =
+          `Stored cursor (${storedLastBlock}) is ahead of BSC RPC latestBlock (${latestBlock}).\n` +
+          `Refusing to advance/overwrite cursor and suppressing heartbeat until BSC RPC catches up or cursor is audited!`;
+        alerts.push({ type: 'cursor_ahead_of_tip', storedLastBlock, latestBlock, title, body });
+        await trackTelegram(title, body, `cursor_ahead:${storedLastBlock}:${latestBlock}`);
+      } else if (storedLastBlock === latestBlock) {
+        // Hunt #11 M-4: Equal stored cursor is a clean no-op (NEVER fall back to re-scanning LOOKBACK_BLOCKS!)
         fromBlock = latestBlock + 1;
         scanEndBlock = storedLastBlock;
       } else {
@@ -924,7 +973,25 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
           scanEndBlock = latestBlock;
         }
       }
+    } else if (/^\d+$/.test(cleanDeployBlock) && Number.isSafeInteger(Number(cleanDeployBlock))) {
+      // rc-14 (Astra RC13-M-01): Explicit first-run seed strictly from configured BSC_VAULT_DEPLOY_BLOCK
+      // (no implicit latestBlock - LOOKBACK_BLOCKS fallback on Mainnet!)
+      const deployBlock = Number(cleanDeployBlock);
+      if (deployBlock > latestBlock) {
+        cursorValid = false;
+        scanOk = false;
+        const title = `CRITICAL: WATCHTOWER DEPLOY BLOCK AHEAD OF BSC TIP (${network})`;
+        const body = `Configured BSC_VAULT_DEPLOY_BLOCK (${deployBlock}) is ahead of latestBlock (${latestBlock}).`;
+        alerts.push({ type: 'deploy_block_ahead_of_tip', deployBlock, latestBlock, title, body });
+        await trackTelegram(title, body);
+      } else {
+        fromBlock = deployBlock;
+        scanEndBlock = Math.min(latestBlock, fromBlock + MAX_BLOCKS_PER_CYCLE - 1);
+        catchingUp = scanEndBlock < latestBlock;
+      }
     }
+
+    if (cursorValid) {
 
     const govTopics = [
       TOPICS.PAUSED,
@@ -1081,17 +1148,33 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
       }
     }
 
-    // Hunt #6 M-2 + Hunt #11 M-4 + rc-13 M-03: NEVER advance KV cursor past an unverified withdrawal OR past scanEndBlock!
+    // Hunt #6 M-2 + Hunt #11 M-4 + rc-13 M-03 + rc-14 RC13-M-01:
+    // NEVER advance KV cursor past an unverified withdrawal OR past scanEndBlock,
+    // and NEVER silently ignore KV checkpoint write failures (suppress heartbeat + alert!).
     const nextCursorBlock =
       firstUnverifiedBlock !== null
         ? Math.max(0, firstUnverifiedBlock - 1)
         : (storedLastBlock !== null ? Math.max(storedLastBlock, scanEndBlock) : scanEndBlock);
     scannedThroughBlock = nextCursorBlock;
-    if (kv && typeof kv.put === 'function' && Number.isFinite(nextCursorBlock) && nextCursorBlock >= 0) {
-      try {
-        await kv.put(cursorKey, String(nextCursorBlock));
-      } catch (_) {}
+    if (hasValidKv && Number.isFinite(nextCursorBlock) && nextCursorBlock >= 0) {
+      const shouldWriteCursor = storedLastBlock === null || nextCursorBlock !== storedLastBlock;
+      if (shouldWriteCursor) {
+        try {
+          await kv.put(cursorKey, String(nextCursorBlock));
+        } catch (kvWriteErr) {
+          checkpointPersistOk = false;
+          scanOk = false;
+          const title = `CRITICAL: WATCHTOWER KV CHECKPOINT WRITE FAILED (${network})`;
+          const body =
+            `Could not persist durable cursor "${cursorKey}"=${nextCursorBlock} to WATCHTOWER_KV: ${kvWriteErr?.message || kvWriteErr}.\n` +
+            `Suppressing dead-man's-switch heartbeat until checkpoint persistence recovers!`;
+          alerts.push({ type: 'kv_write_error', nextCursorBlock, title, body });
+          await trackTelegram(title, body);
+        }
+      }
     }
+    } // end cursorValid
+    } // end checkpointReadOk
     } catch (scanErr) {
       // Hunt #12 / Hunt #13 Info: Never crash silently on BSC RPC outage — alert Telegram and suppress heartbeat!
       // Pass a KV dedupeKey so repeated CRITICAL scan errors (e.g. public RPC HTTP 429) alert at most once/hour
