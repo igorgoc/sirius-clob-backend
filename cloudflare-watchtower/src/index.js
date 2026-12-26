@@ -973,9 +973,12 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
   };
   let latestBlock = null;
   let scannedThroughBlock = null;
+  let observedThroughBlock = null;
+  let verifiedThroughBlock = null;
   let catchingUp = false;
   let checkedWithdrawals = 0;
   let scanOk = true;
+  let tipQuorumOk = true;
   let verifiedMainnetBscUrls = null;
 
   // 2. Scan BSC Vault & Timelock events (persisted KV cursor + bounded sequential catch-up — NEVER skip historical blocks!)
@@ -994,10 +997,11 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
       }
       if (activeBscRpcUrls.length < 2) {
         scanOk = false;
+        tipQuorumOk = false;
         const title = `WARNING: WATCHTOWER BSC RPC QUORUM DEGRADED (${network})`;
         const body =
           `Only ${activeBscRpcUrls.length} distinct BSC Mainnet (chainId 56) RPC endpoint verified (need >=2).\n` +
-          `Continuing scan on surviving endpoint(s) while suppressing heartbeat until quorum recovers!`;
+          `Continuing scan on surviving endpoint(s) while retaining verified checkpoint and suppressing heartbeat until quorum recovers!`;
         alerts.push({ type: 'bsc_rpc_quorum_degraded', verifiedCount: activeBscRpcUrls.length, title, body });
         await trackTelegram(title, body, 'bsc_rpc_quorum_degraded');
       }
@@ -1016,16 +1020,18 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
         latestBlock = Math.min(tips[0], tips[1]);
         if (Math.abs(tips[0] - tips[1]) > 50) {
           scanOk = false;
+          tipQuorumOk = false;
           const title = `WARNING: WATCHTOWER BSC RPC TIP DIVERGENCE (${network})`;
-          const body = `Verified BSC RPCs disagree on chain tip (${tips[0]} vs ${tips[1]}); scanning up to conservative min=${latestBlock} and holding heartbeat.`;
+          const body = `Verified BSC RPCs disagree on chain tip (${tips[0]} vs ${tips[1]}); observing up to conservative min=${latestBlock}, retaining verified checkpoint, and holding heartbeat.`;
           alerts.push({ type: 'bsc_rpc_tip_divergence', tips, title, body });
           await trackTelegram(title, body, 'bsc_rpc_tip_divergence');
         }
       } else {
         latestBlock = tips[0];
         scanOk = false;
+        tipQuorumOk = false;
         const title = `WARNING: WATCHTOWER BSC RPC QUORUM DEGRADED (${network})`;
-        const body = `Only 1 of ${activeBscRpcUrls.length} verified BSC RPCs answered eth_blockNumber; suppressing heartbeat.`;
+        const body = `Only 1 of ${activeBscRpcUrls.length} verified BSC RPCs answered eth_blockNumber; retaining verified checkpoint and suppressing heartbeat.`;
         alerts.push({ type: 'bsc_rpc_quorum_degraded', title, body });
         await trackTelegram(title, body, 'bsc_rpc_quorum_degraded');
       }
@@ -1161,7 +1167,12 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     const tlTopics = [TOPICS.CALL_SCHEDULED, TOPICS.CALL_EXECUTED];
     const vaultAllTopics = [TOPICS.WITHDRAWN, ...govTopics];
     const govTopicsSet = new Set(govTopics);
-    let firstUnverifiedBlock = null;
+    // rc-16 (Astra RC15-M-01): Separate observed union scan progress from verified contiguous checkpoint progress.
+    // On Mainnet, a chunk advances `verifiedThroughBlock` ONLY if tip quorum, Vault log quorum, Timelock log quorum
+    // (when configured), and all Sirius burn checks in that chunk succeeded contiguously from the start of the window!
+    observedThroughBlock = storedLastBlock;
+    verifiedThroughBlock = storedLastBlock;
+    let contiguousVerified = !isMainnet || tipQuorumOk;
     const cycleSiriusChainHeights = new Map();
     // Resolve forbidden burn sender pubkeys at most once per cycle (prevents Workers 50-subrequest exhaustion!)
     let cycleForbiddenPubkeys = null;
@@ -1221,6 +1232,9 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
       const end = Math.min(scanEndBlock, start + CHUNK_SIZE - 1);
       const fromHex = `0x${start.toString(16)}`;
       const toHex = `0x${end.toString(16)}`;
+      let chunkVaultCorroborated = true;
+      let chunkTimelockCorroborated = true;
+      let chunkFirstUnverifiedWithdrawalBlock = null;
 
       // 2a+2b. Merged eth_getLogs call per chunk for BOTH Vault Withdrawn + governance events,
       // cross-checked across >=2 distinct chain-verified BSC RPCs on Mainnet (rc-15 Hunt #26 M-26-1)!
@@ -1232,16 +1246,18 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
       );
       if (isMainnet && vaultLogsRes.diverged) {
         scanOk = false;
+        chunkVaultCorroborated = false;
         const title = `WARNING: WATCHTOWER BSC RPC LOG DIVERGENCE (${network})`;
         const body =
           `Verified BSC RPC endpoints disagreed on Vault eth_getLogs for blocks [${start}..${end}].\n` +
-          `Merged union of all returned logs (processing every event) and suppressed heartbeat — inspect RPC providers!`;
+          `Processed union of all returned logs for immediate alerts, retained verified checkpoint, and suppressed heartbeat — inspect RPC providers!`;
         alerts.push({ type: 'bsc_rpc_log_divergence', scope: 'vault', fromBlock: start, toBlock: end, title, body });
         await trackTelegram(title, body, `bsc_log_div:vault:${start}`);
       } else if (isMainnet && vaultLogsRes.respondingCount < 2) {
         scanOk = false;
+        chunkVaultCorroborated = false;
         const title = `WARNING: WATCHTOWER BSC RPC QUORUM DEGRADED (${network})`;
-        const body = `Only ${vaultLogsRes.respondingCount} verified BSC RPC answered Vault eth_getLogs [${start}..${end}]; suppressing heartbeat.`;
+        const body = `Only ${vaultLogsRes.respondingCount} verified BSC RPC answered Vault eth_getLogs [${start}..${end}]; retaining verified checkpoint and suppressing heartbeat.`;
         alerts.push({ type: 'bsc_rpc_quorum_degraded', scope: 'vault', fromBlock: start, toBlock: end, title, body });
         await trackTelegram(title, body, 'bsc_rpc_quorum_degraded');
       }
@@ -1279,8 +1295,12 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
             alerts.push({ type: 'unmatched_withdrawal', title, body });
             await trackTelegram(title, body, `unmatched:${log.transactionHash}:${siriusTxHash}`);
           } else if (verdict.valid !== true) {
-            if (Number.isFinite(logBlock) && (firstUnverifiedBlock === null || logBlock < firstUnverifiedBlock)) {
-              firstUnverifiedBlock = logBlock;
+            scanOk = false;
+            if (
+              Number.isFinite(logBlock) &&
+              (chunkFirstUnverifiedWithdrawalBlock === null || logBlock < chunkFirstUnverifiedWithdrawalBlock)
+            ) {
+              chunkFirstUnverifiedWithdrawalBlock = logBlock;
             }
             const title = `WARNING: UNVERIFIABLE BSC WITHDRAWAL — DO NOT ASSUME SAFE (${network})`;
             const body =
@@ -1313,16 +1333,18 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
         );
         if (isMainnet && tlLogsRes.diverged) {
           scanOk = false;
+          chunkTimelockCorroborated = false;
           const title = `WARNING: WATCHTOWER BSC RPC LOG DIVERGENCE (${network})`;
           const body =
             `Verified BSC RPC endpoints disagreed on Timelock eth_getLogs for blocks [${start}..${end}].\n` +
-            `Merged union of all returned logs and suppressed heartbeat — inspect RPC providers!`;
+            `Processed union of all returned logs for immediate alerts, retained verified checkpoint, and suppressed heartbeat — inspect RPC providers!`;
           alerts.push({ type: 'bsc_rpc_log_divergence', scope: 'timelock', fromBlock: start, toBlock: end, title, body });
           await trackTelegram(title, body, `bsc_log_div:timelock:${start}`);
         } else if (isMainnet && tlLogsRes.respondingCount < 2) {
           scanOk = false;
+          chunkTimelockCorroborated = false;
           const title = `WARNING: WATCHTOWER BSC RPC QUORUM DEGRADED (${network})`;
-          const body = `Only ${tlLogsRes.respondingCount} verified BSC RPC answered Timelock eth_getLogs [${start}..${end}]; suppressing heartbeat.`;
+          const body = `Only ${tlLogsRes.respondingCount} verified BSC RPC answered Timelock eth_getLogs [${start}..${end}]; retaining verified checkpoint and suppressing heartbeat.`;
           alerts.push({ type: 'bsc_rpc_quorum_degraded', scope: 'timelock', fromBlock: start, toBlock: end, title, body });
           await trackTelegram(title, body, 'bsc_rpc_quorum_degraded');
         }
@@ -1335,23 +1357,41 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
           await trackTelegram(title, body, `tl_gov:${evName}:${log.transactionHash}:${log.logIndex ?? log.topics?.[1] ?? ''}`);
         }
       }
+
+      observedThroughBlock = end;
+      if (contiguousVerified) {
+        if (!chunkVaultCorroborated || !chunkTimelockCorroborated) {
+          // Do NOT promote degraded/divergent chunk into durable verified coverage; retain prior contiguous checkpoint.
+          contiguousVerified = false;
+        } else if (chunkFirstUnverifiedWithdrawalBlock !== null) {
+          const safeUpTo = Math.max(0, chunkFirstUnverifiedWithdrawalBlock - 1);
+          if (storedLastBlock !== null) {
+            verifiedThroughBlock = safeUpTo;
+          } else if (safeUpTo >= fromBlock) {
+            verifiedThroughBlock = safeUpTo;
+          }
+          contiguousVerified = false;
+        } else {
+          verifiedThroughBlock =
+            verifiedThroughBlock === null ? end : Math.max(verifiedThroughBlock, end);
+        }
+      }
     }
 
-    // Hunt #6 M-2 + Hunt #11 M-4 + rc-13 M-03 + rc-14 RC13-M-01:
-    // NEVER advance KV cursor past an unverified withdrawal OR past scanEndBlock,
+    // Hunt #6 M-2 + Hunt #11 M-4 + rc-13 M-03 + rc-14 RC13-M-01 + rc-16 RC15-M-01:
+    // NEVER advance KV cursor past an unverified withdrawal, degraded/divergent chunk, or tip quorum failure,
     // and NEVER silently ignore KV checkpoint write failures (suppress heartbeat + alert!).
-    const nextCursorBlock =
-      firstUnverifiedBlock !== null
-        ? Math.max(0, firstUnverifiedBlock - 1)
-        : (storedLastBlock !== null ? Math.max(storedLastBlock, scanEndBlock) : scanEndBlock);
+    const nextCursorBlock = verifiedThroughBlock;
     scannedThroughBlock = nextCursorBlock;
-    if (hasValidKv && Number.isFinite(nextCursorBlock) && nextCursorBlock >= 0) {
+    if (hasValidKv && nextCursorBlock !== null && Number.isFinite(nextCursorBlock) && nextCursorBlock >= 0) {
       const shouldWriteCursor = storedLastBlock === null || nextCursorBlock !== storedLastBlock;
       if (shouldWriteCursor) {
         try {
           await kv.put(cursorKey, String(nextCursorBlock));
         } catch (kvWriteErr) {
           scanOk = false;
+          verifiedThroughBlock = storedLastBlock;
+          scannedThroughBlock = storedLastBlock;
           const title = `CRITICAL: WATCHTOWER KV CHECKPOINT WRITE FAILED (${network})`;
           const body =
             `Could not persist durable cursor "${cursorKey}"=${nextCursorBlock} to WATCHTOWER_KV: ${kvWriteErr?.message || kvWriteErr}.\n` +
@@ -1410,13 +1450,17 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     }
   }
 
-  // 4. Hunt #11 M-4 + rc-13 M-03: Ping healthchecks.io dead-man's-switch ONLY when API health, solvency check (if enabled),
-  // BSC scan catch-up (no backlog), and Telegram alert delivery all succeeded without error!
+  // 4. Hunt #11 M-4 + rc-13 M-03 + rc-16 RC15-M-01: Ping healthchecks.io dead-man's-switch ONLY when API health,
+  // solvency check (if enabled), BSC scan quorum + verified durable checkpoint coverage up to latestBlock,
+  // and Telegram alert delivery all succeeded without error!
   let heartbeatOk = false;
   const hbUrl = String(env.WATCHTOWER_HEARTBEAT_URL || '').trim();
   const solvencyCheckClean = solvency === null || solvency.ok === true;
   const healthCheckClean = !health || health.ok === true;
-  if (hbUrl && scanOk && !catchingUp && solvencyCheckClean && healthCheckClean && !telegramDeliveryFailed) {
+  const checkpointCaughtUp =
+    !(rpcUrls.length > 0 && vaultAddr) ||
+    (verifiedThroughBlock !== null && latestBlock !== null && verifiedThroughBlock >= latestBlock);
+  if (hbUrl && scanOk && !catchingUp && checkpointCaughtUp && solvencyCheckClean && healthCheckClean && !telegramDeliveryFailed) {
     try {
       const hbRes = await fetchFn(hbUrl, { method: 'GET' });
       heartbeatOk = hbRes.ok;
@@ -1429,6 +1473,8 @@ export async function runWatchtowerCycle(env, fetchFn = fetch) {
     health,
     latestBlock,
     scannedThroughBlock,
+    verifiedThroughBlock,
+    observedThroughBlock,
     catchingUp,
     checkedWithdrawals,
     solvency,
