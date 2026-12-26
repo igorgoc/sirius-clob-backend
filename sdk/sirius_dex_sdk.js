@@ -1,19 +1,29 @@
 /**
  * Sirius DEX Standalone JavaScript/TypeScript SDK (100% Non-Custodial Native L1 CLOB)
  *
- * Exposes the complete programmatic Make / Take / Replace / Cancel / Sign / Announce
- * workflow for market makers, trading bots, and third-party wallets.
+ * Exposes the complete programmatic Make / Take / Replace / Cancel / Local-Verify /
+ * Local-Sign / Announce / Independent-Confirm workflow for market makers, trading bots,
+ * and third-party wallets.
  *
  * Security Invariants (Zero Blind Signing):
  * - Private keys NEVER leave the client process; transactions are signed locally using
  *   `tsjs-xpx-chain-sdk` (`ExchangeOffer`, `AddExchangeOffer`, `RemoveExchangeOffer`,
  *   or bundled atomic `AggregateComplete`).
- * - Enforces canonical network generationHash, pinned mosaic IDs, exact BigInt rational
- *   price limits (zero hidden worse-price slack), strict requested base caps, bounded
- *   resting-order durations [1, 57600], self-match prevention, hard 2 XPX maxFee ceiling,
- *   and pinned UI fee collector addresses.
- * - Supports announcing via the DEX relay (`POST /api/l1-exchange/announce`) OR directly
- *   to any Sirius L1 node (`PUT /transactions`).
+ * - Independent Caller Authorization (RC16-SDK-H-01): Every trade workflow (including
+ *   MARKET orders) requires an explicit, caller-approved worst-case `limitPrice` BEFORE
+ *   requesting a quote. The SDK NEVER falls back to server-returned quote prices.
+ * - Exact Arbitrary-Precision Decimal Verification (RC16-SDK-M-02): Canonical decimal
+ *   price strings are parsed directly into exact BigInt rationals without passing
+ *   through JavaScript `Number`. Strict zero-slack integer price comparisons apply by
+ *   default; 1-atomic-unit quantization tolerance and UI fees require explicit opt-in
+ *   and caller-approved caps (`maxUiFeeAtomic`, proportional to actual swept base).
+ * - Independent Confirmation Trust Model (RC16-SDK-M-03): Separates relay acceptance
+ *   (`finalized: false`) from confirmation, explicitly labels API-reported status
+ *   (`trustModel: 'api_reported'`), and supports independent multi-node Sirius L1
+ *   verification (`verifyConfirmationOnSiriusNodes`, checking canonical generationHash,
+ *   tx hash, inclusion height, signer, and confirmation depth across distinct nodes).
+ * - Transport Hardening: Mainnet enforces HTTPS and `redirect: 'error'` on all HTTP
+ *   calls (explicit `allowInsecureLocalhost: true` available for local dev only).
  */
 
 'use strict';
@@ -75,19 +85,44 @@ const FORBIDDEN_MAINNET_FEE_COLLECTORS = new Set([
   'XB3QOFNGGL7DENKPBW2RO3OVIXLOVLQ5F537V4JZ',
 ]);
 
+const VALID_ORDER_TYPES = Object.freeze(new Set(['LIMIT', 'MARKET', 'POST_ONLY', 'IOC']));
 const MAX_UINT64 = 18446744073709551615n;
 const MAX_OFFER_DURATION_BLOCKS = 57600n;
 const CLIENT_MAX_TX_FEE_ATOMIC = 2_000_000n;  // Hard 2 XPX outer maxFee cap
 const CLIENT_MAX_UI_FEE_ATOMIC = 10_000_000n; // Hard 10 XPX UI fee cap
-const ATOMIC_SCALE = 1_000_000;
+const MIN_UI_FEE_SWEEP_XPX_ATOMIC = 5_000_000n; // UI fee waived below 5 XPX swept
+const MAX_DECIMAL_INPUT_LEN = 128;
+const MAX_DECIMAL_EXPONENT = 60;
 
 function normalizePair(pairRaw) {
-  const norm = String(pairRaw || 'xpx_usdt').trim().toLowerCase().replace('/', '_');
+  const norm = String(pairRaw || '').trim().toLowerCase().replace('/', '_');
+  if (!norm) {
+    throw new Error('Trading pair is required (expected xpx_usdt, xpx_bnb, or bnb_usdt)');
+  }
   if (norm === 'usdt_bnb') {
     throw new Error("Unsupported pair 'usdt_bnb': use canonical pair 'bnb_usdt' (base=BNB, quote=USDT).");
   }
   if (norm !== 'xpx_usdt' && norm !== 'xpx_bnb' && norm !== 'bnb_usdt') {
     throw new Error(`Unsupported trading pair: ${pairRaw} (expected xpx_usdt, xpx_bnb, or bnb_usdt)`);
+  }
+  return norm;
+}
+
+function parseOrderTypeStrict(raw, defaultValue = null) {
+  if ((raw === undefined || raw === null || raw === '') && defaultValue !== null) {
+    return defaultValue;
+  }
+  const norm = String(raw ?? '').trim().toUpperCase();
+  if (!VALID_ORDER_TYPES.has(norm)) {
+    throw new Error(`Security refusal: unsupported orderType '${raw}' (expected LIMIT, MARKET, POST_ONLY, or IOC)`);
+  }
+  return norm;
+}
+
+function parseSideStrict(raw) {
+  const norm = String(raw ?? '').trim().toUpperCase();
+  if (norm !== 'BUY' && norm !== 'SELL') {
+    throw new Error(`Security refusal: invalid order side '${raw}' (expected BUY or SELL)`);
   }
   return norm;
 }
@@ -100,29 +135,8 @@ function normalizeAddress(raw) {
   return String(raw || '').replace(/[- ]/g, '').trim().toUpperCase();
 }
 
-function uint64FromDecimalStr(val) {
-  const s = String(val ?? '').trim();
-  if (!/^\d+$/.test(s)) {
-    throw new Error(`Invalid unsigned integer for UInt64: ${s}`);
-  }
-  const bi = BigInt(s);
-  if (bi > MAX_UINT64) {
-    throw new Error(`UInt64 overflow: ${s}`);
-  }
-  const low = Number(bi & 0xffffffffn);
-  const high = Number((bi >> 32n) & 0xffffffffn);
-  return new UInt64([low, high]);
-}
-
-function uint64PositiveFromDecimalStr(val, label) {
-  const bi = parsePositiveUint64BigInt(val, label);
-  const low = Number(bi & 0xffffffffn);
-  const high = Number((bi >> 32n) & 0xffffffffn);
-  return new UInt64([low, high]);
-}
-
 function parsePositiveUint64BigInt(val, label) {
-  const s = String(val ?? '').trim();
+  const s = typeof val === 'bigint' ? val.toString() : String(val ?? '').trim();
   if (!/^\d+$/.test(s)) {
     throw new Error(`Security refusal: ${label} must be a canonical unsigned integer (got ${s || 'empty'})`);
   }
@@ -133,6 +147,53 @@ function parsePositiveUint64BigInt(val, label) {
   return bi;
 }
 
+function parseNonNegativeUint64BigInt(val, label) {
+  const s = typeof val === 'bigint' ? val.toString() : String(val ?? '').trim();
+  if (!/^\d+$/.test(s)) {
+    throw new Error(`Security refusal: ${label} must be a canonical non-negative integer (got ${s || 'empty'})`);
+  }
+  const bi = BigInt(s);
+  if (bi < 0n || bi > MAX_UINT64) {
+    throw new Error(`Security refusal: ${label} (${s}) exceeds uint64 range`);
+  }
+  return bi;
+}
+
+function uint64FromBigInt(bi) {
+  if (typeof bi !== 'bigint' || bi < 0n || bi > MAX_UINT64) {
+    throw new Error(`UInt64 out of range: ${bi}`);
+  }
+  const low = Number(bi & 0xffffffffn);
+  const high = Number((bi >> 32n) & 0xffffffffn);
+  return new UInt64([low, high]);
+}
+
+function uint64FromDecimalStr(val) {
+  return uint64FromBigInt(parseNonNegativeUint64BigInt(val, 'UInt64'));
+}
+
+function uint64PositiveFromDecimalStr(val, label) {
+  return uint64FromBigInt(parsePositiveUint64BigInt(val, label));
+}
+
+function u64DtoToBigInt(dto) {
+  if (Array.isArray(dto) && dto.length === 2) {
+    const lo = Number(dto[0]);
+    const hi = Number(dto[1]);
+    if (!Number.isInteger(lo) || !Number.isInteger(hi) || lo < 0 || hi < 0 || lo > 0xffffffff || hi > 0xffffffff) {
+      throw new Error(`Invalid u64 DTO pair: ${JSON.stringify(dto)}`);
+    }
+    return BigInt(lo >>> 0) + (BigInt(hi >>> 0) << 32n);
+  }
+  if (typeof dto === 'string' && /^\d+$/.test(dto.trim())) {
+    return parseNonNegativeUint64BigInt(dto.trim(), 'u64');
+  }
+  if (typeof dto === 'number' && Number.isSafeInteger(dto) && dto >= 0) {
+    return BigInt(dto);
+  }
+  throw new Error(`Unsupported u64 DTO format: ${JSON.stringify(dto)}`);
+}
+
 function parseOfferTypeStrict(raw) {
   if (raw === 1 || raw === '1') return ExchangeOfferType.BUY_OFFER;
   if (raw === 0 || raw === '0') return ExchangeOfferType.SELL_OFFER;
@@ -140,7 +201,7 @@ function parseOfferTypeStrict(raw) {
 }
 
 function parseBoundedOfferDuration(val, label = 'offer duration') {
-  const s = String(val ?? '').trim();
+  const s = typeof val === 'bigint' ? val.toString() : String(val ?? '').trim();
   if (!/^[1-9]\d*$/.test(s)) {
     throw new Error(`Security refusal: ${label} must be a canonical positive integer (got ${s || 'empty'})`);
   }
@@ -153,59 +214,131 @@ function parseBoundedOfferDuration(val, label = 'offer duration') {
   return bi;
 }
 
-function parsePositiveDecimalToRational(value) {
-  const numVal = Number(value);
-  if (!Number.isFinite(numVal) || numVal <= 0) {
-    throw new Error(`Security refusal: expected positive finite price (got ${value})`);
+/**
+ * Parse a positive decimal string (or finite positive JS number) DIRECTLY into an exact
+ * arbitrary-precision BigInt rational `{ num, den, raw }` WITHOUT passing string inputs
+ * through JavaScript `Number` (RC16-SDK-M-02).
+ */
+function parsePositiveDecimalToRational(value, label = 'limitPrice') {
+  if (value === null || value === undefined || typeof value === 'boolean' || typeof value === 'object') {
+    throw new Error(`Security refusal: ${label} must be a positive canonical decimal string or number`);
   }
-  const raw = String(numVal).trim().toLowerCase();
-  const [mantissa, expPart] = raw.split('e');
-  const exp = expPart ? parseInt(expPart, 10) : 0;
-  const dotIdx = mantissa.indexOf('.');
-  let digits = dotIdx === -1 ? mantissa : mantissa.slice(0, dotIdx) + mantissa.slice(dotIdx + 1);
-  const fracLen = dotIdx === -1 ? 0 : mantissa.length - dotIdx - 1;
-  digits = digits.replace(/^0+/, '') || '0';
-  const netExp = exp - fracLen;
+  let raw;
+  if (typeof value === 'string') {
+    raw = value.trim();
+  } else if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) {
+      throw new Error(`Security refusal: ${label} must be a positive finite number (got ${value})`);
+    }
+    raw = String(value);
+  } else {
+    throw new Error(`Security refusal: ${label} has unsupported type (${typeof value})`);
+  }
+
+  if (!raw || raw.length > MAX_DECIMAL_INPUT_LEN) {
+    throw new Error(`Security refusal: ${label} is empty or exceeds ${MAX_DECIMAL_INPUT_LEN} characters`);
+  }
+  const m = /^(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(raw);
+  if (!m) {
+    throw new Error(`Security refusal: ${label} is not a canonical positive decimal (${raw})`);
+  }
+  const intPart = m[1];
+  const fracPart = m[2] || '';
+  const exp = m[3] ? parseInt(m[3], 10) : 0;
+  if (!Number.isSafeInteger(exp) || Math.abs(exp) > MAX_DECIMAL_EXPONENT) {
+    throw new Error(`Security refusal: ${label} exponent out of safe bounds (${exp})`);
+  }
+
+  const digits = (intPart + fracPart).replace(/^0+/, '');
+  if (!digits) {
+    throw new Error(`Security refusal: ${label} must be strictly positive (got ${raw})`);
+  }
+  const netExp = exp - fracPart.length;
   let num = BigInt(digits);
   let den = 1n;
   if (netExp >= 0) {
-    num *= BigInt('1' + '0'.repeat(netExp));
+    num *= 10n ** BigInt(netExp);
   } else {
-    den *= BigInt('1' + '0'.repeat(-netExp));
+    den *= 10n ** BigInt(-netExp);
   }
   if (num <= 0n || den <= 0n) {
-    throw new Error(`Security refusal: non-positive price rational for ${value}`);
+    throw new Error(`Security refusal: non-positive rational for ${label}`);
   }
-  return { num, den };
+  return { num, den, raw };
 }
 
+/**
+ * Convert a positive decimal string or finite positive number to floored atomic BigInt
+ * without floating-point precision loss for canonical decimal strings.
+ */
 function toAtomicFloor(amount, decimals = 6) {
-  const dec = Math.max(0, Math.min(18, Math.floor(Number(decimals))));
-  const raw = typeof amount === 'string' ? amount.trim() : String(amount ?? '').trim();
-  if (/^\d+(?:\.\d+)?$/.test(raw)) {
-    const [wholePart, fracPart = ''] = raw.split('.');
-    const paddedFrac = fracPart.slice(0, dec).padEnd(dec, '0');
-    const bi = BigInt(wholePart || '0') * 10n ** BigInt(dec) + BigInt(paddedFrac || '0');
-    if (bi <= 0n) {
-      throw new Error(`Invalid positive amount: ${amount}`);
+  const dec = Math.floor(Number(decimals));
+  if (!Number.isInteger(dec) || dec < 0 || dec > 18) {
+    throw new Error(`Invalid decimals: ${decimals}`);
+  }
+  const { num, den } = parsePositiveDecimalToRational(amount, 'amount');
+  const scaled = (num * 10n ** BigInt(dec)) / den;
+  if (scaled <= 0n || scaled > MAX_UINT64) {
+    throw new Error(`Invalid atomic amount (must be in [1, MAX_UINT64], got ${scaled})`);
+  }
+  return scaled;
+}
+
+function validateEndpointUrl(rawUrl, { networkName = 'testnet2', allowInsecureLocalhost = false, label = 'endpoint URL' } = {}) {
+  const s = String(rawUrl || '').trim();
+  if (!s) {
+    throw new Error(`Security refusal: ${label} is required`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch (_) {
+    throw new Error(`Security refusal: invalid ${label} (${s})`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`Security refusal: ${label} must not embed credentials`);
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (proto !== 'https:' && proto !== 'http:') {
+    throw new Error(`Security refusal: ${label} must use https:// or http:// (got ${proto})`);
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  if (!host) {
+    throw new Error(`Security refusal: ${label} missing hostname`);
+  }
+  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  if (networkName === 'mainnet' && proto !== 'https:') {
+    if (!(allowInsecureLocalhost && isLoopback)) {
+      throw new Error(
+        `Security refusal: Mainnet ${label} MUST use https:// (got ${s}; set allowInsecureLocalhost: true only for local loopback dev)`
+      );
     }
-    return bi;
   }
-  const n = Number(amount);
-  if (!Number.isFinite(n) || n <= 0) {
-    throw new Error(`Invalid positive amount: ${amount}`);
+  return { normalized: s.replace(/\/+$/, ''), hostname: host };
+}
+
+function dedupeDistinctHostUrls(urls, opts) {
+  const out = [];
+  const seenHosts = new Set();
+  for (const raw of Array.isArray(urls) ? urls : []) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) continue;
+    const { normalized, hostname } = validateEndpointUrl(trimmed, opts);
+    if (seenHosts.has(hostname)) continue;
+    seenHosts.add(hostname);
+    out.push({ url: normalized, hostname });
   }
-  const scale = 10 ** dec;
-  const bi = BigInt(Math.floor(n * scale + 1e-9));
-  if (bi <= 0n) {
-    throw new Error(`Invalid positive amount: ${amount}`);
-  }
-  return bi;
+  return out;
 }
 
 function resolveNetworkConfig(network, overrides = {}) {
   const key = String(network || 'testnet2').trim().toLowerCase();
-  const base = key === 'mainnet' || key === '184' ? SIRIUS_NETWORKS.mainnet : key === 'testnet2' || key === '168' ? SIRIUS_NETWORKS.testnet2 : null;
+  const base =
+    key === 'mainnet' || key === '184'
+      ? SIRIUS_NETWORKS.mainnet
+      : key === 'testnet2' || key === '168'
+        ? SIRIUS_NETWORKS.testnet2
+        : null;
   if (!base) {
     throw new Error(`Unsupported Sirius network '${network}' (expected 'testnet2' or 'mainnet')`);
   }
@@ -296,7 +429,7 @@ function buildSingleTransaction(desc, netType, maxFee) {
           uint64PositiveFromDecimalStr(o.mosaicAmount ?? '', 'add offer mosaicAmount'),
           uint64PositiveFromDecimalStr(o.cost ?? '', 'add offer cost'),
           parseOfferTypeStrict(o.type),
-          uint64FromDecimalStr(parseBoundedOfferDuration(o.duration, 'offer duration').toString())
+          uint64FromBigInt(parseBoundedOfferDuration(o.duration, 'offer duration'))
         )
     );
     return AddExchangeOfferTransaction.create(Deadline.create(), offers, netType, maxFee);
@@ -331,8 +464,36 @@ function buildSingleTransaction(desc, netType, maxFee) {
 }
 
 /**
+ * Exact BigInt price comparison helper.
+ * Default (`allowOneAtomicUnitRounding = false`): strict zero-slack rational bound.
+ * When explicitly opted in (`allowOneAtomicUnitRounding = true`): permits at most 1 atomic
+ * unit (10^-6) quantization slack on Catapult integer offer amounts.
+ */
+function assertPriceWithinLimit({ side, quoteAtomic, baseAtomic, limitNum, limitDen, limitRaw, allowOneAtomicUnitRounding, context }) {
+  if (side === 'BUY') {
+    const allowedMax = allowOneAtomicUnitRounding
+      ? baseAtomic * limitNum + limitDen
+      : baseAtomic * limitNum;
+    if (quoteAtomic * limitDen > allowedMax) {
+      throw new Error(
+        `Security refusal: ${context} BUY price (${quoteAtomic.toString()}/${baseAtomic.toString()}) exceeds limitPrice (${limitRaw})`
+      );
+    }
+  } else {
+    const lhs = allowOneAtomicUnitRounding ? (quoteAtomic + 1n) * limitDen : quoteAtomic * limitDen;
+    if (lhs < baseAtomic * limitNum) {
+      throw new Error(
+        `Security refusal: ${context} SELL price (${quoteAtomic.toString()}/${baseAtomic.toString()}) is below limitPrice (${limitRaw})`
+      );
+    }
+  }
+}
+
+/**
  * Verify every economic, mosaic, network, fee, duration, and direction bound on an unsigned
  * `txPlan` before constructing or signing any Catapult transaction.
+ *
+ * Returns exact decoded BigInt economics for caller auditing/logging.
  */
 function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
   if (!txPlan || !Array.isArray(txPlan.transactions) || txPlan.transactions.length === 0) {
@@ -348,12 +509,8 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
   if (genHash !== netCfg.generationHash) {
     throw new Error('Security refusal: txPlan generationHash does not match canonical Sirius network generation hash');
   }
-  const maxFeeRaw = String(txPlan.maxFeeAtomic ?? '150000').trim();
-  if (!/^\d+$/.test(maxFeeRaw)) {
-    throw new Error(`Security refusal: malformed txPlan maxFeeAtomic (${maxFeeRaw})`);
-  }
-  const maxFeeBi = BigInt(maxFeeRaw);
-  if (maxFeeBi <= 0n || maxFeeBi > CLIENT_MAX_TX_FEE_ATOMIC) {
+  const maxFeeBi = parsePositiveUint64BigInt(txPlan.maxFeeAtomic ?? '150000', 'txPlan maxFeeAtomic');
+  if (maxFeeBi > CLIENT_MAX_TX_FEE_ATOMIC) {
     throw new Error(`Security refusal: txPlan maxFeeAtomic (${maxFeeBi}) exceeds local 2 XPX safety cap`);
   }
 
@@ -391,13 +548,9 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
       if (mHex !== netCfg.xpxMosaicId) {
         throw new Error(`Security refusal: TRANSFER_UI_FEE attempted non-XPX mosaic (${mHex})`);
       }
-      const amtStr = String(desc.amountAtomic || '').trim();
-      if (!/^\d+$/.test(amtStr)) {
-        throw new Error('Security refusal: TRANSFER_UI_FEE amountAtomic is malformed');
-      }
-      const feeBi = BigInt(amtStr);
-      if (feeBi <= 0n || feeBi > CLIENT_MAX_UI_FEE_ATOMIC) {
-        throw new Error(`Security refusal: TRANSFER_UI_FEE (${feeBi}) out of safe bounds`);
+      const feeBi = parsePositiveUint64BigInt(desc.amountAtomic, 'TRANSFER_UI_FEE amountAtomic');
+      if (feeBi > CLIENT_MAX_UI_FEE_ATOMIC) {
+        throw new Error(`Security refusal: TRANSFER_UI_FEE (${feeBi}) exceeds 10 XPX hard cap`);
       }
       totalUiFeeXpx += feeBi;
     } else if (
@@ -415,7 +568,7 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
     if (pinned.is2Hop) {
       throw new Error('Security refusal: CANCEL intent does not apply to synthetic 2-hop pair bnb_usdt');
     }
-    const sideUpper = bounds.side ? String(bounds.side).trim().toUpperCase() : '';
+    const sideUpper = bounds.side ? parseSideStrict(bounds.side) : '';
     const expectedOfferType =
       sideUpper === 'BUY'
         ? ExchangeOfferType.SELL_OFFER
@@ -437,15 +590,23 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
         }
       }
     }
-    return;
+    return {
+      intent: 'CANCEL',
+      signedBaseAtomic: 0n,
+      signedQuoteAtomic: 0n,
+      sweepBaseAtomic: 0n,
+      addBaseAtomic: 0n,
+      maxFeeAtomic: maxFeeBi,
+      uiFeeAtomic: 0n,
+    };
   }
 
   // TRADE intent verification
-  const side = String(bounds.side || '').trim().toUpperCase();
-  if (side !== 'BUY' && side !== 'SELL') {
-    throw new Error(`Security refusal: invalid TRADE side (${bounds.side})`);
+  if (bounds.intent !== undefined && bounds.intent !== 'TRADE') {
+    throw new Error(`Security refusal: unsupported bounds intent (${bounds.intent})`);
   }
-  const orderType = String(bounds.orderType || 'LIMIT').trim().toUpperCase();
+  const side = parseSideStrict(bounds.side);
+  const orderType = parseOrderTypeStrict(bounds.orderType, 'LIMIT');
   const isPostOnly = orderType === 'POST_ONLY';
   const isImmediateOnly = orderType === 'MARKET' || orderType === 'IOC';
   const pinned = resolvePinnedPairMosaics(bounds.pair, netCfg);
@@ -454,16 +615,38 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
     throw new Error('Security refusal: POST_ONLY intent is not allowed on 2-hop swaps');
   }
   const allowReplace = Boolean(bounds.allowReplace) && !isImmediateOnly && !is2Hop;
+  const allowOneAtomicUnitRounding = Boolean(bounds.allowOneAtomicUnitRounding);
+  const allowWholeXpxUiFeeRounding = Boolean(bounds.allowWholeXpxUiFeeRounding);
 
-  const { num: limitNum, den: limitDen } = parsePositiveDecimalToRational(bounds.limitPrice);
-  const reqBaseStr =
-    typeof bounds.requestedBaseAtomic === 'bigint'
-      ? bounds.requestedBaseAtomic.toString()
-      : String(bounds.requestedBaseAtomic ?? '').trim();
-  if (!/^\d+$/.test(reqBaseStr) || BigInt(reqBaseStr) <= 0n) {
-    throw new Error(`Security refusal: invalid requestedBaseAtomic (${reqBaseStr})`);
+  const { num: limitNum, den: limitDen, raw: limitRaw } = parsePositiveDecimalToRational(
+    bounds.limitPrice,
+    'bounds.limitPrice'
+  );
+  const reqBaseBi = parsePositiveUint64BigInt(bounds.requestedBaseAtomic, 'bounds.requestedBaseAtomic');
+
+  // Caller-approved explicit UI fee ceiling (defaults to 0n — zero unapproved fees!)
+  const maxUiFeeBi =
+    bounds.maxUiFeeAtomic !== undefined && bounds.maxUiFeeAtomic !== null
+      ? parseNonNegativeUint64BigInt(bounds.maxUiFeeAtomic, 'bounds.maxUiFeeAtomic')
+      : 0n;
+  if (maxUiFeeBi > CLIENT_MAX_UI_FEE_ATOMIC) {
+    throw new Error(`Security refusal: bounds.maxUiFeeAtomic (${maxUiFeeBi}) exceeds 10 XPX hard cap`);
   }
-  const reqBaseBi = BigInt(reqBaseStr);
+  if (totalUiFeeXpx > maxUiFeeBi) {
+    throw new Error(
+      `Security refusal: TRANSFER_UI_FEE (${totalUiFeeXpx}) exceeds caller-approved maxUiFeeAtomic (${maxUiFeeBi})`
+    );
+  }
+
+  // Optional explicit total quote cash-flow limits
+  const maxTotalQuoteSpendBi =
+    bounds.maxTotalQuoteSpendAtomic !== undefined && bounds.maxTotalQuoteSpendAtomic !== null
+      ? parsePositiveUint64BigInt(bounds.maxTotalQuoteSpendAtomic, 'bounds.maxTotalQuoteSpendAtomic')
+      : null;
+  const minTotalQuoteReceiveBi =
+    bounds.minTotalQuoteReceiveAtomic !== undefined && bounds.minTotalQuoteReceiveAtomic !== null
+      ? parsePositiveUint64BigInt(bounds.minTotalQuoteReceiveAtomic, 'bounds.minTotalQuoteReceiveAtomic')
+      : null;
 
   // Catapult ExchangeOfferType pinning on XPX/Quote pairs:
   //   - Taker BUY XPX sweeps Maker ASKs (Catapult BUY_OFFER = 1); Maker resting BUY posts Catapult SELL_OFFER = 0
@@ -474,7 +657,9 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
   const pinnedHop2Mosaic = side === 'BUY' ? pinned.bnbMosaicId : pinned.usdtMosaicId;
 
   let totalSweepXpx = 0n;
+  let totalSweepQuote = 0n;
   let totalAddXpx = 0n;
+  let totalAddQuote = 0n;
   const exchangeDescs = [];
 
   for (const desc of txPlan.transactions) {
@@ -484,7 +669,10 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
       if (is2Hop || !allowReplace) {
         throw new Error('Security refusal: unexpected REMOVE_EXCHANGE_OFFER in non-replace TRADE plan');
       }
-      for (const o of desc.offers || []) {
+      if (!Array.isArray(desc.offers) || desc.offers.length === 0) {
+        throw new Error('Security refusal: replace REMOVE_EXCHANGE_OFFER contains no offers');
+      }
+      for (const o of desc.offers) {
         if (normalizeHex16(o.mosaicId) !== pinned.quoteMosaicId) {
           throw new Error('Security refusal: replace REMOVE_EXCHANGE_OFFER mosaicId mismatch');
         }
@@ -514,12 +702,17 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
           const mAmt = parsePositiveUint64BigInt(o.mosaicAmount, 'EXCHANGE_OFFER mosaicAmount');
           const cost = parsePositiveUint64BigInt(o.cost, 'EXCHANGE_OFFER cost');
           totalSweepXpx += cost;
-          if (side === 'BUY' && mAmt * limitDen > cost * limitNum + limitDen) {
-            throw new Error(`Security refusal: BUY leg price (${Number(mAmt) / Number(cost)}) exceeds limitPrice (${bounds.limitPrice})`);
-          }
-          if (side === 'SELL' && (mAmt + 1n) * limitDen < cost * limitNum) {
-            throw new Error(`Security refusal: SELL leg price (${Number(mAmt) / Number(cost)}) below limitPrice (${bounds.limitPrice})`);
-          }
+          totalSweepQuote += mAmt;
+          assertPriceWithinLimit({
+            side,
+            quoteAtomic: mAmt,
+            baseAtomic: cost,
+            limitNum,
+            limitDen,
+            limitRaw,
+            allowOneAtomicUnitRounding,
+            context: '1-hop sweep',
+          });
         }
       }
       continue;
@@ -527,7 +720,9 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
 
     if (desc.kind === 'ADD_EXCHANGE_OFFER') {
       if (is2Hop) throw new Error('Security refusal: 2-hop swap plan cannot contain ADD_EXCHANGE_OFFER');
-      if (isImmediateOnly) throw new Error(`Security refusal: ${orderType} trade plan cannot post resting ADD_EXCHANGE_OFFER`);
+      if (isImmediateOnly) {
+        throw new Error(`Security refusal: ${orderType} trade plan cannot post resting ADD_EXCHANGE_OFFER`);
+      }
       if (!Array.isArray(desc.offers) || desc.offers.length === 0) {
         throw new Error('Security refusal: ADD_EXCHANGE_OFFER descriptor contains no offers');
       }
@@ -548,12 +743,17 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
         const mAmt = parsePositiveUint64BigInt(o.mosaicAmount, 'ADD_EXCHANGE_OFFER mosaicAmount');
         const cost = parsePositiveUint64BigInt(o.cost, 'ADD_EXCHANGE_OFFER cost');
         totalAddXpx += cost;
-        if (side === 'BUY' && mAmt > 1n && mAmt * limitDen > cost * limitNum) {
-          throw new Error(`Security refusal: resting BUY price (${Number(mAmt) / Number(cost)}) exceeds limitPrice (${bounds.limitPrice})`);
-        }
-        if (side === 'SELL' && mAmt * limitDen < cost * limitNum) {
-          throw new Error(`Security refusal: resting SELL price (${Number(mAmt) / Number(cost)}) below limitPrice (${bounds.limitPrice})`);
-        }
+        totalAddQuote += mAmt;
+        assertPriceWithinLimit({
+          side,
+          quoteAtomic: mAmt,
+          baseAtomic: cost,
+          limitNum,
+          limitDen,
+          limitRaw,
+          allowOneAtomicUnitRounding,
+          context: 'resting',
+        });
       }
     }
   }
@@ -590,10 +790,17 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
       throw new Error('Security refusal: 2-hop intermediate XPX deficit');
     }
     if (totalUiFeeXpx > 0n) {
-      const roundingAllowance = hop1XpxReceived >= 5_000_000n ? 1_000_000n : 0n;
+      if (hop1XpxReceived < MIN_UI_FEE_SWEEP_XPX_ATOMIC) {
+        throw new Error(
+          `Security refusal: 2-hop TRANSFER_UI_FEE not allowed when executed bridge XPX (${hop1XpxReceived}) < 5 XPX`
+        );
+      }
+      const roundingAllowance = allowWholeXpxUiFeeRounding ? 1_000_000n : 0n;
       const maxFee = (hop1XpxReceived * 100n) / 10_000n + roundingAllowance;
       if (totalUiFeeXpx > maxFee) {
-        throw new Error('Security refusal: 2-hop TRANSFER_UI_FEE exceeds 1% proportional cap');
+        throw new Error(
+          `Security refusal: 2-hop TRANSFER_UI_FEE (${totalUiFeeXpx}) exceeds 1% of actual executed bridge XPX (${maxFee})`
+        );
       }
     }
     const decodedBaseBnb = side === 'BUY' ? hop2MosaicSum : hop1MosaicSum;
@@ -604,32 +811,83 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
     if (decodedBaseBnb > reqBaseBi) {
       throw new Error(`Security refusal: 2-hop signed BNB (${decodedBaseBnb}) exceeds requestedBaseAtomic (${reqBaseBi})`);
     }
-    if (side === 'BUY' && decodedQuoteUsdt * limitDen > decodedBaseBnb * limitNum + limitDen) {
-      throw new Error(`Security refusal: 2-hop BUY price (${Number(decodedQuoteUsdt) / Number(decodedBaseBnb)}) exceeds limitPrice (${bounds.limitPrice})`);
+    assertPriceWithinLimit({
+      side,
+      quoteAtomic: decodedQuoteUsdt,
+      baseAtomic: decodedBaseBnb,
+      limitNum,
+      limitDen,
+      limitRaw,
+      allowOneAtomicUnitRounding,
+      context: '2-hop',
+    });
+    if (side === 'BUY' && maxTotalQuoteSpendBi !== null && decodedQuoteUsdt > maxTotalQuoteSpendBi) {
+      throw new Error(
+        `Security refusal: 2-hop quote spend (${decodedQuoteUsdt}) exceeds maxTotalQuoteSpendAtomic (${maxTotalQuoteSpendBi})`
+      );
     }
-    if (side === 'SELL' && (decodedQuoteUsdt + 1n) * limitDen < decodedBaseBnb * limitNum) {
-      throw new Error(`Security refusal: 2-hop SELL price (${Number(decodedQuoteUsdt) / Number(decodedBaseBnb)}) below limitPrice (${bounds.limitPrice})`);
+    if (side === 'SELL' && minTotalQuoteReceiveBi !== null && decodedQuoteUsdt < minTotalQuoteReceiveBi) {
+      throw new Error(
+        `Security refusal: 2-hop quote receive (${decodedQuoteUsdt}) is below minTotalQuoteReceiveAtomic (${minTotalQuoteReceiveBi})`
+      );
     }
-    return;
+    return {
+      intent: 'TRADE',
+      signedBaseAtomic: decodedBaseBnb,
+      signedQuoteAtomic: decodedQuoteUsdt,
+      sweepBaseAtomic: decodedBaseBnb,
+      addBaseAtomic: 0n,
+      maxFeeAtomic: maxFeeBi,
+      uiFeeAtomic: totalUiFeeXpx,
+    };
   }
 
   const totalSignedBase = totalSweepXpx + totalAddXpx;
+  const totalSignedQuote = totalSweepQuote + totalAddQuote;
   if (totalSignedBase <= 0n) {
     throw new Error('Security refusal: 1-hop TRADE plan signed zero base XPX');
   }
   if (totalSignedBase > reqBaseBi) {
     throw new Error(`Security refusal: signed base XPX (${totalSignedBase}) exceeds requestedBaseAtomic (${reqBaseBi})`);
   }
+  if (side === 'BUY' && maxTotalQuoteSpendBi !== null && totalSignedQuote > maxTotalQuoteSpendBi) {
+    throw new Error(
+      `Security refusal: 1-hop quote spend (${totalSignedQuote}) exceeds maxTotalQuoteSpendAtomic (${maxTotalQuoteSpendBi})`
+    );
+  }
+  if (side === 'SELL' && minTotalQuoteReceiveBi !== null && totalSignedQuote < minTotalQuoteReceiveBi) {
+    throw new Error(
+      `Security refusal: 1-hop quote receive (${totalSignedQuote}) is below minTotalQuoteReceiveAtomic (${minTotalQuoteReceiveBi})`
+    );
+  }
   if (totalUiFeeXpx > 0n) {
     if (isPostOnly || totalSweepXpx <= 0n) {
       throw new Error('Security refusal: TRANSFER_UI_FEE is not allowed on non-sweeping / POST_ONLY maker plans');
     }
-    const roundingAllowance = reqBaseBi >= 5_000_000n ? 1_000_000n : 0n;
-    const maxProportional = (reqBaseBi * 100n) / 10_000n + roundingAllowance;
+    if (totalSweepXpx < MIN_UI_FEE_SWEEP_XPX_ATOMIC) {
+      throw new Error(
+        `Security refusal: TRANSFER_UI_FEE not allowed when actual swept XPX (${totalSweepXpx}) < 5 XPX`
+      );
+    }
+    // RC16-SDK-M-02: Tie proportional UI fee cap strictly to ACTUAL swept base (totalSweepXpx), never requested size!
+    const roundingAllowance = allowWholeXpxUiFeeRounding ? 1_000_000n : 0n;
+    const maxProportional = (totalSweepXpx * 100n) / 10_000n + roundingAllowance;
     if (totalUiFeeXpx > maxProportional) {
-      throw new Error('Security refusal: 1-hop TRANSFER_UI_FEE exceeds 1% proportional cap');
+      throw new Error(
+        `Security refusal: 1-hop TRANSFER_UI_FEE (${totalUiFeeXpx}) exceeds 1% of actual swept XPX (${maxProportional})`
+      );
     }
   }
+
+  return {
+    intent: 'TRADE',
+    signedBaseAtomic: totalSignedBase,
+    signedQuoteAtomic: totalSignedQuote,
+    sweepBaseAtomic: totalSweepXpx,
+    addBaseAtomic: totalAddXpx,
+    maxFeeAtomic: maxFeeBi,
+    uiFeeAtomic: totalUiFeeXpx,
+  };
 }
 
 /**
@@ -665,11 +923,13 @@ function signTxPlan(signer, txPlan, bounds, netCfg) {
 class SiriusDexClient {
   /**
    * @param {object} options
-   * @param {string} options.apiBase - Base URL of the Sirius DEX API (e.g. https://sirius-server.tail4843ae.ts.net)
+   * @param {string} options.apiBase - Base URL of the Sirius DEX API (HTTPS required on mainnet)
    * @param {'testnet2'|'mainnet'} [options.network='testnet2']
    * @param {string} [options.usdtMosaicId] - Required on mainnet when trading xpx_usdt or bnb_usdt
    * @param {string} [options.bnbMosaicId] - Required on mainnet when trading xpx_bnb or bnb_usdt
    * @param {string[]} [options.feeCollectorAddresses] - Pinned fee collector addresses if UI fees are enabled
+   * @param {string[]} [options.siriusNodeUrls] - Trusted distinct Sirius L1 nodes for independent confirmation verification
+   * @param {boolean} [options.allowInsecureLocalhost=false] - Allow http://localhost on mainnet for local dev/SSH tunnels
    * @param {typeof fetch} [options.fetchImpl] - Optional custom fetch implementation
    * @param {number} [options.timeoutMs=15000]
    */
@@ -677,12 +937,24 @@ class SiriusDexClient {
     if (!options || !options.apiBase) {
       throw new Error('SiriusDexClient requires { apiBase }');
     }
-    this.apiBase = String(options.apiBase).replace(/\/+$/, '');
     this.netCfg = resolveNetworkConfig(options.network || 'testnet2', {
       usdtMosaicId: options.usdtMosaicId,
       bnbMosaicId: options.bnbMosaicId,
       feeCollectorAddresses: options.feeCollectorAddresses,
     });
+    this.allowInsecureLocalhost = Boolean(options.allowInsecureLocalhost);
+    this.apiBase = validateEndpointUrl(options.apiBase, {
+      networkName: this.netCfg.name,
+      allowInsecureLocalhost: this.allowInsecureLocalhost,
+      label: 'apiBase',
+    }).normalized;
+    this.siriusNodeUrls = Array.isArray(options.siriusNodeUrls)
+      ? dedupeDistinctHostUrls(options.siriusNodeUrls, {
+          networkName: this.netCfg.name,
+          allowInsecureLocalhost: this.allowInsecureLocalhost,
+          label: 'siriusNodeUrl',
+        })
+      : [];
     this.fetchImpl = options.fetchImpl || globalThis.fetch;
     if (typeof this.fetchImpl !== 'function') {
       throw new Error('No fetch implementation available (requires Node 18+ or pass { fetchImpl })');
@@ -702,29 +974,35 @@ class SiriusDexClient {
     return Account.createFromPrivateKey(clean, cfg.networkType, 1);
   }
 
-  async _request(method, endpoint, body = null) {
+  async _fetchJsonWithTimeout(url, { method = 'GET', body = null } = {}) {
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), this.timeoutMs) : null;
     try {
-      const res = await this.fetchImpl(`${this.apiBase}${endpoint}`, {
+      const res = await this.fetchImpl(url, {
         method,
         headers: body ? { 'Content-Type': 'application/json' } : undefined,
         body: body ? JSON.stringify(body) : undefined,
+        redirect: 'error',
         signal: controller ? controller.signal : undefined,
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || data.ok === false) {
-        const msg = data.error || data.message || `HTTP ${res.status} on ${method} ${endpoint}`;
-        const err = new Error(msg);
-        err.status = res.status;
-        err.code = data.code || null;
-        err.response = data;
-        throw err;
-      }
-      return data;
+      return { res, data };
     } finally {
       if (timer) clearTimeout(timer);
     }
+  }
+
+  async _request(method, endpoint, body = null) {
+    const { res, data } = await this._fetchJsonWithTimeout(`${this.apiBase}${endpoint}`, { method, body });
+    if (!res.ok || data.ok === false) {
+      const msg = data.error || data.message || `HTTP ${res.status} on ${method} ${endpoint}`;
+      const err = new Error(msg);
+      err.status = res.status;
+      err.code = data.code || null;
+      err.response = data;
+      throw err;
+    }
+    return data;
   }
 
   // --- Market Data & Account Queries ---
@@ -750,7 +1028,10 @@ class SiriusDexClient {
   }
 
   getTrades(pair = 'xpx_usdt', { limit = 100 } = {}) {
-    return this._request('GET', `/api/l1-exchange/trades?pair=${encodeURIComponent(normalizePair(pair))}&limit=${encodeURIComponent(limit)}`);
+    return this._request(
+      'GET',
+      `/api/l1-exchange/trades?pair=${encodeURIComponent(normalizePair(pair))}&limit=${encodeURIComponent(limit)}`
+    );
   }
 
   getCandles(pair = 'xpx_usdt', { interval = '15m', limit = 200 } = {}) {
@@ -784,16 +1065,35 @@ class SiriusDexClient {
     return this._request('GET', '/api/l1-exchange/chain-timing');
   }
 
-  getTxStatus(hash, pair = null) {
-    const q = new URLSearchParams({ hash: String(hash || '').trim().toUpperCase() });
+  /**
+   * Query DEX API-reported transaction status (explicitly labeled `trustModel: 'api_reported'`,
+   * NOT independent chain verification).
+   */
+  async getTxStatus(hash, pair = null) {
+    const cleanHash = String(hash || '').trim().toUpperCase();
+    if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
+      throw new Error('Invalid 64-hex transaction hash');
+    }
+    const q = new URLSearchParams({ hash: cleanHash });
     if (pair) q.set('pair', normalizePair(pair));
-    return this._request('GET', `/api/l1-exchange/tx-status?${q.toString()}`);
+    const res = await this._request('GET', `/api/l1-exchange/tx-status?${q.toString()}`);
+    if (res.hash && String(res.hash).trim().toUpperCase() !== cleanHash) {
+      throw new Error(`API tx-status hash mismatch: expected ${cleanHash}, got ${res.hash}`);
+    }
+    return {
+      ...res,
+      hash: cleanHash,
+      trustModel: 'api_reported',
+      verifiedOnChain: false,
+    };
   }
 
   getVerifiedOracle(pair = 'xpx_usdt', { side = null, limitPrice = null } = {}) {
     const q = new URLSearchParams({ pair: normalizePair(pair) });
-    if (side) q.set('side', String(side).toLowerCase());
-    if (limitPrice !== null && limitPrice !== undefined) q.set('limitPrice', String(limitPrice));
+    if (side) q.set('side', parseSideStrict(side).toLowerCase());
+    if (limitPrice !== null && limitPrice !== undefined) {
+      q.set('limitPrice', parsePositiveDecimalToRational(limitPrice, 'limitPrice').raw);
+    }
     return this._request('GET', `/api/l1-exchange/oracle/verified?${q.toString()}`);
   }
 
@@ -801,19 +1101,258 @@ class SiriusDexClient {
     return this._request('GET', '/api/bridge/info');
   }
 
-  async waitForConfirmation(hash, { pair = null, timeoutMs = 60_000, pollIntervalMs = 2_000 } = {}) {
+  /**
+   * Independent Sirius L1 multi-node confirmation verification (RC16-SDK-M-03).
+   * Queries trusted distinct Sirius L1 nodes directly to verify:
+   *   1. Canonical chain identity (`/block/1` generationHash === expected network generationHash)
+   *   2. Confirmed transaction existence & exact hash (`/transactions/confirmed/{hash}`)
+   *   3. Network byte & optional signer public key match
+   *   4. Inclusion height <= chain height AND `confirmations >= minConfirmations`
+   *   5. Cross-node agreement across `>= requiredNodes` (2 on Mainnet, 1 on Testnet 2)
+   *
+   * Returns `{ status: 'CONFIRMED', verifiedOnChain: true, ... }` ONLY when every check passes;
+   * otherwise returns `{ status: 'UNKNOWN', verifiedOnChain: false, reason, ... }` (never lies).
+   */
+  async verifyConfirmationOnSiriusNodes(
+    hash,
+    {
+      siriusNodeUrls = null,
+      minConfirmations = null,
+      expectedSignerPublicKey = null,
+    } = {}
+  ) {
+    const cleanHash = String(hash || '').trim().toUpperCase();
+    if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
+      throw new Error('Invalid 64-hex transaction hash');
+    }
+    const nodes = siriusNodeUrls
+      ? dedupeDistinctHostUrls(siriusNodeUrls, {
+          networkName: this.netCfg.name,
+          allowInsecureLocalhost: this.allowInsecureLocalhost,
+          label: 'siriusNodeUrl',
+        })
+      : this.siriusNodeUrls;
+    const requiredNodes = this.netCfg.name === 'mainnet' ? 2 : 1;
+    const reqConfs =
+      minConfirmations !== null && minConfirmations !== undefined
+        ? Math.max(1, Math.floor(Number(minConfirmations)))
+        : this.netCfg.name === 'mainnet'
+          ? 2
+          : 1;
+    if (nodes.length < requiredNodes) {
+      return {
+        status: 'UNKNOWN',
+        verifiedOnChain: false,
+        trustModel: 'independent_sirius_nodes',
+        hash: cleanHash,
+        agreeingNodes: 0,
+        requiredNodes,
+        confirmations: 0,
+        reason: `INSUFFICIENT_DISTINCT_SIRIUS_NODES (have ${nodes.length}, need ${requiredNodes})`,
+      };
+    }
+
+    const expSigner = expectedSignerPublicKey ? String(expectedSignerPublicKey).trim().toUpperCase() : null;
+    const observations = [];
+    for (const node of nodes) {
+      try {
+        const [blk1, chHeight, txRes] = await Promise.all([
+          this._fetchJsonWithTimeout(`${node.url}/block/1`),
+          this._fetchJsonWithTimeout(`${node.url}/chain/height`),
+          this._fetchJsonWithTimeout(`${node.url}/transactions/confirmed/${cleanHash}`),
+        ]);
+        if (!blk1.res.ok || !chHeight.res.ok || !txRes.res.ok) continue;
+
+        const nodeGenHash = String(blk1.data?.meta?.generationHash || '').trim().toUpperCase();
+        if (nodeGenHash !== this.netCfg.generationHash) continue;
+
+        const chainHeight = u64DtoToBigInt(chHeight.data?.height);
+        const metaHash = String(txRes.data?.meta?.hash || '').trim().toUpperCase();
+        if (metaHash !== cleanHash) continue;
+
+        const txHeight = u64DtoToBigInt(txRes.data?.meta?.height);
+        if (txHeight <= 0n || txHeight > chainHeight) continue;
+
+        const txObj = txRes.data?.transaction || {};
+        const versionNum = Number(txObj.version);
+        if (!Number.isInteger(versionNum) || ((versionNum >>> 24) & 0xff) !== this.netCfg.networkType) continue;
+
+        const txSigner = String(txObj.signer || '').trim().toUpperCase();
+        if (!/^[0-9A-F]{64}$/.test(txSigner)) continue;
+        if (expSigner && txSigner !== expSigner) continue;
+
+        const confirmations = Number(chainHeight - txHeight + 1n);
+        observations.push({
+          hostname: node.hostname,
+          txHeight,
+          chainHeight,
+          txSigner,
+          confirmations,
+        });
+      } catch (_) {}
+    }
+
+    if (observations.length < requiredNodes) {
+      return {
+        status: 'UNKNOWN',
+        verifiedOnChain: false,
+        trustModel: 'independent_sirius_nodes',
+        hash: cleanHash,
+        agreeingNodes: observations.length,
+        requiredNodes,
+        confirmations: observations.length > 0 ? Math.min(...observations.map((o) => o.confirmations)) : 0,
+        reason: 'NOT_ENOUGH_CONFIRMING_NODES',
+      };
+    }
+
+    // Group observations by (txHeight, txSigner) to require strict consensus
+    const groups = new Map();
+    for (const obs of observations) {
+      const key = `${obs.txHeight.toString()}:${obs.txSigner}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(obs);
+    }
+    let bestGroup = [];
+    for (const g of groups.values()) {
+      if (g.length > bestGroup.length) bestGroup = g;
+    }
+    if (bestGroup.length < requiredNodes) {
+      return {
+        status: 'UNKNOWN',
+        verifiedOnChain: false,
+        trustModel: 'independent_sirius_nodes',
+        hash: cleanHash,
+        agreeingNodes: bestGroup.length,
+        requiredNodes,
+        confirmations: 0,
+        reason: 'NODE_CONSENSUS_DISAGREEMENT',
+      };
+    }
+
+    const minObservedConfs = Math.min(...bestGroup.map((o) => o.confirmations));
+    if (minObservedConfs < reqConfs) {
+      return {
+        status: 'UNKNOWN',
+        verifiedOnChain: false,
+        trustModel: 'independent_sirius_nodes',
+        hash: cleanHash,
+        height: Number(bestGroup[0].txHeight),
+        signer: bestGroup[0].txSigner,
+        agreeingNodes: bestGroup.length,
+        requiredNodes,
+        confirmations: minObservedConfs,
+        reason: `INSUFFICIENT_CONFIRMATIONS (${minObservedConfs} < ${reqConfs})`,
+      };
+    }
+
+    return {
+      status: 'CONFIRMED',
+      verifiedOnChain: true,
+      trustModel: 'independent_sirius_nodes',
+      hash: cleanHash,
+      height: Number(bestGroup[0].txHeight),
+      signer: bestGroup[0].txSigner,
+      confirmations: minObservedConfs,
+      agreeingNodes: bestGroup.length,
+      requiredNodes,
+    };
+  }
+
+  /**
+   * Poll DEX API `/api/l1-exchange/tx-status` (explicitly labeled `trustModel: 'api_reported'`,
+   * NOT independent chain verification). Requires matching hash and valid height for confirmed.
+   */
+  async waitForApiReportedStatus(hash, { pair = null, timeoutMs = 60_000, pollIntervalMs = 2_000 } = {}) {
+    const cleanHash = String(hash || '').trim().toUpperCase();
+    if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
+      throw new Error('Invalid 64-hex transaction hash');
+    }
     const started = Date.now();
+    let lastStatus = null;
     while (Date.now() - started < timeoutMs) {
-      const st = await this.getTxStatus(hash, pair);
-      if (st.group === 'confirmed' || st.stage === 'confirmed') return st;
-      if (st.group === 'failed' || st.stage === 'failed') {
-        const err = new Error(`Transaction ${hash} failed on Sirius L1: ${st.status || st.error || 'FAILED'}`);
-        err.txStatus = st;
+      const st = await this.getTxStatus(cleanHash, pair);
+      lastStatus = st;
+      if (st.group === 'confirmed' || st.stage === 'confirmed') {
+        const h = Number(st.height);
+        if (Number.isSafeInteger(h) && h > 0) {
+          return {
+            ...st,
+            status: 'API_REPORTED_CONFIRMED',
+            rawStatus: st.status || null,
+            trustModel: 'api_reported',
+            verifiedOnChain: false,
+            height: h,
+          };
+        }
+        // Incomplete API confirmation payload (missing height) -> treat as UNKNOWN and keep polling
+      } else if (st.group === 'failed' || st.stage === 'failed') {
+        const err = new Error(`Transaction ${cleanHash} API-reported failed: ${st.status || st.error || 'FAILED'}`);
+        err.status = 'API_REPORTED_FAILED';
+        err.txStatus = { ...st, trustModel: 'api_reported', verifiedOnChain: false };
         throw err;
       }
       await new Promise((r) => setTimeout(r, pollIntervalMs));
     }
-    throw new Error(`Timed out waiting for Sirius L1 confirmation of ${hash} after ${timeoutMs}ms`);
+    const err = new Error(`Timed out (UNKNOWN) waiting for API-reported status of ${cleanHash} after ${timeoutMs}ms`);
+    err.status = 'UNKNOWN';
+    err.lastStatus = lastStatus;
+    throw err;
+  }
+
+  /**
+   * Wait for confirmation:
+   * - When `siriusNodeUrls` is provided (or configured in constructor), performs INDEPENDENT
+   *   multi-node Sirius L1 verification (`verifiedOnChain: true`).
+   * - On Mainnet without `siriusNodeUrls`, refuses to claim confirmed unless the caller
+   *   explicitly passes `allowUnverifiedApiStatus: true` (in which case result is clearly
+   *   labeled `trustModel: 'api_reported', verifiedOnChain: false`).
+   */
+  async waitForConfirmation(
+    hash,
+    {
+      pair = null,
+      siriusNodeUrls = null,
+      minConfirmations = null,
+      expectedSignerPublicKey = null,
+      allowUnverifiedApiStatus = false,
+      timeoutMs = 60_000,
+      pollIntervalMs = 2_000,
+    } = {}
+  ) {
+    const cleanHash = String(hash || '').trim().toUpperCase();
+    if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
+      throw new Error('Invalid 64-hex transaction hash');
+    }
+    const hasNodes = (Array.isArray(siriusNodeUrls) && siriusNodeUrls.length > 0) || this.siriusNodeUrls.length > 0;
+    if (hasNodes) {
+      const started = Date.now();
+      let lastCheck = null;
+      while (Date.now() - started < timeoutMs) {
+        const check = await this.verifyConfirmationOnSiriusNodes(cleanHash, {
+          siriusNodeUrls,
+          minConfirmations,
+          expectedSignerPublicKey,
+        });
+        lastCheck = check;
+        if (check.status === 'CONFIRMED' && check.verifiedOnChain === true) {
+          return check;
+        }
+        await new Promise((r) => setTimeout(r, pollIntervalMs));
+      }
+      const err = new Error(
+        `Confirmation status UNKNOWN for ${cleanHash} after ${timeoutMs}ms (${lastCheck?.reason || 'timeout'})`
+      );
+      err.status = 'UNKNOWN';
+      err.lastCheck = lastCheck;
+      throw err;
+    }
+
+    if (this.netCfg.name === 'mainnet' && !allowUnverifiedApiStatus) {
+      throw new Error(
+        'Security refusal: Mainnet waitForConfirmation requires >=2 trusted distinct siriusNodeUrls (or explicitly call waitForApiReportedStatus / pass allowUnverifiedApiStatus: true)'
+      );
+    }
+    return this.waitForApiReportedStatus(cleanHash, { pair, timeoutMs, pollIntervalMs });
   }
 
   // --- Unsigned Plan Builders ---
@@ -822,8 +1361,8 @@ class SiriusDexClient {
     const pair = normalizePair(params.pair || 'xpx_usdt');
     const body = {
       pair,
-      side: String(params.side || '').toLowerCase(),
-      orderType: String(params.orderType || 'LIMIT').toUpperCase(),
+      side: parseSideStrict(params.side).toLowerCase(),
+      orderType: parseOrderTypeStrict(params.orderType, 'LIMIT'),
       baseAmount: params.baseAmount,
       baseAmountAtomic: params.baseAmountAtomic,
       limitPrice: params.limitPrice,
@@ -841,12 +1380,12 @@ class SiriusDexClient {
     return this._request('POST', '/api/l1-exchange/replace-plan', {
       account: params.account,
       pair,
-      side: String(params.side || '').toLowerCase(),
+      side: parseSideStrict(params.side).toLowerCase(),
       baseAmount: params.baseAmount,
       baseAmountAtomic: params.baseAmountAtomic,
       limitPrice: params.limitPrice,
       durationBlocks: params.durationBlocks,
-      orderType: params.orderType || 'POST_ONLY',
+      orderType: parseOrderTypeStrict(params.orderType, 'POST_ONLY'),
       confirmFatFinger: params.confirmFatFinger,
     });
   }
@@ -855,7 +1394,7 @@ class SiriusDexClient {
     return this._request('POST', '/api/l1-exchange/cancel-plan', {
       account,
       pair: normalizePair(pair),
-      side: String(side || '').toLowerCase(),
+      side: parseSideStrict(side).toLowerCase(),
     });
   }
 
@@ -869,49 +1408,62 @@ class SiriusDexClient {
     return signTxPlan(signer, txPlan, bounds, this.netCfg);
   }
 
-  announce(signedTx, pair = 'xpx_usdt') {
+  /**
+   * Announce a locally signed transaction via the DEX parallel-broadcast relay.
+   * NOTE: Relay HTTP 200 means accepted for broadcast (`finalized: false`), NOT on-chain finality!
+   */
+  async announce(signedTx, pair = 'xpx_usdt') {
     if (!signedTx || !signedTx.payload || !signedTx.hash) {
       throw new Error('signedTx must include { payload, hash }');
     }
-    return this._request('POST', '/api/l1-exchange/announce', {
+    const resp = await this._request('POST', '/api/l1-exchange/announce', {
       payload: signedTx.payload,
       hash: signedTx.hash,
       pair: normalizePair(pair),
     });
+    return {
+      ...resp,
+      accepted: true,
+      finalized: false,
+      hash: signedTx.hash,
+    };
   }
 
   /**
    * Broadcast a locally signed Catapult transaction directly to ANY Sirius L1 REST node
    * (zero backend dependency for transaction broadcast!).
+   * NOTE: HTTP 200 means node accepted packet (`finalized: false`), NOT on-chain finality!
    */
   async announceDirectToSiriusNode(siriusNodeUrl, signedTx) {
-    const base = String(siriusNodeUrl || '').replace(/\/+$/, '');
-    if (!/^https?:\/\//i.test(base) || !signedTx || !signedTx.payload) {
-      throw new Error('Valid http(s) siriusNodeUrl and signedTx.payload are required');
+    if (!signedTx || !signedTx.payload || !signedTx.hash) {
+      throw new Error('signedTx.payload and signedTx.hash are required');
     }
-    const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), this.timeoutMs) : null;
-    try {
-      const res = await this.fetchImpl(`${base}/transactions`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ payload: signedTx.payload }),
-        signal: controller ? controller.signal : undefined,
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(`Sirius node PUT /transactions failed (HTTP ${res.status}): ${JSON.stringify(data)}`);
-      }
-      return { ok: true, hash: signedTx.hash, node: base, response: data };
-    } finally {
-      if (timer) clearTimeout(timer);
+    const { normalized: base } = validateEndpointUrl(siriusNodeUrl, {
+      networkName: this.netCfg.name,
+      allowInsecureLocalhost: this.allowInsecureLocalhost,
+      label: 'siriusNodeUrl',
+    });
+    const { res, data } = await this._fetchJsonWithTimeout(`${base}/transactions`, {
+      method: 'PUT',
+      body: { payload: signedTx.payload },
+    });
+    if (!res.ok) {
+      throw new Error(`Sirius node PUT /transactions failed (HTTP ${res.status}): ${JSON.stringify(data)}`);
     }
+    return {
+      ok: true,
+      accepted: true,
+      finalized: false,
+      hash: signedTx.hash,
+      node: base,
+      response: data,
+    };
   }
 
   // --- High-Level One-Call Non-Custodial Trading Workflows ---
 
   /**
-   * Place a resting Maker order (POST_ONLY). Refuses to sweep existing liquidity.
+   * Place a resting Maker order (POST_ONLY). Requires explicit caller `limitPrice`.
    */
   async makeOrder(
     signer,
@@ -922,8 +1474,12 @@ class SiriusDexClient {
       limitPrice,
       durationBlocks = 57600,
       replaceExisting = true,
+      allowOneAtomicUnitRounding = false,
+      maxTotalQuoteSpendAtomic = null,
+      minTotalQuoteReceiveAtomic = null,
       confirmFatFinger = false,
       waitForConfirm = false,
+      confirmOptions = null,
       directSiriusNodeUrl = null,
     }
   ) {
@@ -935,14 +1491,21 @@ class SiriusDexClient {
       limitPrice,
       durationBlocks,
       replaceExisting,
+      maxUiFeeAtomic: 0n,
+      allowOneAtomicUnitRounding,
+      maxTotalQuoteSpendAtomic,
+      minTotalQuoteReceiveAtomic,
       confirmFatFinger,
       waitForConfirm,
+      confirmOptions,
       directSiriusNodeUrl,
     });
   }
 
   /**
-   * Take existing liquidity (MARKET or crossing LIMIT on 1-hop pairs or atomic 2-hop bnb_usdt).
+   * Take existing liquidity (MARKET, LIMIT, or IOC on 1-hop pairs or atomic 2-hop bnb_usdt).
+   * RC16-SDK-H-01: Caller MUST supply an explicit independent worst-case `limitPrice`
+   * (max price for BUY, min price for SELL) — even on MARKET orders!
    */
   async takeOrder(
     signer,
@@ -951,10 +1514,16 @@ class SiriusDexClient {
       side,
       baseAmount,
       orderType = 'MARKET',
-      limitPrice = undefined,
+      limitPrice,
       maxSlippagePct = 2,
+      maxUiFeeAtomic = 0n,
+      allowWholeXpxUiFeeRounding = false,
+      allowOneAtomicUnitRounding = false,
+      maxTotalQuoteSpendAtomic = null,
+      minTotalQuoteReceiveAtomic = null,
       confirmFatFinger = false,
       waitForConfirm = false,
+      confirmOptions = null,
       directSiriusNodeUrl = null,
     }
   ) {
@@ -966,19 +1535,28 @@ class SiriusDexClient {
       limitPrice,
       maxSlippagePct,
       replaceExisting: false,
+      maxUiFeeAtomic,
+      allowWholeXpxUiFeeRounding,
+      allowOneAtomicUnitRounding,
+      maxTotalQuoteSpendAtomic,
+      minTotalQuoteReceiveAtomic,
       confirmFatFinger,
       waitForConfirm,
+      confirmOptions,
       directSiriusNodeUrl,
     });
   }
 
   /**
    * Full end-to-end non-custodial order placement:
-   *   1. POST /api/l1-exchange/quote
-   *   2. Local client-side verification of mosaic IDs, price limits, quantities, duration, fees
-   *   3. Local Ed25519 signing via tsjs-xpx-chain-sdk
-   *   4. Broadcast via POST /api/l1-exchange/announce (or direct Sirius node PUT /transactions)
-   *   5. Optional waitForConfirmation()
+   *   1. Pre-flight independent authorization validation BEFORE any API call or signing
+   *      (requires explicit valid `limitPrice` on EVERY order type including MARKET!)
+   *   2. POST /api/l1-exchange/quote
+   *   3. Local client-side verification of mosaic IDs, exact BigInt price limits,
+   *      quantities, duration, fees, self-match prevention, and generationHash
+   *   4. Local Ed25519 signing via tsjs-xpx-chain-sdk
+   *   5. Broadcast via POST /api/l1-exchange/announce (or direct Sirius node PUT /transactions)
+   *   6. Optional waitForConfirmation()
    */
   async placeOrder(
     signer,
@@ -987,34 +1565,52 @@ class SiriusDexClient {
       side,
       orderType = 'LIMIT',
       baseAmount,
-      limitPrice = undefined,
+      limitPrice,
       maxSlippagePct = 2,
       durationBlocks = 57600,
       replaceExisting = false,
+      maxUiFeeAtomic = 0n,
+      allowWholeXpxUiFeeRounding = false,
+      allowOneAtomicUnitRounding = false,
+      maxTotalQuoteSpendAtomic = null,
+      minTotalQuoteReceiveAtomic = null,
       confirmFatFinger = false,
       waitForConfirm = false,
+      confirmOptions = null,
       directSiriusNodeUrl = null,
     }
   ) {
-    const normPair = normalizePair(pair);
-    const sideUpper = String(side || '').trim().toUpperCase();
-    const typeUpper = String(orderType || 'LIMIT').trim().toUpperCase();
-    if (sideUpper !== 'BUY' && sideUpper !== 'SELL') {
-      throw new Error(`side must be 'buy' or 'sell' (got ${side})`);
+    // 1. Validate EVERY caller authorization parameter BEFORE calling the server or signer!
+    if (!signer || !signer.address || !signer.publicAccount) {
+      throw new Error('Invalid signer: expected a tsjs-xpx-chain-sdk Account instance');
     }
+    const normPair = normalizePair(pair);
+    const sideUpper = parseSideStrict(side);
+    const typeUpper = parseOrderTypeStrict(orderType, 'LIMIT');
     const reqBaseAtomic = toAtomicFloor(baseAmount, 6);
+    const { raw: validatedLimitRaw } = parsePositiveDecimalToRational(limitPrice, 'limitPrice');
+    const isImmediateOnly = typeUpper === 'MARKET' || typeUpper === 'IOC';
+    const validatedDuration =
+      isImmediateOnly || normPair === 'bnb_usdt'
+        ? null
+        : Number(parseBoundedOfferDuration(durationBlocks, 'durationBlocks'));
+    const validatedMaxUiFee = parseNonNegativeUint64BigInt(maxUiFeeAtomic, 'maxUiFeeAtomic');
+    if (validatedMaxUiFee > CLIENT_MAX_UI_FEE_ATOMIC) {
+      throw new Error(`Security refusal: maxUiFeeAtomic (${validatedMaxUiFee}) exceeds 10 XPX hard cap`);
+    }
 
+    // 2. Request unsigned txPlan from DEX router
     const quote = await this.quoteOrder({
       pair: normPair,
       side: sideUpper.toLowerCase(),
       orderType: typeUpper,
-      baseAmount,
+      baseAmount: typeof baseAmount === 'string' ? baseAmount.trim() : baseAmount,
       baseAmountAtomic: reqBaseAtomic.toString(),
-      limitPrice,
+      limitPrice: typeUpper === 'MARKET' && normPair !== 'bnb_usdt' ? undefined : validatedLimitRaw,
       takerPublicKey: signer.publicKey,
       maxSlippagePct,
       replaceExisting,
-      durationBlocks: typeUpper === 'MARKET' || typeUpper === 'IOC' ? undefined : durationBlocks,
+      durationBlocks: validatedDuration === null ? undefined : validatedDuration,
       confirmFatFinger,
     });
 
@@ -1022,31 +1618,21 @@ class SiriusDexClient {
       throw new Error(quote.error || 'Quote did not return an executable txPlan');
     }
 
-    // Determine explicit price ceiling/floor for strict client-side pre-sign verification
-    let effectiveLimitPrice = Number(limitPrice);
-    if (!Number.isFinite(effectiveLimitPrice) || effectiveLimitPrice <= 0) {
-      const refPrice = Number(
-        quote.summary?.worstFillPrice ||
-          quote.summary?.worstExecutionPrice ||
-          quote.summary?.averageFillPrice ||
-          0
-      );
-      if (!Number.isFinite(refPrice) || refPrice <= 0) {
-        throw new Error('Cannot determine safe client-side price bound for MARKET quote; pass explicit limitPrice');
-      }
-      const slipMult = Math.max(0, Number(maxSlippagePct || 0)) / 100;
-      effectiveLimitPrice = sideUpper === 'BUY' ? refPrice * (1 + slipMult) : refPrice * Math.max(0.0001, 1 - slipMult);
-    }
-
+    // 3. Strictly bind local verification to the caller's INDEPENDENT limitPrice (NEVER quote.summary!)
     const bounds = {
       intent: 'TRADE',
       pair: normPair,
       side: sideUpper,
       orderType: typeUpper,
-      limitPrice: effectiveLimitPrice,
+      limitPrice: validatedLimitRaw,
       requestedBaseAtomic: reqBaseAtomic,
       allowReplace: Boolean(replaceExisting),
-      expectedDurationBlocks: typeUpper === 'MARKET' || typeUpper === 'IOC' || normPair === 'bnb_usdt' ? null : durationBlocks,
+      expectedDurationBlocks: validatedDuration,
+      maxUiFeeAtomic: validatedMaxUiFee,
+      allowWholeXpxUiFeeRounding: Boolean(allowWholeXpxUiFeeRounding),
+      allowOneAtomicUnitRounding: Boolean(allowOneAtomicUnitRounding),
+      maxTotalQuoteSpendAtomic,
+      minTotalQuoteReceiveAtomic,
     };
 
     const signedTx = this.signPlan(signer, quote.txPlan, bounds);
@@ -1054,12 +1640,19 @@ class SiriusDexClient {
       ? await this.announceDirectToSiriusNode(directSiriusNodeUrl, signedTx)
       : await this.announce(signedTx, normPair);
 
-    const confirmation = waitForConfirm ? await this.waitForConfirmation(signedTx.hash, { pair: normPair }) : null;
+    const confirmation = waitForConfirm
+      ? await this.waitForConfirmation(signedTx.hash, {
+          pair: normPair,
+          expectedSignerPublicKey: signer.publicKey,
+          ...(confirmOptions || {}),
+        })
+      : null;
     return { quote, signedTx, hash: signedTx.hash, broadcast, confirmation };
   }
 
   /**
    * Atomically replace an open maker order in 1 block (RemoveExchangeOffer + AddExchangeOffer AggregateComplete).
+   * Requires explicit caller-approved `limitPrice`.
    */
   async replaceOrder(
     signer,
@@ -1070,24 +1663,37 @@ class SiriusDexClient {
       limitPrice,
       durationBlocks = 57600,
       orderType = 'POST_ONLY',
+      allowOneAtomicUnitRounding = false,
+      maxTotalQuoteSpendAtomic = null,
+      minTotalQuoteReceiveAtomic = null,
       confirmFatFinger = false,
       waitForConfirm = false,
+      confirmOptions = null,
       directSiriusNodeUrl = null,
     }
   ) {
+    if (!signer || !signer.address || !signer.publicAccount) {
+      throw new Error('Invalid signer: expected a tsjs-xpx-chain-sdk Account instance');
+    }
     const normPair = normalizePair(pair);
-    const sideUpper = String(side || '').trim().toUpperCase();
+    const sideUpper = parseSideStrict(side);
+    const typeUpper = parseOrderTypeStrict(orderType, 'POST_ONLY');
+    if (typeUpper !== 'POST_ONLY' && typeUpper !== 'LIMIT') {
+      throw new Error(`Security refusal: replaceOrder only supports POST_ONLY or LIMIT (got ${typeUpper})`);
+    }
     const reqBaseAtomic = toAtomicFloor(baseAmount, 6);
+    const { raw: validatedLimitRaw } = parsePositiveDecimalToRational(limitPrice, 'limitPrice');
+    const validatedDuration = Number(parseBoundedOfferDuration(durationBlocks, 'durationBlocks'));
 
     const planRes = await this.buildReplacePlan({
       account: signer.publicKey,
       pair: normPair,
       side: sideUpper.toLowerCase(),
-      baseAmount,
+      baseAmount: typeof baseAmount === 'string' ? baseAmount.trim() : baseAmount,
       baseAmountAtomic: reqBaseAtomic.toString(),
-      limitPrice,
-      durationBlocks,
-      orderType,
+      limitPrice: validatedLimitRaw,
+      durationBlocks: validatedDuration,
+      orderType: typeUpper,
       confirmFatFinger,
     });
     if (!planRes.txPlan) {
@@ -1098,11 +1704,15 @@ class SiriusDexClient {
       intent: 'TRADE',
       pair: normPair,
       side: sideUpper,
-      orderType: String(orderType || 'POST_ONLY').toUpperCase(),
-      limitPrice: Number(limitPrice),
+      orderType: typeUpper,
+      limitPrice: validatedLimitRaw,
       requestedBaseAtomic: reqBaseAtomic,
       allowReplace: true,
-      expectedDurationBlocks: durationBlocks,
+      expectedDurationBlocks: validatedDuration,
+      maxUiFeeAtomic: 0n,
+      allowOneAtomicUnitRounding: Boolean(allowOneAtomicUnitRounding),
+      maxTotalQuoteSpendAtomic,
+      minTotalQuoteReceiveAtomic,
     };
 
     const signedTx = this.signPlan(signer, planRes.txPlan, bounds);
@@ -1110,16 +1720,34 @@ class SiriusDexClient {
       ? await this.announceDirectToSiriusNode(directSiriusNodeUrl, signedTx)
       : await this.announce(signedTx, normPair);
 
-    const confirmation = waitForConfirm ? await this.waitForConfirmation(signedTx.hash, { pair: normPair }) : null;
+    const confirmation = waitForConfirm
+      ? await this.waitForConfirmation(signedTx.hash, {
+          pair: normPair,
+          expectedSignerPublicKey: signer.publicKey,
+          ...(confirmOptions || {}),
+        })
+      : null;
     return { plan: planRes, signedTx, hash: signedTx.hash, broadcast, confirmation };
   }
 
   /**
    * Cancel an open resting maker order for (pair, side).
    */
-  async cancelOrder(signer, { pair = 'xpx_usdt', side, waitForConfirm = false, directSiriusNodeUrl = null }) {
+  async cancelOrder(
+    signer,
+    {
+      pair = 'xpx_usdt',
+      side,
+      waitForConfirm = false,
+      confirmOptions = null,
+      directSiriusNodeUrl = null,
+    }
+  ) {
+    if (!signer || !signer.address || !signer.publicAccount) {
+      throw new Error('Invalid signer: expected a tsjs-xpx-chain-sdk Account instance');
+    }
     const normPair = normalizePair(pair);
-    const sideUpper = String(side || '').trim().toUpperCase();
+    const sideUpper = parseSideStrict(side);
     const planRes = await this.buildCancelPlan({
       account: signer.publicKey,
       pair: normPair,
@@ -1135,7 +1763,13 @@ class SiriusDexClient {
       ? await this.announceDirectToSiriusNode(directSiriusNodeUrl, signedTx)
       : await this.announce(signedTx, normPair);
 
-    const confirmation = waitForConfirm ? await this.waitForConfirmation(signedTx.hash, { pair: normPair }) : null;
+    const confirmation = waitForConfirm
+      ? await this.waitForConfirmation(signedTx.hash, {
+          pair: normPair,
+          expectedSignerPublicKey: signer.publicKey,
+          ...(confirmOptions || {}),
+        })
+      : null;
     return { plan: planRes, signedTx, hash: signedTx.hash, broadcast, confirmation };
   }
 }
@@ -1143,12 +1777,17 @@ class SiriusDexClient {
 module.exports = {
   SiriusDexClient,
   SIRIUS_NETWORKS,
+  VALID_ORDER_TYPES,
   MAX_OFFER_DURATION_BLOCKS,
   CLIENT_MAX_TX_FEE_ATOMIC,
   CLIENT_MAX_UI_FEE_ATOMIC,
+  MIN_UI_FEE_SWEEP_XPX_ATOMIC,
   verifyTxPlanBounds,
   signTxPlan,
+  parsePositiveDecimalToRational,
   parseBoundedOfferDuration,
+  parseOrderTypeStrict,
+  validateEndpointUrl,
   normalizePair,
   toAtomicFloor,
 };
