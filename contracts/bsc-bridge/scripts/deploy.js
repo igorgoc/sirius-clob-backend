@@ -240,6 +240,12 @@ async function main() {
   const vault = await Vault.deploy(deployer.address, guardian, admin, prefixByte, validators, activeThreshold);
   await vault.waitForDeployment();
   const vaultAddr = await vault.getAddress();
+  const vaultDeployTx = vault.deploymentTransaction();
+  const vaultDeployReceipt = vaultDeployTx ? await vaultDeployTx.wait() : null;
+  const deployedAtBlock =
+    vaultDeployReceipt && Number.isSafeInteger(Number(vaultDeployReceipt.blockNumber))
+      ? Number(vaultDeployReceipt.blockNumber)
+      : await ethers.provider.getBlockNumber();
 
   const Factory = await ethers.getContractFactory("DepositForwarderFactory");
   const factory = await Factory.deploy(vaultAddr);
@@ -348,11 +354,12 @@ async function main() {
     guardian,
     validators,
     threshold: activeThreshold,
+    deployedAtBlock,
     deployedAt: new Date().toISOString(),
   };
   const outPath = path.join(outDir, `${netName}.json`);
   fs.writeFileSync(outPath, JSON.stringify(manifest, null, 2));
-  console.log(`\n✅ Deployed!\n   Timelock: ${timelockAddr} (delay=${timelockDelay}s)\n   Vault:    ${vaultAddr}\n   Factory:  ${factoryAddr}\n   Saved:    ${outPath}\n`);
+  console.log(`\n✅ Deployed!\n   Timelock: ${timelockAddr} (delay=${timelockDelay}s)\n   Vault:    ${vaultAddr} (block=${deployedAtBlock})\n   Factory:  ${factoryAddr}\n   Saved:    ${outPath}\n`);
 }
 
 main().catch((err) => {
