@@ -83,6 +83,7 @@ test('1. Market data & query endpoints format URLs properly and reject usdt_bnb'
   assert.equal(seen[3].url, `${API_BASE}/api/l1-exchange/depth?pair=xpx_usdt`);
   assert.equal(seen[5].url, `${API_BASE}/api/l1-exchange/trades?pair=bnb_usdt&limit=25`);
   assert.equal(seen[6].url, `${API_BASE}/api/l1-exchange/candles?pair=xpx_usdt&interval=1h&limit=50`);
+  assert.equal(seen[8].url, `${API_BASE}/api/clob/account/onchain-balance?address=${TAKER_TESTNET.address.plain()}`);
   assert.equal(seen[10].url, `${API_BASE}/api/l1-exchange/tx-status?hash=${'A'.repeat(64)}&pair=xpx_usdt`);
   assert.equal(
     seen[11].url,
@@ -232,7 +233,7 @@ test('4. takeOrder 1-hop MARKET + waitForConfirmation polls until confirmed (and
                   mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
                   mosaicAmount: '125000', // 0.125 USDT for 500 XPX => 0.00025
                   cost: '500000000',
-                  type: 0, // SELL_OFFER (Taker BUY XPX)
+                  type: 1, // BUY_OFFER (Taker BUY XPX sweeps Maker ASKs = Catapult BUY_OFFER 1)
                   ownerPublicKey: MAKER_TESTNET.publicKey,
                 },
               ],
@@ -479,7 +480,7 @@ test('8. Zero-Blind-Signing security refusals block every tampered txPlan', () =
                 mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
                 mosaicAmount: '251000',
                 cost: '1000000000',
-                type: 0,
+                type: 1,
                 ownerPublicKey: MAKER_TESTNET.publicKey,
               },
             ],
@@ -489,6 +490,30 @@ test('8. Zero-Blind-Signing security refusals block every tampered txPlan', () =
         TAKER_TESTNET.publicKey
       ),
     /exceeds limitPrice/
+  );
+
+  // 8a-ii. Side-flipped EXCHANGE_OFFER offerType (SELL_OFFER=0 inside BUY sweep) -> REFUSED
+  assert.throws(
+    () =>
+      client.verifyPlan(
+        makeTestnetPlan([
+          {
+            kind: 'EXCHANGE_OFFER',
+            offers: [
+              {
+                mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
+                mosaicAmount: '250000',
+                cost: '1000000000',
+                type: 0,
+                ownerPublicKey: MAKER_TESTNET.publicKey,
+              },
+            ],
+          },
+        ]),
+        baseBounds,
+        TAKER_TESTNET.publicKey
+      ),
+    /side-flipped/
   );
 
   // 8b. Signed base XPX exceeds requestedBaseAtomic even by 1 atomic unit -> REFUSED
@@ -579,7 +604,7 @@ test('8. Zero-Blind-Signing security refusals block every tampered txPlan', () =
                 mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
                 mosaicAmount: '250000',
                 cost: '1000000000',
-                type: 0,
+                type: 1,
                 ownerPublicKey: TAKER_TESTNET.publicKey,
               },
             ],
@@ -686,6 +711,62 @@ test('8. Zero-Blind-Signing security refusals block every tampered txPlan', () =
       ),
     /unpinned TRANSFER_UI_FEE/
   );
+
+  // 8i. TRANSFER_UI_FEE rejected on non-sweeping / POST_ONLY maker plans (even with pinned collector!)
+  assert.throws(
+    () =>
+      client.verifyPlan(
+        makeTestnetPlan([
+          {
+            kind: 'ADD_EXCHANGE_OFFER',
+            offers: [
+              {
+                mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
+                mosaicAmount: '250000',
+                cost: '1000000000',
+                type: 0,
+                duration: '57600',
+              },
+            ],
+          },
+          {
+            kind: 'TRANSFER_UI_FEE',
+            recipientAddress: SIRIUS_NETWORKS.testnet2.officialFeeCollectors[0],
+            mosaicId: SIRIUS_NETWORKS.testnet2.xpxMosaicId,
+            amountAtomic: '1000000',
+          },
+        ]),
+        { ...baseBounds, orderType: 'POST_ONLY' }
+      ),
+    /not allowed on non-sweeping/
+  );
+
+  // 8j. Non-canonical / hex mosaicAmount rejected cleanly in verifyPlan
+  assert.throws(
+    () =>
+      client.verifyPlan(
+        makeTestnetPlan([
+          {
+            kind: 'ADD_EXCHANGE_OFFER',
+            offers: [
+              {
+                mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
+                mosaicAmount: '0x10',
+                cost: '1000000000',
+                type: 0,
+                duration: '57600',
+              },
+            ],
+          },
+        ]),
+        baseBounds
+      ),
+    /canonical unsigned integer/
+  );
+
+  // 8k. String-based toAtomicFloor preserves precision on huge amounts beyond Number.MAX_SAFE_INTEGER
+  assert.equal(toAtomicFloor('10000000000.123456', 6), 10000000000123456n);
+  assert.equal(toAtomicFloor('0.000001', 6), 1n);
 });
 
 test('9. Mainnet isolation: rejects Testnet/unpinned mosaics & succeeds with pinned Mainnet mosaics', () => {
@@ -764,7 +845,7 @@ test('9. Mainnet isolation: rejects Testnet/unpinned mosaics & succeeds with pin
               mosaicId: 'AABBCCDDEEFF0011',
               mosaicAmount: '250000',
               cost: '1000000000',
-              type: 0,
+              type: 1,
               ownerPublicKey: MAKER_MAINNET.publicKey,
             },
           ],
@@ -797,5 +878,13 @@ test('9. Mainnet isolation: rejects Testnet/unpinned mosaics & succeeds with pin
         { intent: 'TRADE', pair: 'xpx_usdt', side: 'BUY', limitPrice: 0.00025, requestedBaseAtomic: '1000000000' }
       ),
     /Signer networkType/
+  );
+});
+
+test('10. announceDirectToSiriusNode rejects non-http(s) URLs', async () => {
+  const client = new SiriusDexClient({ apiBase: API_BASE, network: 'testnet2', fetchImpl: async () => jsonRes({}) });
+  await assert.rejects(
+    () => client.announceDirectToSiriusNode('file:///etc/passwd', { payload: 'AA', hash: 'A'.repeat(64) }),
+    /Valid http\(s\) siriusNodeUrl/
   );
 });

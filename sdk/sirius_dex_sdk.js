@@ -115,11 +115,22 @@ function uint64FromDecimalStr(val) {
 }
 
 function uint64PositiveFromDecimalStr(val, label) {
+  const bi = parsePositiveUint64BigInt(val, label);
+  const low = Number(bi & 0xffffffffn);
+  const high = Number((bi >> 32n) & 0xffffffffn);
+  return new UInt64([low, high]);
+}
+
+function parsePositiveUint64BigInt(val, label) {
   const s = String(val ?? '').trim();
-  if (!/^\d+$/.test(s) || BigInt(s) <= 0n) {
-    throw new Error(`Security refusal: ${label} must be a positive integer (got ${s || 'empty'})`);
+  if (!/^\d+$/.test(s)) {
+    throw new Error(`Security refusal: ${label} must be a canonical unsigned integer (got ${s || 'empty'})`);
   }
-  return uint64FromDecimalStr(s);
+  const bi = BigInt(s);
+  if (bi <= 0n || bi > MAX_UINT64) {
+    throw new Error(`Security refusal: ${label} (${s}) must be in [1, MAX_UINT64]`);
+  }
+  return bi;
 }
 
 function parseOfferTypeStrict(raw) {
@@ -169,12 +180,27 @@ function parsePositiveDecimalToRational(value) {
 }
 
 function toAtomicFloor(amount, decimals = 6) {
+  const dec = Math.max(0, Math.min(18, Math.floor(Number(decimals))));
+  const raw = typeof amount === 'string' ? amount.trim() : String(amount ?? '').trim();
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const [wholePart, fracPart = ''] = raw.split('.');
+    const paddedFrac = fracPart.slice(0, dec).padEnd(dec, '0');
+    const bi = BigInt(wholePart || '0') * 10n ** BigInt(dec) + BigInt(paddedFrac || '0');
+    if (bi <= 0n) {
+      throw new Error(`Invalid positive amount: ${amount}`);
+    }
+    return bi;
+  }
   const n = Number(amount);
   if (!Number.isFinite(n) || n <= 0) {
     throw new Error(`Invalid positive amount: ${amount}`);
   }
-  const scale = 10 ** decimals;
-  return BigInt(Math.floor(n * scale + 1e-9));
+  const scale = 10 ** dec;
+  const bi = BigInt(Math.floor(n * scale + 1e-9));
+  if (bi <= 0n) {
+    throw new Error(`Invalid positive amount: ${amount}`);
+  }
+  return bi;
 }
 
 function resolveNetworkConfig(network, overrides = {}) {
@@ -422,9 +448,12 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
   const orderType = String(bounds.orderType || 'LIMIT').trim().toUpperCase();
   const isPostOnly = orderType === 'POST_ONLY';
   const isImmediateOnly = orderType === 'MARKET' || orderType === 'IOC';
-  const allowReplace = Boolean(bounds.allowReplace);
   const pinned = resolvePinnedPairMosaics(bounds.pair, netCfg);
   const is2Hop = pinned.is2Hop;
+  if (isPostOnly && is2Hop) {
+    throw new Error('Security refusal: POST_ONLY intent is not allowed on 2-hop swaps');
+  }
+  const allowReplace = Boolean(bounds.allowReplace) && !isImmediateOnly && !is2Hop;
 
   const { num: limitNum, den: limitDen } = parsePositiveDecimalToRational(bounds.limitPrice);
   const reqBaseStr =
@@ -436,7 +465,10 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
   }
   const reqBaseBi = BigInt(reqBaseStr);
 
-  const expected1HopSweepOfferType = side === 'BUY' ? ExchangeOfferType.SELL_OFFER : ExchangeOfferType.BUY_OFFER;
+  // Catapult ExchangeOfferType pinning on XPX/Quote pairs:
+  //   - Taker BUY XPX sweeps Maker ASKs (Catapult BUY_OFFER = 1); Maker resting BUY posts Catapult SELL_OFFER = 0
+  //   - Taker SELL XPX sweeps Maker BIDs (Catapult SELL_OFFER = 0); Maker resting SELL posts Catapult BUY_OFFER = 1
+  const expected1HopSweepOfferType = side === 'BUY' ? ExchangeOfferType.BUY_OFFER : ExchangeOfferType.SELL_OFFER;
   const expected1HopMakerOfferType = side === 'BUY' ? ExchangeOfferType.SELL_OFFER : ExchangeOfferType.BUY_OFFER;
   const pinnedHop1Mosaic = side === 'BUY' ? pinned.usdtMosaicId : pinned.bnbMosaicId;
   const pinnedHop2Mosaic = side === 'BUY' ? pinned.bnbMosaicId : pinned.usdtMosaicId;
@@ -479,11 +511,8 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
           if (parseOfferTypeStrict(o.type) !== expected1HopSweepOfferType) {
             throw new Error('Security refusal: EXCHANGE_OFFER offerType side-flipped');
           }
-          const mAmt = BigInt(String(o.mosaicAmount || '0'));
-          const cost = BigInt(String(o.cost || '0'));
-          if (mAmt <= 0n || cost <= 0n) {
-            throw new Error('Security refusal: EXCHANGE_OFFER leg has non-positive amount or cost');
-          }
+          const mAmt = parsePositiveUint64BigInt(o.mosaicAmount, 'EXCHANGE_OFFER mosaicAmount');
+          const cost = parsePositiveUint64BigInt(o.cost, 'EXCHANGE_OFFER cost');
           totalSweepXpx += cost;
           if (side === 'BUY' && mAmt * limitDen > cost * limitNum + limitDen) {
             throw new Error(`Security refusal: BUY leg price (${Number(mAmt) / Number(cost)}) exceeds limitPrice (${bounds.limitPrice})`);
@@ -516,11 +545,8 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
             throw new Error(`Security refusal: duration (${parsedDur}) != expectedDurationBlocks (${expDur})`);
           }
         }
-        const mAmt = BigInt(String(o.mosaicAmount || '0'));
-        const cost = BigInt(String(o.cost || '0'));
-        if (mAmt <= 0n || cost <= 0n) {
-          throw new Error('Security refusal: ADD_EXCHANGE_OFFER leg has non-positive amount or cost');
-        }
+        const mAmt = parsePositiveUint64BigInt(o.mosaicAmount, 'ADD_EXCHANGE_OFFER mosaicAmount');
+        const cost = parsePositiveUint64BigInt(o.cost, 'ADD_EXCHANGE_OFFER cost');
         totalAddXpx += cost;
         if (side === 'BUY' && mAmt > 1n && mAmt * limitDen > cost * limitNum) {
           throw new Error(`Security refusal: resting BUY price (${Number(mAmt) / Number(cost)}) exceeds limitPrice (${bounds.limitPrice})`);
@@ -547,8 +573,8 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
       if (parseOfferTypeStrict(o.type) !== ExchangeOfferType.BUY_OFFER) {
         throw new Error('Security refusal: 2-hop Hop 1 offerType must be BUY_OFFER (1)');
       }
-      hop1MosaicSum += BigInt(String(o.mosaicAmount || '0'));
-      hop1XpxReceived += BigInt(String(o.cost || '0'));
+      hop1MosaicSum += parsePositiveUint64BigInt(o.mosaicAmount, '2-hop Hop 1 mosaicAmount');
+      hop1XpxReceived += parsePositiveUint64BigInt(o.cost, '2-hop Hop 1 cost');
     }
     for (const o of exchangeDescs[1].offers) {
       if (normalizeHex16(o.mosaicId) !== pinnedHop2Mosaic) {
@@ -557,8 +583,8 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
       if (parseOfferTypeStrict(o.type) !== ExchangeOfferType.SELL_OFFER) {
         throw new Error('Security refusal: 2-hop Hop 2 offerType must be SELL_OFFER (0)');
       }
-      hop2MosaicSum += BigInt(String(o.mosaicAmount || '0'));
-      hop2XpxSpent += BigInt(String(o.cost || '0'));
+      hop2MosaicSum += parsePositiveUint64BigInt(o.mosaicAmount, '2-hop Hop 2 mosaicAmount');
+      hop2XpxSpent += parsePositiveUint64BigInt(o.cost, '2-hop Hop 2 cost');
     }
     if (hop1XpxReceived < hop2XpxSpent + totalUiFeeXpx) {
       throw new Error('Security refusal: 2-hop intermediate XPX deficit');
@@ -595,6 +621,9 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
     throw new Error(`Security refusal: signed base XPX (${totalSignedBase}) exceeds requestedBaseAtomic (${reqBaseBi})`);
   }
   if (totalUiFeeXpx > 0n) {
+    if (isPostOnly || totalSweepXpx <= 0n) {
+      throw new Error('Security refusal: TRANSFER_UI_FEE is not allowed on non-sweeping / POST_ONLY maker plans');
+    }
     const roundingAllowance = reqBaseBi >= 5_000_000n ? 1_000_000n : 0n;
     const maxProportional = (reqBaseBi * 100n) / 10_000n + roundingAllowance;
     if (totalUiFeeXpx > maxProportional) {
@@ -738,9 +767,17 @@ class SiriusDexClient {
     return this._request('GET', `/api/l1-exchange/offers?${q.toString()}`);
   }
 
-  getOnchainBalance(account) {
-    if (!account) throw new Error('account (Sirius address or 64-hex publicKey) is required');
-    return this._request('GET', `/api/clob/account/onchain-balance?account=${encodeURIComponent(String(account).trim())}`);
+  getOnchainBalance(addressOrPublicKey) {
+    if (!addressOrPublicKey) throw new Error('addressOrPublicKey (40-char Sirius address or 64-hex publicKey) is required');
+    const raw = String(addressOrPublicKey).trim();
+    let plainAddr = normalizeAddress(raw);
+    if (/^[0-9a-fA-F]{64}$/.test(raw)) {
+      plainAddr = PublicAccount.createFromPublicKey(raw.toUpperCase(), this.netCfg.networkType).address.plain();
+    }
+    if (!/^[VX][A-Z2-7]{39}$/.test(plainAddr)) {
+      throw new Error(`Invalid Sirius address or publicKey: ${addressOrPublicKey}`);
+    }
+    return this._request('GET', `/api/clob/account/onchain-balance?address=${encodeURIComponent(plainAddr)}`);
   }
 
   getChainTiming() {
@@ -849,19 +886,26 @@ class SiriusDexClient {
    */
   async announceDirectToSiriusNode(siriusNodeUrl, signedTx) {
     const base = String(siriusNodeUrl || '').replace(/\/+$/, '');
-    if (!base || !signedTx || !signedTx.payload) {
-      throw new Error('siriusNodeUrl and signedTx.payload are required');
+    if (!/^https?:\/\//i.test(base) || !signedTx || !signedTx.payload) {
+      throw new Error('Valid http(s) siriusNodeUrl and signedTx.payload are required');
     }
-    const res = await this.fetchImpl(`${base}/transactions`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ payload: signedTx.payload }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(`Sirius node PUT /transactions failed (HTTP ${res.status}): ${JSON.stringify(data)}`);
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), this.timeoutMs) : null;
+    try {
+      const res = await this.fetchImpl(`${base}/transactions`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ payload: signedTx.payload }),
+        signal: controller ? controller.signal : undefined,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(`Sirius node PUT /transactions failed (HTTP ${res.status}): ${JSON.stringify(data)}`);
+      }
+      return { ok: true, hash: signedTx.hash, node: base, response: data };
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    return { ok: true, hash: signedTx.hash, node: base, response: data };
   }
 
   // --- High-Level One-Call Non-Custodial Trading Workflows ---

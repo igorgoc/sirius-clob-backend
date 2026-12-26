@@ -46,8 +46,8 @@ Catapult expresses exchange offers relative to the **non-XPX Quote mosaic**:
 |---|---|---|---|
 | **Maker BID** (Resting BUY XPX) | `AddExchangeOffer` | `SELL_OFFER = 0` | Maker locks `Quote` mosaic to sell for `XPX` |
 | **Maker ASK** (Resting SELL XPX) | `AddExchangeOffer` | `BUY_OFFER = 1` | Maker locks `XPX` to buy `Quote` mosaic |
-| **Taker BUY XPX** (Sweeps ASKs) | `ExchangeOffer` | `SELL_OFFER = 0` | Taker sends `Quote` against maker's `BUY_OFFER`, receives `XPX` |
-| **Taker SELL XPX** (Sweeps BIDs) | `ExchangeOffer` | `BUY_OFFER = 1` | Taker sends `XPX` against maker's `SELL_OFFER`, receives `Quote` |
+| **Taker BUY XPX** (Sweeps ASKs) | `ExchangeOffer` | `BUY_OFFER = 1` | Taker matches Maker's `BUY_OFFER` (sends `Quote`, receives `XPX`) |
+| **Taker SELL XPX** (Sweeps BIDs) | `ExchangeOffer` | `SELL_OFFER = 0` | Taker matches Maker's `SELL_OFFER` (sends `XPX`, receives `Quote`) |
 
 - **2-Hop Atomic `bnb_usdt` (`AggregateComplete`):**
   - Hop 1 always sweeps `type = 1 (BUY_OFFER)` (`input mosaic -> XPX`).
@@ -256,7 +256,7 @@ curl -s "https://sirius-server.tail4843ae.ts.net/api/l1-exchange/oracle/verified
 | Method | Path | Query Parameters | Description |
 |---|---|---|---|
 | `GET` | `/api/l1-exchange/offers` | `account=<address or 64-hex publicKey>`, optional `pair=...` | Active resting on-chain L1 offers for an account (`offers[]`). |
-| `GET` | `/api/clob/account/onchain-balance` | `account=<address or 64-hex publicKey>` | Live on-chain Sirius mosaic balances (`XPX`, `USDT`, `BNB`). |
+| `GET` | `/api/clob/account/onchain-balance` | `address=<40-char V... or X... address>` | Live on-chain Sirius mosaic balances (`XPX`, `USDT`, `BNB`). (The SDK's `getOnchainBalance(...)` accepts either a 40-char address or a 64-hex publicKey and resolves it automatically.) |
 | `GET` | `/api/l1-exchange/tx-status` | `hash=<64-hex>`, optional `pair=...` | Live Sirius L1 confirmation status (`group`: `confirmed\|unconfirmed\|failed\|not_found`, `stage`, `height`, `estimatedSecondsRemaining`). |
 
 ```bash
@@ -423,10 +423,10 @@ Because `POST /api/l1-exchange/quote`, `/replace-plan`, and `/cancel-plan` retur
 
 1. **Canonical Network & Generation Hash Pinning:** Rejects any `txPlan` whose `networkType` or `generationHash` does not match the locally pinned Sirius network (`testnet2 = 168`, `mainnet = 184`).
 2. **Mosaic Allowlist & Mainnet Isolation:** Rejects unexpected mosaic IDs and refuses any Testnet/placeholder mosaic ID on Mainnet.
-3. **Exact BigInt Rational Price Verification:** Checks every sweep leg and resting offer against your explicit `limitPrice` using exact `BigInt` cross-multiplication — zero floating-point drift and zero hidden worse-price slack.
+3. **Exact BigInt Rational Price Verification:** Checks every sweep leg and resting offer against your explicit `limitPrice` using exact `BigInt` cross-multiplication — zero floating-point drift and zero hidden worse-price slack. *(Zero-trust tip: on `MARKET` orders, pass an explicit worst-case `limitPrice` rather than relying on `quote.summary` from an untrusted API host.)*
 4. **Strict Base Quantity Ceiling:** Total signed base quantity (swept + resting) can never exceed `requestedBaseAtomic`.
 5. **Bounded Resting Duration:** Every `ADD_EXCHANGE_OFFER` duration must be a canonical positive integer in `[1, 57600]` blocks (and must match `expectedDurationBlocks` when supplied).
-6. **Hard Network Fee & UI Fee Caps:** Refuses outer `maxFeeAtomic > 2 XPX` (`2,000,000` atomic), refuses non-XPX or unpinned `TRANSFER_UI_FEE` recipients, and enforces the `<= 1%` proportional + `<= 10 XPX` hard cap.
+6. **Hard Network Fee & UI Fee Caps:** Refuses outer `maxFeeAtomic > 2 XPX` (`2,000,000` atomic), refuses non-XPX or unpinned `TRANSFER_UI_FEE` recipients, forbids `TRANSFER_UI_FEE` on non-sweeping/`POST_ONLY` maker orders and `CANCEL` plans, and enforces the `<= 1%` proportional + `<= 10 XPX` hard cap.
 7. **Self-Trade Refusal:** Rejects any `EXCHANGE_OFFER` leg whose `ownerPublicKey` matches the signer's own public key.
 8. **Descriptor Allowlist:** Only permits `EXCHANGE_OFFER`, `ADD_EXCHANGE_OFFER`, `REMOVE_EXCHANGE_OFFER`, and pinned `TRANSFER_UI_FEE` — never arbitrary transfers, multisig modifications, or account-link transactions.
 
