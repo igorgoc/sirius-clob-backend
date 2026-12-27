@@ -22,6 +22,8 @@ const {
   CLIENT_MAX_TX_FEE_ATOMIC,
   parsePositiveDecimalToRational,
   parseMinConfirmationsStrict,
+  parseStrictBoolean,
+  classifyBroadcastFailure,
   normalizePair,
   toAtomicFloor,
 } = require('./sirius_dex_sdk');
@@ -1068,7 +1070,12 @@ test('11. RC161-SDK-M-02: Pre-sign confirm validation, onSigned durability, Siri
       }
       if (url.endsWith('/api/l1-exchange/announce')) {
         if (announceMode === 'network_drop') throw new Error('ECONNRESET socket hang up');
-        if (announceMode === 'http_400') return jsonRes({ ok: false, error: 'Malformed payload' }, 400);
+        if (announceMode === 'http_400') {
+          return jsonRes(
+            { ok: false, code: 'INVALID_PAYLOAD', error: 'Invalid signed Catapult transaction hex payload' },
+            400
+          );
+        }
         const body = JSON.parse(init.body);
         return jsonRes({ ok: true, hash: body.hash });
       }
@@ -1233,4 +1240,329 @@ test('12. RC161-SDK-L-01: Normalized getTxStatus contract (no fabricated hash, m
   assert.equal(econ.sweepQuoteAtomic, 50000n);
   assert.equal(econ.addQuoteAtomic, 200000n);
   assert.equal(econ.signedQuoteAtomic, 250000n);
+});
+
+test('13. RC162-SDK-M-01/L-01/R-01: Strict Boolean opt-ins, immutable node override consistency, and conservative duplicate/retry classification', async () => {
+  const txHash = 'C'.repeat(64);
+  const badBools = ['false', 'true', '0', '1', '', 0, 1, null, {}, []];
+
+  // 13a. RC162-SDK-M-01: parseStrictBoolean & every opt-in flag reject non-boolean values BEFORE any network call
+  for (const bad of badBools) {
+    assert.throws(() => parseStrictBoolean(bad, false, 'flag'), /strict boolean/);
+  }
+  assert.equal(parseStrictBoolean(undefined, false, 'flag'), false);
+  assert.equal(parseStrictBoolean(undefined, true, 'flag'), true);
+  assert.equal(parseStrictBoolean(false, true, 'flag'), false);
+  assert.equal(parseStrictBoolean(true, false, 'flag'), true);
+
+  let fetchCalls = 0;
+  const noFetchMainnet = new SiriusDexClient({
+    apiBase: API_BASE,
+    network: 'mainnet',
+    usdtMosaicId: 'AAAAAAAAAAAAAAAA',
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      throw new Error('Network must not be contacted on invalid boolean opt-ins');
+    },
+  });
+
+  // Mainnet allowUnverifiedApiStatus MUST require literal boolean true (never "false", "1", 1, {}, etc.)
+  for (const bad of badBools) {
+    await assert.rejects(
+      () => noFetchMainnet.waitForConfirmation(txHash, { allowUnverifiedApiStatus: bad }),
+      /allowUnverifiedApiStatus must be a strict boolean/
+    );
+    await assert.rejects(
+      () =>
+        noFetchMainnet.placeOrder(TAKER_MAINNET, {
+          pair: 'xpx_usdt',
+          side: 'buy',
+          orderType: 'POST_ONLY',
+          baseAmount: '100',
+          limitPrice: '0.00025',
+          waitForConfirm: true,
+          confirmOptions: { allowUnverifiedApiStatus: bad },
+        }),
+      /allowUnverifiedApiStatus must be a strict boolean/
+    );
+  }
+  // Default Mainnet refusal preserved when allowUnverifiedApiStatus is false or omitted
+  await assert.rejects(
+    () => noFetchMainnet.waitForConfirmation(txHash, { allowUnverifiedApiStatus: false }),
+    /Mainnet waitForConfirmation requires >=2 trusted distinct siriusNodeUrls/
+  );
+  // allowInsecureLocalhost, rounding flags, waitForConfirm, replaceExisting, confirmFatFinger all require strict booleans
+  for (const bad of ['false', 'true', 1, 0, null, {}]) {
+    assert.throws(
+      () => new SiriusDexClient({ apiBase: 'http://127.0.0.1:8088', network: 'mainnet', allowInsecureLocalhost: bad }),
+      /allowInsecureLocalhost must be a strict boolean/
+    );
+    await assert.rejects(
+      () =>
+        noFetchMainnet.prepareOrder(TAKER_MAINNET, {
+          pair: 'xpx_usdt',
+          side: 'buy',
+          orderType: 'POST_ONLY',
+          baseAmount: '100',
+          limitPrice: '0.00025',
+          allowOneAtomicUnitRounding: bad,
+        }),
+      /allowOneAtomicUnitRounding must be a strict boolean/
+    );
+    await assert.rejects(
+      () =>
+        noFetchMainnet.prepareOrder(TAKER_MAINNET, {
+          pair: 'xpx_usdt',
+          side: 'buy',
+          orderType: 'POST_ONLY',
+          baseAmount: '100',
+          limitPrice: '0.00025',
+          allowWholeXpxUiFeeRounding: bad,
+        }),
+      /allowWholeXpxUiFeeRounding must be a strict boolean/
+    );
+    await assert.rejects(
+      () =>
+        noFetchMainnet.placeOrder(TAKER_MAINNET, {
+          pair: 'xpx_usdt',
+          side: 'buy',
+          orderType: 'POST_ONLY',
+          baseAmount: '100',
+          limitPrice: '0.00025',
+          waitForConfirm: bad,
+        }),
+      /waitForConfirm must be a strict boolean/
+    );
+  }
+  assert.equal(fetchCalls, 0, 'Zero network requests permitted on invalid boolean configuration');
+
+  // 13b. RC162-SDK-L-01: Explicit empty/malformed siriusNodeUrls override rejected consistently in preflight & verification
+  let nodeFetchCount = 0;
+  const twoNodeMainnet = new SiriusDexClient({
+    apiBase: API_BASE,
+    network: 'mainnet',
+    usdtMosaicId: 'AAAAAAAAAAAAAAAA',
+    siriusNodeUrls: ['https://n1.example.com', 'https://n2.example.com'],
+    fetchImpl: async (u) => {
+      nodeFetchCount += 1;
+      const s = String(u);
+      if (s.endsWith('/block/1')) return jsonRes({ meta: { generationHash: SIRIUS_NETWORKS.mainnet.generationHash } });
+      if (s.endsWith('/chain/height')) return jsonRes({ height: [2005, 0] });
+      if (s.includes('/transactions/confirmed/')) {
+        return jsonRes({
+          meta: { hash: txHash, height: [2000, 0] },
+          transaction: { version: (184 << 24) | 1, signer: TAKER_MAINNET.publicKey },
+        });
+      }
+      throw new Error(`Unexpected URL: ${s}`);
+    },
+  });
+
+  // Constructor rejects non-array or empty-string items
+  assert.throws(
+    () => new SiriusDexClient({ apiBase: API_BASE, network: 'mainnet', siriusNodeUrls: 'https://n1.example.com' }),
+    /siriusNodeUrls must be an array/
+  );
+  assert.throws(
+    () => new SiriusDexClient({ apiBase: API_BASE, network: 'mainnet', siriusNodeUrls: [''] }),
+    /entries must be non-empty URL strings/
+  );
+
+  // Explicit empty [] override rejected identically by preflight, waitForConfirmation, verifyConfirmationOnSiriusNodes, and placeOrder
+  assert.throws(
+    () => twoNodeMainnet._validateConfirmationConfig({ siriusNodeUrls: [] }),
+    /explicit siriusNodeUrls override cannot be empty/
+  );
+  await assert.rejects(
+    () => twoNodeMainnet.waitForConfirmation(txHash, { siriusNodeUrls: [] }),
+    /explicit siriusNodeUrls override cannot be empty/
+  );
+  await assert.rejects(
+    () => twoNodeMainnet.verifyConfirmationOnSiriusNodes(txHash, { siriusNodeUrls: [] }),
+    /explicit siriusNodeUrls override cannot be empty/
+  );
+  await assert.rejects(
+    () =>
+      twoNodeMainnet.placeOrder(TAKER_MAINNET, {
+        pair: 'xpx_usdt',
+        side: 'buy',
+        orderType: 'POST_ONLY',
+        baseAmount: '100',
+        limitPrice: '0.00025',
+        waitForConfirm: true,
+        confirmOptions: { siriusNodeUrls: [] },
+      }),
+    /explicit siriusNodeUrls override cannot be empty/
+  );
+  // Malformed override types rejected identically in both preflight and verification
+  for (const badNodes of ['https://n1.example.com', 123, {}, [''], [null]]) {
+    assert.throws(() => twoNodeMainnet._validateConfirmationConfig({ siriusNodeUrls: badNodes }), /Security refusal/);
+    await assert.rejects(
+      () => twoNodeMainnet.verifyConfirmationOnSiriusNodes(txHash, { siriusNodeUrls: badNodes }),
+      /Security refusal/
+    );
+  }
+  assert.equal(nodeFetchCount, 0, 'Empty/malformed node overrides must fail before any network call');
+
+  // Absent (undefined) and null BOTH inherit constructor nodes cleanly and produce identical frozen config
+  const cfgUndefined = twoNodeMainnet._validateConfirmationConfig({ siriusNodeUrls: undefined });
+  const cfgNull = twoNodeMainnet._validateConfirmationConfig({ siriusNodeUrls: null });
+  assert.equal(Object.isFrozen(cfgUndefined), true);
+  assert.equal(Object.isFrozen(cfgUndefined.nodes), true);
+  assert.equal(cfgUndefined.mode, 'independent_sirius_nodes');
+  assert.equal(cfgUndefined.nodes.length, 2);
+  assert.deepEqual(cfgUndefined.nodes, cfgNull.nodes);
+  const inheritedRes = await twoNodeMainnet.waitForConfirmation(txHash, { siriusNodeUrls: null, pollIntervalMs: 5 });
+  assert.equal(inheritedRes.status, 'CONFIRMED');
+  assert.equal(inheritedRes.verifiedOnChain, true);
+  assert.equal(inheritedRes.agreeingNodes, 2);
+
+  // 13c. RC162-SDK-R-01: Conservative retry classification (409 / duplicate / upstream / unspecified 4xx -> UNKNOWN)
+  assert.equal(classifyBroadcastFailure({ status: 409, message: 'Conflict: Transaction already known' }), 'UNKNOWN');
+  assert.equal(
+    classifyBroadcastFailure({ status: 400, response: { error: 'Duplicate transaction already known in cache' } }),
+    'UNKNOWN'
+  );
+  assert.equal(
+    classifyBroadcastFailure({
+      status: 400,
+      response: { error: 'Failed to announce to Sirius nodes: HTTP 502 on https://node1.example' },
+    }),
+    'UNKNOWN'
+  );
+  assert.equal(classifyBroadcastFailure({ status: 400, response: { error: 'Malformed payload' } }), 'UNKNOWN');
+  assert.equal(classifyBroadcastFailure({ status: 400, message: 'Bad Request' }), 'UNKNOWN');
+  assert.equal(classifyBroadcastFailure({ status: 401, message: 'Unauthorized' }), 'UNKNOWN');
+  assert.equal(classifyBroadcastFailure({ status: 403, message: 'Forbidden' }), 'UNKNOWN');
+  assert.equal(classifyBroadcastFailure({ status: 404, message: 'Not Found' }), 'UNKNOWN');
+  assert.equal(classifyBroadcastFailure({ status: 429, message: 'Too Many Requests' }), 'UNKNOWN');
+  assert.equal(classifyBroadcastFailure({ status: 502, message: 'Bad Gateway' }), 'UNKNOWN');
+  assert.equal(classifyBroadcastFailure(new Error('ECONNRESET')), 'UNKNOWN');
+
+  // Documented pre-admission structural/signature rejections -> REJECTED
+  assert.equal(
+    classifyBroadcastFailure({
+      status: 400,
+      code: 'INVALID_PAYLOAD',
+      response: { error: 'Invalid signed Catapult transaction hex payload' },
+    }),
+    'REJECTED'
+  );
+  assert.equal(
+    classifyBroadcastFailure({
+      status: 400,
+      response: { error: 'Invalid Ed25519 signature on signed Catapult transaction payload' },
+    }),
+    'REJECTED'
+  );
+  assert.equal(
+    classifyBroadcastFailure({
+      status: 400,
+      response: { error: 'Transaction hash mismatch: supplied A does not match payload hash B' },
+    }),
+    'REJECTED'
+  );
+
+  // 13d. End-to-end synthetic duplicate acknowledgment + delayed on-chain inclusion recovery with ZERO re-signing!
+  let announceAttempt = 0;
+  let confirmPoll = 0;
+  const dupPlan = makeTestnetPlan([
+    {
+      kind: 'ADD_EXCHANGE_OFFER',
+      offers: [
+        {
+          mosaicId: SIRIUS_NETWORKS.testnet2.usdtMosaicId,
+          mosaicAmount: '250000',
+          cost: '1000000000',
+          type: 0,
+          duration: '57600',
+        },
+      ],
+    },
+  ]);
+
+  let expectedHashForConfirm = '';
+  const dupRecoveryClient = new SiriusDexClient({
+    apiBase: API_BASE,
+    network: 'testnet2',
+    siriusNodeUrls: ['https://sirius-a.example.com'],
+    fetchImpl: async (url) => {
+      const s = String(url);
+      if (s.endsWith('/api/l1-exchange/quote')) return jsonRes({ ok: true, txPlan: dupPlan });
+      if (s.endsWith('/api/l1-exchange/announce')) {
+        announceAttempt += 1;
+        if (announceAttempt === 1) throw new Error('ECONNRESET after write');
+        if (announceAttempt === 2) {
+          return jsonRes({ ok: false, error: 'Transaction already known' }, 409);
+        }
+        return jsonRes({ ok: false, error: 'Duplicate transaction in mempool' }, 400);
+      }
+      if (s.endsWith('/block/1')) return jsonRes({ meta: { generationHash: SIRIUS_NETWORKS.testnet2.generationHash } });
+      if (s.endsWith('/chain/height')) return jsonRes({ height: [9010, 0] });
+      if (s.includes('/transactions/confirmed/')) {
+        confirmPoll += 1;
+        if (confirmPoll === 1) return jsonRes({ code: 'ResourceNotFound' }, 404); // Delayed inclusion!
+        return jsonRes({
+          meta: { hash: expectedHashForConfirm, height: [9009, 0] },
+          transaction: { version: (168 << 24) | 1, signer: TAKER_TESTNET.publicKey },
+        });
+      }
+      throw new Error(`Unexpected URL: ${s}`);
+    },
+  });
+
+  // Sign ONCE
+  const preparedOnce = await dupRecoveryClient.prepareOrder(TAKER_TESTNET, {
+    pair: 'xpx_usdt',
+    side: 'buy',
+    orderType: 'POST_ONLY',
+    baseAmount: '1000',
+    limitPrice: '0.00025',
+  });
+  expectedHashForConfirm = preparedOnce.hash;
+
+  // Attempt 1: transport drop -> UNKNOWN with original identity
+  await assert.rejects(
+    () => dupRecoveryClient.submitSigned(preparedOnce.signedTx, { pair: 'xpx_usdt', economics: preparedOnce.economics }),
+    (e) =>
+      e instanceof SiriusSubmissionError &&
+      e.submissionState === 'UNKNOWN' &&
+      e.hash === preparedOnce.hash &&
+      e.signedTx.payload === preparedOnce.signedTx.payload
+  );
+
+  // Attempt 2: HTTP 409 duplicate ack -> STILL UNKNOWN (never misclassified as REJECTED!)
+  await assert.rejects(
+    () => dupRecoveryClient.submitSigned(preparedOnce.signedTx, { pair: 'xpx_usdt', economics: preparedOnce.economics }),
+    (e) =>
+      e instanceof SiriusSubmissionError &&
+      e.submissionState === 'UNKNOWN' &&
+      e.status === 409 &&
+      e.hash === preparedOnce.hash
+  );
+
+  // Attempt 3: HTTP 400 duplicate mempool error -> STILL UNKNOWN (never misclassified as REJECTED!)
+  await assert.rejects(
+    () => dupRecoveryClient.submitSigned(preparedOnce.signedTx, { pair: 'xpx_usdt', economics: preparedOnce.economics }),
+    (e) =>
+      e instanceof SiriusSubmissionError &&
+      e.submissionState === 'UNKNOWN' &&
+      e.status === 400 &&
+      e.hash === preparedOnce.hash
+  );
+
+  // Caller reconciles original hash on independent Sirius node (delayed inclusion -> CONFIRMED on 2nd poll) with ZERO re-signing!
+  const firstCheck = await dupRecoveryClient.verifyConfirmationOnSiriusNodes(preparedOnce.hash, {
+    expectedSignerPublicKey: TAKER_TESTNET.publicKey,
+  });
+  assert.equal(firstCheck.status, 'UNKNOWN');
+  const delayedConfirmed = await dupRecoveryClient.waitForConfirmation(preparedOnce.hash, {
+    expectedSignerPublicKey: TAKER_TESTNET.publicKey,
+    timeoutMs: 200,
+    pollIntervalMs: 5,
+  });
+  assert.equal(delayedConfirmed.status, 'CONFIRMED');
+  assert.equal(delayedConfirmed.verifiedOnChain, true);
+  assert.equal(delayedConfirmed.hash, preparedOnce.hash);
+  assert.equal(confirmPoll, 2);
 });
