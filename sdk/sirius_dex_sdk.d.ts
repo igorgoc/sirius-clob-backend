@@ -295,6 +295,14 @@ export declare function parseMinConfirmationsStrict(
   networkName?: SiriusNetworkName
 ): bigint;
 
+export declare function parseStrictBoolean(
+  raw: boolean | undefined,
+  defaultValue: boolean,
+  label: string
+): boolean;
+
+export declare function classifyBroadcastFailure(err: unknown): 'REJECTED' | 'UNKNOWN';
+
 export declare function toAtomicFloor(amount: DecimalInput, decimals?: number): bigint;
 
 export declare function verifyTxPlanBounds(

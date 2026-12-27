@@ -97,6 +97,7 @@ const CLIENT_MAX_UI_FEE_ATOMIC = 10_000_000n; // Hard 10 XPX UI fee cap
 const MIN_UI_FEE_SWEEP_XPX_ATOMIC = 5_000_000n; // UI fee waived below 5 XPX swept
 const MAX_DECIMAL_INPUT_LEN = 128;
 const MAX_DECIMAL_EXPONENT = 60;
+const VALIDATED_CONFIRM_CFG_BRAND = Symbol('SiriusValidatedConfirmationConfig');
 
 /**
  * Typed error preserving deterministic recovery identity (`hash`, `signedTx`, `economics`,
@@ -154,6 +155,96 @@ function parseMinConfirmationsStrict(raw, networkName = 'testnet2') {
     );
   }
   return bi;
+}
+
+/**
+ * Strictly validate an optional Boolean flag (RC162-SDK-M-01).
+ * Accepts ONLY `undefined` (returns `defaultValue`), `true`, or `false`.
+ * Rejects `null`, strings (e.g. `"false"`, `"true"`), numbers (`0`, `1`), objects, and arrays
+ * so malformed runtime configuration can NEVER accidentally enable weaker trust/rounding/transport modes.
+ */
+function parseStrictBoolean(raw, defaultValue, label) {
+  if (raw === undefined) return defaultValue;
+  if (typeof raw !== 'boolean') {
+    throw new Error(`Security refusal: ${label} must be a strict boolean (got ${raw === null ? 'null' : typeof raw})`);
+  }
+  return raw;
+}
+
+const PRE_ADMISSION_REJECT_CODES = Object.freeze(
+  new Set([
+    'INVALID_PAYLOAD',
+    'INVALID_TX_HASH',
+    'INVALID_SIGNATURE',
+    'TX_HASH_MISMATCH',
+    'UNSUPPORTED_PAIR',
+    'MALFORMED_JSON',
+    'PAYLOAD_TOO_LARGE',
+  ])
+);
+
+const PRE_ADMISSION_REJECT_PATTERNS = Object.freeze([
+  /^Invalid signed Catapult transaction hex payload$/i,
+  /^Invalid transaction hash format$/i,
+  /^Invalid Ed25519 signature on signed Catapult transaction payload$/i,
+  /^Transaction hash mismatch:/i,
+  /^Invalid JSON payload$/i,
+  /^Request body too large$/i,
+  /^Unsupported trading pair:/i,
+]);
+
+const AMBIGUOUS_OR_DUPLICATE_BROADCAST_PATTERNS = Object.freeze([
+  /already\s+(?:known|exists|announced|submitted|in\s+cache|processed|seen|pending)/i,
+  /\bduplicate\b/i,
+  /\bconflict\b/i,
+  /\bHTTP\s+\d{3}\s+on\s+https?:\/\//i,
+  /all\s+(?:broadcast|sirius)\s+nodes?\s+failed/i,
+  /\b(?:timeout|timed\s*out|abort(?:ed)?|econnreset|econnrefused|etimedout|socket\s+hang\s+up)\b/i,
+]);
+
+/**
+ * Conservatively classify a broadcast failure into `'REJECTED'` or `'UNKNOWN'` (RC162-SDK-R-01).
+ *
+ * Defaults to `'UNKNOWN'` for ALL transport failures, `409 Conflict`, duplicate/already-known
+ * responses, upstream relay/node errors, and unspecified HTTP `4xx` responses.
+ * Returns `'REJECTED'` ONLY for explicitly documented, pre-admission structural/signature
+ * validation rejections before any Sirius node broadcast attempt.
+ *
+ * Callers MUST never infer absence of on-chain inclusion from HTTP status alone and MUST
+ * reconcile any previously attempted transaction hash on independent Sirius nodes before
+ * signing a replacement order.
+ */
+function classifyBroadcastFailure(err) {
+  const httpStatus = Number(err?.status || 0);
+  if (httpStatus !== 400 && httpStatus !== 422) {
+    return 'UNKNOWN';
+  }
+  const code = String(err?.code || err?.response?.code || '').trim().toUpperCase();
+  const rawRespError =
+    typeof err?.response?.error === 'string'
+      ? err.response.error.trim()
+      : typeof err?.response?.message === 'string'
+        ? err.response.message.trim()
+        : '';
+  const errMsg = typeof err?.message === 'string' ? err.message.trim() : '';
+  const combined = `${code} ${rawRespError} ${errMsg}`;
+
+  if (
+    code.includes('DUPLICATE') ||
+    code.includes('CONFLICT') ||
+    code.includes('ALREADY') ||
+    AMBIGUOUS_OR_DUPLICATE_BROADCAST_PATTERNS.some((re) => re.test(combined))
+  ) {
+    return 'UNKNOWN';
+  }
+  if (code && PRE_ADMISSION_REJECT_CODES.has(code)) {
+    return 'REJECTED';
+  }
+  const primaryText = rawRespError || errMsg;
+  if (primaryText && PRE_ADMISSION_REJECT_PATTERNS.some((re) => re.test(primaryText))) {
+    return 'REJECTED';
+  }
+  return 'UNKNOWN';
 }
 
 function parsePositiveSafeTimeoutMs(raw, defaultMs, label) {
@@ -355,7 +446,11 @@ function toAtomicFloor(amount, decimals = 6) {
 }
 
 function validateEndpointUrl(rawUrl, { networkName = 'testnet2', allowInsecureLocalhost = false, label = 'endpoint URL' } = {}) {
-  const s = String(rawUrl || '').trim();
+  const strictAllowInsecure = parseStrictBoolean(allowInsecureLocalhost, false, 'allowInsecureLocalhost');
+  if (typeof rawUrl !== 'string') {
+    throw new Error(`Security refusal: ${label} must be a non-empty URL string`);
+  }
+  const s = rawUrl.trim();
   if (!s) {
     throw new Error(`Security refusal: ${label} is required`);
   }
@@ -378,7 +473,7 @@ function validateEndpointUrl(rawUrl, { networkName = 'testnet2', allowInsecureLo
   }
   const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
   if (networkName === 'mainnet' && proto !== 'https:') {
-    if (!(allowInsecureLocalhost && isLoopback)) {
+    if (!(strictAllowInsecure === true && isLoopback)) {
       throw new Error(
         `Security refusal: Mainnet ${label} MUST use https:// (got ${s}; set allowInsecureLocalhost: true only for local loopback dev)`
       );
@@ -388,17 +483,21 @@ function validateEndpointUrl(rawUrl, { networkName = 'testnet2', allowInsecureLo
 }
 
 function dedupeDistinctHostUrls(urls, opts) {
+  if (!Array.isArray(urls)) {
+    throw new Error(`Security refusal: ${opts?.label || 'endpoint URL'} list must be an array`);
+  }
   const out = [];
   const seenHosts = new Set();
-  for (const raw of Array.isArray(urls) ? urls : []) {
-    const trimmed = String(raw || '').trim();
-    if (!trimmed) continue;
-    const { normalized, hostname } = validateEndpointUrl(trimmed, opts);
+  for (const raw of urls) {
+    if (typeof raw !== 'string' || !raw.trim()) {
+      throw new Error(`Security refusal: ${opts?.label || 'endpoint URL'} entries must be non-empty URL strings`);
+    }
+    const { normalized, hostname } = validateEndpointUrl(raw.trim(), opts);
     if (seenHosts.has(hostname)) continue;
     seenHosts.add(hostname);
-    out.push({ url: normalized, hostname });
+    out.push(Object.freeze({ url: normalized, hostname }));
   }
-  return out;
+  return Object.freeze(out);
 }
 
 function resolveNetworkConfig(network, overrides = {}) {
@@ -686,9 +785,17 @@ function verifyTxPlanBounds(txPlan, bounds, netCfg, signerPublicKey = '') {
   if (isPostOnly && is2Hop) {
     throw new Error('Security refusal: POST_ONLY intent is not allowed on 2-hop swaps');
   }
-  const allowReplace = Boolean(bounds.allowReplace) && !isImmediateOnly && !is2Hop;
-  const allowOneAtomicUnitRounding = Boolean(bounds.allowOneAtomicUnitRounding);
-  const allowWholeXpxUiFeeRounding = Boolean(bounds.allowWholeXpxUiFeeRounding);
+  const allowReplace = parseStrictBoolean(bounds.allowReplace, false, 'bounds.allowReplace') && !isImmediateOnly && !is2Hop;
+  const allowOneAtomicUnitRounding = parseStrictBoolean(
+    bounds.allowOneAtomicUnitRounding,
+    false,
+    'bounds.allowOneAtomicUnitRounding'
+  );
+  const allowWholeXpxUiFeeRounding = parseStrictBoolean(
+    bounds.allowWholeXpxUiFeeRounding,
+    false,
+    'bounds.allowWholeXpxUiFeeRounding'
+  );
 
   const { num: limitNum, den: limitDen, raw: limitRaw } = parsePositiveDecimalToRational(
     bounds.limitPrice,
@@ -1019,19 +1126,25 @@ class SiriusDexClient {
       bnbMosaicId: options.bnbMosaicId,
       feeCollectorAddresses: options.feeCollectorAddresses,
     });
-    this.allowInsecureLocalhost = Boolean(options.allowInsecureLocalhost);
+    this.allowInsecureLocalhost = parseStrictBoolean(options.allowInsecureLocalhost, false, 'allowInsecureLocalhost');
     this.apiBase = validateEndpointUrl(options.apiBase, {
       networkName: this.netCfg.name,
       allowInsecureLocalhost: this.allowInsecureLocalhost,
       label: 'apiBase',
     }).normalized;
-    this.siriusNodeUrls = Array.isArray(options.siriusNodeUrls)
-      ? dedupeDistinctHostUrls(options.siriusNodeUrls, {
-          networkName: this.netCfg.name,
-          allowInsecureLocalhost: this.allowInsecureLocalhost,
-          label: 'siriusNodeUrl',
-        })
-      : [];
+    if (options.siriusNodeUrls === undefined || options.siriusNodeUrls === null) {
+      this.siriusNodeUrls = Object.freeze([]);
+    } else if (!Array.isArray(options.siriusNodeUrls)) {
+      throw new Error(
+        `Security refusal: siriusNodeUrls must be an array of endpoint URLs (got ${typeof options.siriusNodeUrls})`
+      );
+    } else {
+      this.siriusNodeUrls = dedupeDistinctHostUrls(options.siriusNodeUrls, {
+        networkName: this.netCfg.name,
+        allowInsecureLocalhost: this.allowInsecureLocalhost,
+        label: 'siriusNodeUrl',
+      });
+    }
     this.fetchImpl = options.fetchImpl || globalThis.fetch;
     if (typeof this.fetchImpl !== 'function') {
       throw new Error('No fetch implementation available (requires Node 18+ or pass { fetchImpl })');
@@ -1231,33 +1344,68 @@ class SiriusDexClient {
   }
 
   /**
-   * Validate confirmation options BEFORE signing/broadcasting or issuing any network call
-   * (RC161-SDK-M-01 & RC161-SDK-M-02).
+   * Resolve per-call `siriusNodeUrls` override consistently across preflight and verification
+   * (RC162-SDK-L-01):
+   * - `undefined` or `null` inherits constructor `this.siriusNodeUrls`.
+   * - Any non-array override or explicit empty array `[]` is rejected immediately so preflight
+   *   and verification can never disagree.
    */
-  _validateConfirmationConfig({
-    siriusNodeUrls = null,
-    minConfirmations = null,
-    expectedSignerPublicKey = null,
-    allowUnverifiedApiStatus = false,
-    timeoutMs = 60_000,
-    pollIntervalMs = 2_000,
-  } = {}) {
+  _resolveSiriusNodeUrlsOverride(siriusNodeUrls) {
+    if (siriusNodeUrls === undefined || siriusNodeUrls === null) {
+      return this.siriusNodeUrls;
+    }
+    if (!Array.isArray(siriusNodeUrls)) {
+      throw new Error(
+        `Security refusal: siriusNodeUrls override must be an array of endpoint URLs (got ${typeof siriusNodeUrls})`
+      );
+    }
+    if (siriusNodeUrls.length === 0) {
+      throw new Error(
+        'Security refusal: explicit siriusNodeUrls override cannot be empty (omit or pass null/undefined to inherit client defaults, or provide valid node URLs)'
+      );
+    }
+    return dedupeDistinctHostUrls(siriusNodeUrls, {
+      networkName: this.netCfg.name,
+      allowInsecureLocalhost: this.allowInsecureLocalhost,
+      label: 'siriusNodeUrl',
+    });
+  }
+
+  /**
+   * Validate confirmation options BEFORE signing/broadcasting or issuing any network call
+   * (RC161-SDK-M-01, RC161-SDK-M-02, RC162-SDK-M-01, RC162-SDK-L-01).
+   * Returns a frozen normalized configuration object reused identically by polling.
+   */
+  _validateConfirmationConfig(opts = {}) {
+    if (opts !== undefined && opts !== null && (typeof opts !== 'object' || Array.isArray(opts))) {
+      throw new Error('Security refusal: confirmOptions must be a plain object');
+    }
+    const {
+      pair = null,
+      siriusNodeUrls = null,
+      minConfirmations = null,
+      expectedSignerPublicKey = null,
+      allowUnverifiedApiStatus = false,
+      timeoutMs = 60_000,
+      pollIntervalMs = 2_000,
+    } = opts || {};
+
+    const strictAllowApiStatus = parseStrictBoolean(
+      allowUnverifiedApiStatus,
+      false,
+      'confirmOptions.allowUnverifiedApiStatus'
+    );
     const safeTimeoutMs = parsePositiveSafeTimeoutMs(timeoutMs, 60_000, 'confirmOptions.timeoutMs');
     const safePollIntervalMs = parsePositiveSafeTimeoutMs(pollIntervalMs, 2_000, 'confirmOptions.pollIntervalMs');
-    if (expectedSignerPublicKey !== null && expectedSignerPublicKey !== undefined) {
-      const pk = String(expectedSignerPublicKey).trim().toUpperCase();
-      if (!/^[0-9A-F]{64}$/.test(pk)) {
-        throw new Error('Security refusal: expectedSignerPublicKey must be a 64-hex public key');
-      }
+    const expSigner =
+      expectedSignerPublicKey !== null && expectedSignerPublicKey !== undefined
+        ? String(expectedSignerPublicKey).trim().toUpperCase()
+        : null;
+    if (expSigner !== null && !/^[0-9A-F]{64}$/.test(expSigner)) {
+      throw new Error('Security refusal: expectedSignerPublicKey must be a 64-hex public key');
     }
-    const hasExplicitNodes = Array.isArray(siriusNodeUrls) && siriusNodeUrls.length > 0;
-    const nodes = hasExplicitNodes
-      ? dedupeDistinctHostUrls(siriusNodeUrls, {
-          networkName: this.netCfg.name,
-          allowInsecureLocalhost: this.allowInsecureLocalhost,
-          label: 'siriusNodeUrl',
-        })
-      : this.siriusNodeUrls;
+
+    const nodes = this._resolveSiriusNodeUrlsOverride(siriusNodeUrls);
 
     if (nodes.length > 0) {
       const requiredNodes = this.netCfg.name === 'mainnet' ? 2 : 1;
@@ -1267,17 +1415,21 @@ class SiriusDexClient {
           `Security refusal: ${this.netCfg.name} independent confirmation requires >=${requiredNodes} distinct siriusNodeUrls (got ${nodes.length})`
         );
       }
-      return {
+      return Object.freeze({
+        [VALIDATED_CONFIRM_CFG_BRAND]: true,
         mode: 'independent_sirius_nodes',
+        pair,
         nodes,
         requiredNodes,
         reqConfsBi,
+        expectedSignerPublicKey: expSigner,
+        allowUnverifiedApiStatus: strictAllowApiStatus,
         timeoutMs: safeTimeoutMs,
         pollIntervalMs: safePollIntervalMs,
-      };
+      });
     }
 
-    if (this.netCfg.name === 'mainnet' && !allowUnverifiedApiStatus) {
+    if (this.netCfg.name === 'mainnet' && strictAllowApiStatus !== true) {
       throw new Error(
         'Security refusal: Mainnet waitForConfirmation requires >=2 trusted distinct siriusNodeUrls (or explicitly call waitForApiReportedStatus / pass allowUnverifiedApiStatus: true)'
       );
@@ -1285,20 +1437,25 @@ class SiriusDexClient {
     if (minConfirmations !== null && minConfirmations !== undefined) {
       parseMinConfirmationsStrict(minConfirmations, this.netCfg.name);
     }
-    return {
+    return Object.freeze({
+      [VALIDATED_CONFIRM_CFG_BRAND]: true,
       mode: 'api_reported',
-      nodes: [],
+      pair,
+      nodes: Object.freeze([]),
       requiredNodes: 0,
       reqConfsBi: null,
+      expectedSignerPublicKey: expSigner,
+      allowUnverifiedApiStatus: strictAllowApiStatus,
       timeoutMs: safeTimeoutMs,
       pollIntervalMs: safePollIntervalMs,
-    };
+    });
   }
 
   /**
-   * Independent Sirius L1 multi-node confirmation verification (RC16-SDK-M-03 & RC161-SDK-M-01).
-   * Strictly validates `minConfirmations` (Mainnet >= 2, Testnet 2 >= 1) BEFORE any network call,
-   * retains BigInt safely for block heights & confirmations, and requires cross-node consensus.
+   * Independent Sirius L1 multi-node confirmation verification (RC16-SDK-M-03, RC161-SDK-M-01, RC162-SDK-L-01).
+   * Strictly validates `minConfirmations` (Mainnet >= 2, Testnet 2 >= 1) and `siriusNodeUrls` override
+   * BEFORE any network call, retains BigInt safely for block heights & confirmations, and requires
+   * cross-node consensus.
    */
   async verifyConfirmationOnSiriusNodes(
     hash,
@@ -1312,7 +1469,7 @@ class SiriusDexClient {
     if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
       throw new Error('Invalid 64-hex transaction hash');
     }
-    // Validate minConfirmations & signer BEFORE issuing any network request!
+    // Validate minConfirmations, signer, and node override BEFORE issuing any network request!
     const reqConfsBi = parseMinConfirmationsStrict(minConfirmations, this.netCfg.name);
     const expSigner =
       expectedSignerPublicKey !== null && expectedSignerPublicKey !== undefined
@@ -1321,14 +1478,15 @@ class SiriusDexClient {
     if (expSigner !== null && !/^[0-9A-F]{64}$/.test(expSigner)) {
       throw new Error('Security refusal: expectedSignerPublicKey must be a 64-hex public key');
     }
+    const nodes = this._resolveSiriusNodeUrlsOverride(siriusNodeUrls);
+    return this._verifyConfirmationWithValidatedNodes(cleanHash, {
+      nodes,
+      reqConfsBi,
+      expSigner,
+    });
+  }
 
-    const nodes = siriusNodeUrls
-      ? dedupeDistinctHostUrls(siriusNodeUrls, {
-          networkName: this.netCfg.name,
-          allowInsecureLocalhost: this.allowInsecureLocalhost,
-          label: 'siriusNodeUrl',
-        })
-      : this.siriusNodeUrls;
+  async _verifyConfirmationWithValidatedNodes(cleanHash, { nodes, reqConfsBi, expSigner }) {
     const requiredNodes = this.netCfg.name === 'mainnet' ? 2 : 1;
     if (nodes.length < requiredNodes) {
       return {
@@ -1508,46 +1666,15 @@ class SiriusDexClient {
     throw err;
   }
 
-  /**
-   * Wait for confirmation:
-   * - Validates confirmation configuration BEFORE polling.
-   * - When `siriusNodeUrls` is provided (or configured in constructor), performs INDEPENDENT
-   *   multi-node Sirius L1 verification (`verifiedOnChain: true`).
-   * - On Mainnet without `siriusNodeUrls`, refuses to claim confirmed unless the caller
-   *   explicitly passes `allowUnverifiedApiStatus: true` (labeled `trustModel: 'api_reported'`).
-   */
-  async waitForConfirmation(
-    hash,
-    {
-      pair = null,
-      siriusNodeUrls = null,
-      minConfirmations = null,
-      expectedSignerPublicKey = null,
-      allowUnverifiedApiStatus = false,
-      timeoutMs = 60_000,
-      pollIntervalMs = 2_000,
-    } = {}
-  ) {
-    const cleanHash = String(hash || '').trim().toUpperCase();
-    if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
-      throw new Error('Invalid 64-hex transaction hash');
-    }
-    const cfg = this._validateConfirmationConfig({
-      siriusNodeUrls,
-      minConfirmations,
-      expectedSignerPublicKey,
-      allowUnverifiedApiStatus,
-      timeoutMs,
-      pollIntervalMs,
-    });
+  async _waitWithValidatedConfig(cleanHash, cfg) {
     if (cfg.mode === 'independent_sirius_nodes') {
       const started = Date.now();
       let lastCheck = null;
       while (Date.now() - started < cfg.timeoutMs) {
-        const check = await this.verifyConfirmationOnSiriusNodes(cleanHash, {
-          siriusNodeUrls,
-          minConfirmations,
-          expectedSignerPublicKey,
+        const check = await this._verifyConfirmationWithValidatedNodes(cleanHash, {
+          nodes: cfg.nodes,
+          reqConfsBi: cfg.reqConfsBi,
+          expSigner: cfg.expectedSignerPublicKey,
         });
         lastCheck = check;
         if (check.status === 'CONFIRMED' && check.verifiedOnChain === true) {
@@ -1564,10 +1691,27 @@ class SiriusDexClient {
     }
 
     return this.waitForApiReportedStatus(cleanHash, {
-      pair,
+      pair: cfg.pair,
       timeoutMs: cfg.timeoutMs,
       pollIntervalMs: cfg.pollIntervalMs,
     });
+  }
+
+  /**
+   * Wait for confirmation:
+   * - Validates and freezes confirmation configuration ONCE BEFORE polling.
+   * - When `siriusNodeUrls` is provided (or configured in constructor), performs INDEPENDENT
+   *   multi-node Sirius L1 verification (`verifiedOnChain: true`).
+   * - On Mainnet without `siriusNodeUrls`, refuses to claim confirmed unless the caller
+   *   explicitly passes literal boolean `allowUnverifiedApiStatus: true` (labeled `trustModel: 'api_reported'`).
+   */
+  async waitForConfirmation(hash, opts = {}) {
+    const cleanHash = String(hash || '').trim().toUpperCase();
+    if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
+      throw new Error('Invalid 64-hex transaction hash');
+    }
+    const cfg = this._validateConfirmationConfig(opts);
+    return this._waitWithValidatedConfig(cleanHash, cfg);
   }
 
   // --- Unsigned Plan Builders ---
@@ -1583,9 +1727,15 @@ class SiriusDexClient {
       limitPrice: params.limitPrice,
       takerPublicKey: params.takerPublicKey,
       maxSlippagePct: params.maxSlippagePct,
-      replaceExisting: params.replaceExisting,
+      replaceExisting:
+        params.replaceExisting === undefined
+          ? undefined
+          : parseStrictBoolean(params.replaceExisting, false, 'replaceExisting'),
       durationBlocks: params.durationBlocks,
-      confirmFatFinger: params.confirmFatFinger,
+      confirmFatFinger:
+        params.confirmFatFinger === undefined
+          ? undefined
+          : parseStrictBoolean(params.confirmFatFinger, false, 'confirmFatFinger'),
     };
     return this._request('POST', '/api/l1-exchange/quote', body);
   }
@@ -1601,7 +1751,10 @@ class SiriusDexClient {
       limitPrice: params.limitPrice,
       durationBlocks: params.durationBlocks,
       orderType: parseOrderTypeStrict(params.orderType, 'POST_ONLY'),
-      confirmFatFinger: params.confirmFatFinger,
+      confirmFatFinger:
+        params.confirmFatFinger === undefined
+          ? undefined
+          : parseStrictBoolean(params.confirmFatFinger, false, 'confirmFatFinger'),
     });
   }
 
@@ -1680,8 +1833,10 @@ class SiriusDexClient {
 
   /**
    * Submit an already-signed transaction with full recovery identity preserved on errors
-   * (RC161-SDK-M-02). Never re-signs; callers can safely retry the identical `signedTx` or
-   * poll `err.hash` if `err.submissionState === 'UNKNOWN'` or `'ACCEPTED_UNCONFIRMED'`.
+   * (RC161-SDK-M-02 & RC162-SDK-R-01). Never re-signs; callers MUST reconcile `err.hash`
+   * on independent Sirius nodes before replacing any previously attempted transaction.
+   * Ambiguous, duplicate/conflict (`409`), upstream relay, or unspecified `4xx` responses
+   * default conservatively to `submissionState: 'UNKNOWN'`.
    */
   async submitSigned(
     signedTx,
@@ -1692,12 +1847,18 @@ class SiriusDexClient {
       confirmOptions = null,
       expectedSignerPublicKey = null,
       economics = null,
+      _validatedConfirmCfg = null,
     } = {}
   ) {
     if (!signedTx || !signedTx.payload || !signedTx.hash) {
       throw new Error('signedTx must include { payload, hash }');
     }
+    const cleanHash = String(signedTx.hash).trim().toUpperCase();
+    if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
+      throw new Error('Invalid 64-hex transaction hash on signedTx');
+    }
     const normPair = normalizePair(pair);
+    const strictWaitForConfirm = parseStrictBoolean(waitForConfirm, false, 'waitForConfirm');
     if (directSiriusNodeUrl) {
       validateEndpointUrl(directSiriusNodeUrl, {
         networkName: this.netCfg.name,
@@ -1705,14 +1866,20 @@ class SiriusDexClient {
         label: 'directSiriusNodeUrl',
       });
     }
-    const effConfirmOpts = {
-      pair: normPair,
-      expectedSignerPublicKey,
-      ...(confirmOptions || {}),
-    };
-    if (waitForConfirm) {
-      this._validateConfirmationConfig(effConfirmOpts);
+    if (confirmOptions !== null && confirmOptions !== undefined && (typeof confirmOptions !== 'object' || Array.isArray(confirmOptions))) {
+      throw new Error('Security refusal: confirmOptions must be a plain object');
     }
+    const hasTrustedCfg =
+      Boolean(_validatedConfirmCfg) && _validatedConfirmCfg[VALIDATED_CONFIRM_CFG_BRAND] === true;
+    const validatedConfirmCfg = strictWaitForConfirm
+      ? hasTrustedCfg
+        ? _validatedConfirmCfg
+        : this._validateConfirmationConfig({
+            pair: normPair,
+            expectedSignerPublicKey,
+            ...(confirmOptions || {}),
+          })
+      : null;
 
     let broadcast;
     try {
@@ -1720,14 +1887,12 @@ class SiriusDexClient {
         ? await this.announceDirectToSiriusNode(directSiriusNodeUrl, signedTx)
         : await this.announce(signedTx, normPair);
     } catch (err) {
-      const httpStatus = Number(err?.status || 0);
-      const isDeterministicReject =
-        Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus < 500 && httpStatus !== 408 && httpStatus !== 429;
+      const submissionState = classifyBroadcastFailure(err);
       throw new SiriusSubmissionError(
-        `Broadcast ${isDeterministicReject ? 'rejected' : 'outcome UNKNOWN'} for tx ${signedTx.hash}: ${err?.message || err}`,
+        `Broadcast ${submissionState === 'REJECTED' ? 'rejected pre-admission' : 'outcome UNKNOWN'} for tx ${signedTx.hash}: ${err?.message || err}`,
         {
           phase: 'announce',
-          submissionState: isDeterministicReject ? 'REJECTED' : 'UNKNOWN',
+          submissionState,
           hash: signedTx.hash,
           signedTx,
           economics,
@@ -1738,9 +1903,9 @@ class SiriusDexClient {
     }
 
     let confirmation = null;
-    if (waitForConfirm) {
+    if (strictWaitForConfirm && validatedConfirmCfg) {
       try {
-        confirmation = await this.waitForConfirmation(signedTx.hash, effConfirmOpts);
+        confirmation = await this._waitWithValidatedConfig(cleanHash, validatedConfirmCfg);
       } catch (err) {
         throw new SiriusSubmissionError(
           `Broadcast accepted but confirmation failed/UNKNOWN for tx ${signedTx.hash}: ${err?.message || err}`,
@@ -1795,6 +1960,18 @@ class SiriusDexClient {
     if (!signer || !signer.address || !signer.publicAccount) {
       throw new Error('Invalid signer: expected a tsjs-xpx-chain-sdk Account instance');
     }
+    const strictReplaceExisting = parseStrictBoolean(replaceExisting, false, 'replaceExisting');
+    const strictAllowWholeXpxUiFeeRounding = parseStrictBoolean(
+      allowWholeXpxUiFeeRounding,
+      false,
+      'allowWholeXpxUiFeeRounding'
+    );
+    const strictAllowOneAtomicUnitRounding = parseStrictBoolean(
+      allowOneAtomicUnitRounding,
+      false,
+      'allowOneAtomicUnitRounding'
+    );
+    const strictConfirmFatFinger = parseStrictBoolean(confirmFatFinger, false, 'confirmFatFinger');
     const normPair = normalizePair(pair);
     const sideUpper = parseSideStrict(side);
     const typeUpper = parseOrderTypeStrict(orderType, 'LIMIT');
@@ -1819,9 +1996,9 @@ class SiriusDexClient {
       limitPrice: typeUpper === 'MARKET' && normPair !== 'bnb_usdt' ? undefined : validatedLimitRaw,
       takerPublicKey: signer.publicKey,
       maxSlippagePct,
-      replaceExisting,
+      replaceExisting: strictReplaceExisting,
       durationBlocks: validatedDuration === null ? undefined : validatedDuration,
-      confirmFatFinger,
+      confirmFatFinger: strictConfirmFatFinger,
     });
 
     if (!quote.txPlan) {
@@ -1835,11 +2012,11 @@ class SiriusDexClient {
       orderType: typeUpper,
       limitPrice: validatedLimitRaw,
       requestedBaseAtomic: reqBaseAtomic,
-      allowReplace: Boolean(replaceExisting),
+      allowReplace: strictReplaceExisting,
       expectedDurationBlocks: validatedDuration,
       maxUiFeeAtomic: validatedMaxUiFee,
-      allowWholeXpxUiFeeRounding: Boolean(allowWholeXpxUiFeeRounding),
-      allowOneAtomicUnitRounding: Boolean(allowOneAtomicUnitRounding),
+      allowWholeXpxUiFeeRounding: strictAllowWholeXpxUiFeeRounding,
+      allowOneAtomicUnitRounding: strictAllowOneAtomicUnitRounding,
       maxTotalQuoteSpendAtomic,
       minTotalQuoteReceiveAtomic,
     };
@@ -1870,6 +2047,12 @@ class SiriusDexClient {
     if (!signer || !signer.address || !signer.publicAccount) {
       throw new Error('Invalid signer: expected a tsjs-xpx-chain-sdk Account instance');
     }
+    const strictAllowOneAtomicUnitRounding = parseStrictBoolean(
+      allowOneAtomicUnitRounding,
+      false,
+      'allowOneAtomicUnitRounding'
+    );
+    const strictConfirmFatFinger = parseStrictBoolean(confirmFatFinger, false, 'confirmFatFinger');
     const normPair = normalizePair(pair);
     const sideUpper = parseSideStrict(side);
     const typeUpper = parseOrderTypeStrict(orderType, 'POST_ONLY');
@@ -1889,7 +2072,7 @@ class SiriusDexClient {
       limitPrice: validatedLimitRaw,
       durationBlocks: validatedDuration,
       orderType: typeUpper,
-      confirmFatFinger,
+      confirmFatFinger: strictConfirmFatFinger,
     });
     if (!planRes.txPlan) {
       throw new Error(planRes.error || 'replace-plan did not return a txPlan');
@@ -1905,7 +2088,7 @@ class SiriusDexClient {
       allowReplace: true,
       expectedDurationBlocks: validatedDuration,
       maxUiFeeAtomic: 0n,
-      allowOneAtomicUnitRounding: Boolean(allowOneAtomicUnitRounding),
+      allowOneAtomicUnitRounding: strictAllowOneAtomicUnitRounding,
       maxTotalQuoteSpendAtomic,
       minTotalQuoteReceiveAtomic,
     };
@@ -2064,6 +2247,10 @@ class SiriusDexClient {
     if (onSigned !== null && onSigned !== undefined && typeof onSigned !== 'function') {
       throw new Error('onSigned must be a function when provided');
     }
+    const strictWaitForConfirm = parseStrictBoolean(waitForConfirm, false, 'waitForConfirm');
+    if (confirmOptions !== null && confirmOptions !== undefined && (typeof confirmOptions !== 'object' || Array.isArray(confirmOptions))) {
+      throw new Error('Security refusal: confirmOptions must be a plain object');
+    }
     if (directSiriusNodeUrl) {
       validateEndpointUrl(directSiriusNodeUrl, {
         networkName: this.netCfg.name,
@@ -2071,15 +2258,17 @@ class SiriusDexClient {
         label: 'directSiriusNodeUrl',
       });
     }
-    if (waitForConfirm) {
-      this._validateConfirmationConfig({
-        expectedSignerPublicKey: signer?.publicKey || null,
-        ...(confirmOptions || {}),
-      });
-    }
+    const normPair = normalizePair(pair);
+    const validatedConfirmCfg = strictWaitForConfirm
+      ? this._validateConfirmationConfig({
+          pair: normPair,
+          expectedSignerPublicKey: signer?.publicKey || null,
+          ...(confirmOptions || {}),
+        })
+      : null;
 
     const prepared = await this.prepareOrder(signer, {
-      pair,
+      pair: normPair,
       side,
       orderType,
       baseAmount,
@@ -2108,10 +2297,11 @@ class SiriusDexClient {
     const submitted = await this.submitSigned(prepared.signedTx, {
       pair: prepared.pair,
       directSiriusNodeUrl,
-      waitForConfirm,
+      waitForConfirm: strictWaitForConfirm,
       confirmOptions,
       expectedSignerPublicKey: signer.publicKey,
       economics: prepared.economics,
+      _validatedConfirmCfg: validatedConfirmCfg,
     });
     return {
       quote: prepared.quote,
@@ -2149,6 +2339,10 @@ class SiriusDexClient {
     if (onSigned !== null && onSigned !== undefined && typeof onSigned !== 'function') {
       throw new Error('onSigned must be a function when provided');
     }
+    const strictWaitForConfirm = parseStrictBoolean(waitForConfirm, false, 'waitForConfirm');
+    if (confirmOptions !== null && confirmOptions !== undefined && (typeof confirmOptions !== 'object' || Array.isArray(confirmOptions))) {
+      throw new Error('Security refusal: confirmOptions must be a plain object');
+    }
     if (directSiriusNodeUrl) {
       validateEndpointUrl(directSiriusNodeUrl, {
         networkName: this.netCfg.name,
@@ -2156,15 +2350,17 @@ class SiriusDexClient {
         label: 'directSiriusNodeUrl',
       });
     }
-    if (waitForConfirm) {
-      this._validateConfirmationConfig({
-        expectedSignerPublicKey: signer?.publicKey || null,
-        ...(confirmOptions || {}),
-      });
-    }
+    const normPair = normalizePair(pair);
+    const validatedConfirmCfg = strictWaitForConfirm
+      ? this._validateConfirmationConfig({
+          pair: normPair,
+          expectedSignerPublicKey: signer?.publicKey || null,
+          ...(confirmOptions || {}),
+        })
+      : null;
 
     const prepared = await this.prepareReplace(signer, {
-      pair,
+      pair: normPair,
       side,
       baseAmount,
       limitPrice,
@@ -2189,10 +2385,11 @@ class SiriusDexClient {
     const submitted = await this.submitSigned(prepared.signedTx, {
       pair: prepared.pair,
       directSiriusNodeUrl,
-      waitForConfirm,
+      waitForConfirm: strictWaitForConfirm,
       confirmOptions,
       expectedSignerPublicKey: signer.publicKey,
       economics: prepared.economics,
+      _validatedConfirmCfg: validatedConfirmCfg,
     });
     return {
       plan: prepared.plan,
@@ -2221,6 +2418,10 @@ class SiriusDexClient {
     if (onSigned !== null && onSigned !== undefined && typeof onSigned !== 'function') {
       throw new Error('onSigned must be a function when provided');
     }
+    const strictWaitForConfirm = parseStrictBoolean(waitForConfirm, false, 'waitForConfirm');
+    if (confirmOptions !== null && confirmOptions !== undefined && (typeof confirmOptions !== 'object' || Array.isArray(confirmOptions))) {
+      throw new Error('Security refusal: confirmOptions must be a plain object');
+    }
     if (directSiriusNodeUrl) {
       validateEndpointUrl(directSiriusNodeUrl, {
         networkName: this.netCfg.name,
@@ -2228,14 +2429,16 @@ class SiriusDexClient {
         label: 'directSiriusNodeUrl',
       });
     }
-    if (waitForConfirm) {
-      this._validateConfirmationConfig({
-        expectedSignerPublicKey: signer?.publicKey || null,
-        ...(confirmOptions || {}),
-      });
-    }
+    const normPair = normalizePair(pair);
+    const validatedConfirmCfg = strictWaitForConfirm
+      ? this._validateConfirmationConfig({
+          pair: normPair,
+          expectedSignerPublicKey: signer?.publicKey || null,
+          ...(confirmOptions || {}),
+        })
+      : null;
 
-    const prepared = await this.prepareCancel(signer, { pair, side });
+    const prepared = await this.prepareCancel(signer, { pair: normPair, side });
 
     if (typeof onSigned === 'function') {
       await onSigned({
@@ -2250,10 +2453,11 @@ class SiriusDexClient {
     const submitted = await this.submitSigned(prepared.signedTx, {
       pair: prepared.pair,
       directSiriusNodeUrl,
-      waitForConfirm,
+      waitForConfirm: strictWaitForConfirm,
       confirmOptions,
       expectedSignerPublicKey: signer.publicKey,
       economics: prepared.economics,
+      _validatedConfirmCfg: validatedConfirmCfg,
     });
     return {
       plan: prepared.plan,
@@ -2282,6 +2486,8 @@ module.exports = {
   signTxPlan,
   parsePositiveDecimalToRational,
   parseMinConfirmationsStrict,
+  parseStrictBoolean,
+  classifyBroadcastFailure,
   parseBoundedOfferDuration,
   parseOrderTypeStrict,
   validateEndpointUrl,

@@ -21,6 +21,7 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: node cloudflare-watchtower/test.mjs
+      - run: node --test sdk/test_sdk.js
 
   bridge-contracts:
     runs-on: ubuntu-latest
