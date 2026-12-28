@@ -47,7 +47,7 @@ cat > /tmp/paper-drill.agekey
 ### Step 3: Check the Output
 You should see all green checks:
 - `[OK] Authenticated age decryption & tar extraction succeeded`
-- `[OK] SQLite PRAGMA integrity_check: ok` *(once Mainnet `clob.db` exists)*
+- `[OK] SQLite PRAGMA integrity_check: ok` *(verifies `clob_state.db` + all 3 `bsc-signer-1..3` journals)*
 - `[OK] SQLite per-table row counts match 100%`
 - `[OK] Zero plaintext validator_key.json files found`
 - `[OK] Temporary decrypted files automatically wiped`

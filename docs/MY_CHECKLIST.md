@@ -14,7 +14,7 @@
 ## 2. Create Your Telegram Alert Bot (3 min)
 - Open Telegram → search **`@BotFather`** → send `/newbot` → choose a name → copy the **Bot Token**.
 - Send `"hello"` to your new bot, then open `https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates` in your browser and copy the `"chat":{"id":...}` number (**Chat ID**).
-- **Check it worked:** Keep both values ready; `setup_server.sh` and `status.sh --test-telegram` will send a test message to your phone.
+- **Check it worked:** Keep both values in `/etc/sirius-clob/telegram.env` (`chmod 600`); `sudo bash /opt/sirius-clob/scripts/status.sh --test-telegram` will send a test message to your phone.
 
 ## 3. Create Your Offline Backup Key (3 min, on your personal laptop)
 - Install `age` (`brew install age` on Mac) and run:
@@ -45,15 +45,15 @@
 - **Mainnet:** Register a domain in Cloudflare Registrar and link **Cloudflare Tunnel (`cloudflared`)** (`https://api.<your-domain>` → `http://127.0.0.1:8088`) for DDoS protection and zero open router ports.
 - **Check it worked:** `curl -s https://<your-api-url>/api/clob/health` returns `{"ok":true,"status":"ok",...}`.
 
-## 7. Create Your Mainnet Safe Multisig & Guardian Wallet (10 min — Before Mainnet Only)
-- **Guardian wallet (pause-only):** A dedicated hardware wallet or phone wallet with ~0.02 BNB for emergency gas. Keep its address (`0x...`) — **never** put its private key on the server.
-- **Safe multisig (admin + unpauser + reducer):** Open **`https://app.safe.global`** → switch network to **BNB Smart Chain** → **Create new Safe** → add 2 or 3 hardware wallet owners (threshold **2-of-3** recommended) → deploy and copy the **Safe address (`0x...`)**.
-- **Check it worked:** Your Safe appears in `app.safe.global` on BNB Smart Chain and shows your owners & threshold.
+## 7. Mainnet Safe Multisig (`SAFE`) & Phone Guardian (`B4`)
+- **Phone Guardian (`B4`, `GUARDIAN_ROLE`, pause-only):** `0x747215eA408dCEB484924238967aa06E5B352Ae2` (funded with small BNB gas on BSC Mainnet — **never** on the ThinkPad).
+- **2-of-3 Gnosis Safe (`SAFE`, `B1`/`B2`/`B3` — Timelock admin + `UNPAUSER` + `RISK_REDUCER`):** `0x20CB499B176124542b4366937A03c789a886451e` on BSC Mainnet (`https://app.safe.global`, chain 56).
+- **Live BSC Mainnet Vault:** `0xBE370b017659058f83b2Ccf36C7980e086AF65a6` (deploy block `141876129`).
 
-## 8. Set Up External Monitoring (5 min)
-- **healthchecks.io** (free account) → **Add Check** → Period: `30 minutes`, Grace: `15 minutes` → copy the `https://hc-ping.com/...` URL into GitHub Repo Settings → **Secrets** → `WATCHTOWER_HEARTBEAT_URL` (also add `BRIDGE_TELEGRAM_BOT_TOKEN` & `BRIDGE_TELEGRAM_CHAT_ID`).
-- **UptimeRobot** (free account) → **Add New Monitor** → HTTP(s) → `https://<your-api-domain>/api/clob/health` → alert to your email/Telegram.
-- **Check it worked:** Trigger GitHub Actions → **External Bridge Watchtower** → **Run workflow** → healthchecks.io turns green.
+## 8. External Monitoring & Local Heartbeat
+- **Primary External Watchtower (`cloudflare-watchtower/`):** Runs every 10 minutes on Cloudflare's edge on dedicated `WATCHTOWER_KV_MAINNET`, pinging **`Sirius External Watchtower`** on `healthchecks.io` + alerting Telegram independently of the ThinkPad.
+- **ThinkPad Local `systemd` Heartbeat (`sirius-local-heartbeat.timer`):** Runs every 5 minutes on `sirius-server`, pinging a **second separate** `healthchecks.io` check (**`Sirius ThinkPad Mainnet Heartbeat`**) when local API + RAM tmpfs + `3/3` signers are healthy.
+- **UptimeRobot (Stage 7 Public Phase):** Add HTTP(s) monitor for `https://api.<your-domain>/api/clob/health` once public tunnel goes live.
 
 ## 9. Run the Automated Testnet Rehearsal + Phone Pause Drill (10 min)
 - **Where to run this:** Run it **on your local Ubuntu server (`sirius-server`)** inside `/opt/sirius-clob` (or on your MacBook Air). The scripts automatically install dependencies or use Docker.
@@ -112,7 +112,7 @@ Before starting your 14-day soak (and before Mainnet), prove you can **freeze th
      const fs = require("fs");
      const { ethers } = require("./contracts/bsc-bridge/node_modules/ethers");
      (async () => {
-       const p = new ethers.JsonRpcProvider("https://data-seed-prebsc-1-s1.bnbchain.org:8545/");
+       const p = new ethers.JsonRpcProvider("https://bsc-testnet-rpc.publicnode.com");
        const pk = fs.readFileSync(process.env.HOME + "/.sirius-testnet-rehearsal.key", "utf8").trim();
        const w = new ethers.Wallet(pk.startsWith("0x") ? pk : "0x" + pk, p);
        const v = new ethers.Contract("0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3", ["function unpause() external", "function paused() view returns (bool)"], w);
@@ -140,6 +140,6 @@ Before starting your 14-day soak (and before Mainnet), prove you can **freeze th
 ---
 
 ## What to Paste Back to Me When Ready
-1. The output of `bash scripts/status.sh --test-telegram` (no secrets are printed).
+1. The output of `sudo bash /opt/sirius-clob/scripts/status.sh --test-telegram` (no secrets are printed).
 2. The generated `rehearsal_report_*.txt` + how many seconds your phone `pause()` drill took.
 3. Your chosen Mainnet caps (BNB & USDT: single, daily, total TVL, Sirius hot-float).

@@ -1,4 +1,6 @@
-# Replacing Legacy `sirius-testnet2-api` & Rotating Exposed Testnet Keys
+# Replacing Legacy `sirius-testnet2-api` & Rotating Exposed Testnet Keys *(Historical / Completed)*
+
+> **Historical Archive:** Completed during Testnet hardening; superseded by isolated `bsc-signer-1..3` production stack (`docker-compose.prod.yml`, `docs/MAINNET_LAUNCH_RUNBOOK.md`).
 
 > The legacy `sirius-testnet2-api` container was started with `--env-file /home/igor/.testnet2_bridge.env` and `--restart unless-stopped`, which persisted 3 Testnet keys (`BSC_BRIDGE_SIGNER_PK`, `BSC_BRIDGE_RELAYER_PK`, `SIRIUS_BRIDGE_HOT_FLOAT_PK`) in Docker's on-disk `config.v2.json`.
 > This guide replaces that container with the secrets-only RAM-tmpfs Compose stack, rotates all 3 Testnet keys cleanly, and includes a full rollback.

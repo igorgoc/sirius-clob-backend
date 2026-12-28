@@ -1,6 +1,6 @@
 # Sirius DEX & BSC Bridge — Simple Guide to Every Key & Address (Day-1 Mainnet)
 
-> **Plain-English reference for Day-1 Mainnet (`rc-9.1`)** — only the keys and addresses you **actually need** for launch, no programmer jargon.
+> **Plain-English reference for Day-1 Mainnet (Backend `rc-16.4` / Frontend `rc-15.2`)** — only the keys and addresses you **actually need** for launch, using our canonical labels (**`SAFE`**, **`B1–B9`**, **`S1–S4`**), zero secrets!
 >
 > **Golden Rule:** Never paste private keys or seed phrases into chat, GitHub, or plain files on your laptop. Never reuse Testnet keys on Mainnet.
 >
@@ -12,52 +12,48 @@
 
 Even if someone steals your ThinkPad, they **cannot** reach any of these.
 
-| Name | Where You Keep It | What It Does (Plain English) | How to Back It Up |
+| Label & Name | Live Public Address / Where Kept | What It Does (Plain English) | How to Back It Up |
 |---|---|---|---|
-| **BSC Mainnet Gnosis Safe** *(2-of-3 hardware wallets)* | Your 3 Safe signer devices/keys (offline) | The **master owner** of the bridge (`admin`, `UNPAUSER_ROLE`, and `RISK_REDUCER_ROLE` all live on this one Safe). Lets you change caps, replace a bad validator, or claim fees (after **48h Timelock delay**), and immediately unpause or lower caps in an emergency. | Write down each hardware wallet's 24-word seed phrase on paper and store in separate safe places. |
-| **Phone Guardian Wallet** | MetaMask on your phone (keep ~$10 / `0.02 BNB` for gas) | Your **emergency red brake button**. Opens `/guardian-pause` to freeze the bridge in ~15 seconds if anything looks suspicious. Cannot move user funds or unpause. | Write down its seed phrase on paper in a safe. |
-| **Sirius Cold Mosaic Creator Wallet** *(2-of-2 Sirius Multisig)* | Offline Sirius multisig account (`X...`) controlled by 2 separate offline cosigner keys, never on ThinkPad | Creates your official Mainnet `wbnb` and `wusdt` tokens, refills the ThinkPad's hot wallet when it runs low, and **renews the `siriusdex` namespace once a year**. Converting it to a **2-of-2 Sirius multisig** means neither a server hack nor a single stolen paper backup can print fake tokens. | Store Cosigner Key #1 and Cosigner Key #2 on paper in **two separate safe places**. |
-| **Backup Decryption Key (`AGE-SECRET-KEY-1...`)** | Printed on paper in your safe *(already created)* | Unlocks your nightly encrypted Cloudflare R2 backups if your ThinkPad breaks or gets stolen. | Keep 2 printed paper copies in separate safe places. |
-| **Master Unlock Passphrase** | Your memory / password manager / paper in safe | The **one 5+ random word passphrase** you type after a ThinkPad reboot to unlock the 5 hot keys into RAM. | Save in your password manager + paper copy in safe. |
+| **`SAFE` — BSC Mainnet 2-of-3 Gnosis Safe** *(owners **`B1`**, **`B2`**, **`B3`**)* | `0x20CB499B176124542b4366937A03c789a886451e` (offline signers `B1`/`B2`/`B3`) | The **master owner** of the bridge (`admin`, `UNPAUSER_ROLE`, and `RISK_REDUCER_ROLE` all live on this one Safe). Lets you change caps, rotate validators, or claim fees (after **48h Timelock delay**), and immediately unpause or lower caps in an emergency. | Write down each `B1`/`B2`/`B3` seed phrase on paper and store in separate safe places. |
+| **`B4` — Phone Guardian Wallet** | `0x747215eA408dCEB484924238967aa06E5B352Ae2` (MetaMask on phone, ~`0.005 BNB`) | Your **emergency red brake button**. Opens `/guardian-pause.html` to freeze the bridge in ~15 seconds if anything looks suspicious. Cannot move user funds or unpause. | Write down its seed phrase on paper in a safe. |
+| **`S1` — Sirius Cold Mosaic Creator & Burn Vault** *(2-of-2 multisig: **`S2`** + **`S3`**)* | `XBXJ7IL2TWAHPTNSBUVO73QUY7T4KLRBKAB7CMRB` (`S2`: `XA3CECOO...`, `S3`: `XCBGDEPG...`, offline) | Permanent owner of Mainnet `wUSDT` (`1F860AF8E86E6BB0`) and `wBNB` (`29359BDADDA3F2FD`), burn destination for withdrawals, and offline 2-of-2 refiller for `S4`. | Store `S2` and `S3` keys on paper in **two separate safe places**. |
+| **Backup Decryption Key (`AGE-SECRET-KEY-PQ-...`)** | Printed on paper in your safe *(already verified)* | Unlocks your nightly encrypted Cloudflare R2 backups if your ThinkPad breaks or gets stolen. | Keep 2 printed paper copies in separate safe places. |
+| **Master Unlock Passphrase** | Your memory / password manager / paper in safe | The **one 5+ random word passphrase** you type after a ThinkPad reboot to unlock the 5 hot keys (`B6`, `S4`, `B7–B9`) into RAM. | Save in your password manager + paper copy in safe. |
 
-*(One-time note: during contract deployment (`deploy.js`), you also use a **temporary BSC Deployer wallet** with ~$10–$20 of BNB for deploy gas; `deploy.js` automatically strips it of all admin roles at the end of deployment so it holds zero power afterward.)*
+*(One-time note: **`B5`** `0x2D738d75...` was the temporary BSC Deployer wallet used once in Stage 4.1; it was verified on-chain to hold **0 roles**, swept to `0.0 BNB`, and permanently retired.)*
 
 ---
 
-## 2. THINKPAD HOT KEYS (Only **5 Private Keys Total** — Locked in One Encrypted File, Loaded Only Into RAM)
+## 2. THINKPAD HOT KEYS (Only **5 Private Keys Total**: `B6`, `S4`, `B7`, `B8`, `B9` — RAM-Only `/run/sirius-secrets`)
 
-You seal these **once** when setting up Mainnet (`unlock_thinkpad_ram_keys.sh --seal`). They stay encrypted on disk and only exist in memory (RAM `/run/sirius-secrets`) while running — unplugging the laptop wipes them immediately.
+You seal these **once** when setting up Mainnet (`unlock_thinkpad_ram_keys.sh --seal`). They stay encrypted on disk in `/etc/sirius-clob/ram-keys.age` and only exist in memory (RAM `/run/sirius-secrets`, `noswap`) while running — unplugging the laptop wipes them immediately.
 
-| Exact Key Name | Where It Runs | What It Does (Plain English) | What Happens If Stolen |
+| Label & Key Name | Live Public Address & Container | What It Does (Plain English) | What Happens If Stolen |
 |---|---|---|---|
-| **`BSC_BRIDGE_VALIDATOR_1_PK`** | Isolated container `bsc-signer-1` | **Bridge approver #1.** Independently checks Sirius Mainnet nodes to confirm a real withdrawal burn happened, then signs approval #1. | 1 stolen key = **zero loss** (2 of 3 approvals are required). |
-| **`BSC_BRIDGE_VALIDATOR_2_PK`** | Isolated container `bsc-signer-2` | **Bridge approver #2.** Independently verifies Sirius burns and signs approval #2. | 1 stolen key = **zero loss** (2 of 3 approvals are required). |
-| **`BSC_BRIDGE_VALIDATOR_3_PK`** | Isolated container `bsc-signer-3` | **Bridge approver #3.** Backup approver so the bridge keeps working if #1 or #2 is down. | 1 stolen key = **zero loss** (2 of 3 approvals are required). |
-| **`BSC_BRIDGE_RELAYER_PK`** | `clob-api` | **Gas-fee wallet on BSC** (keep only ~`0.05–0.1 BNB` in it). Pays network gas fees to sweep user deposits and submit approved withdrawals. Cannot sign approvals. | Attacker can only steal the tiny gas balance (~$30–$60). |
-| **`SIRIUS_BRIDGE_HOT_FLOAT_PK`** | `clob-api` | **Small spending wallet on Sirius** (separate from your offline Cold Creator!). Sends `wbnb`/`wusdt` to users when they deposit from BSC. Keep only a small capped amount inside. | Attacker can only steal the capped hot-float balance sitting in this wallet. |
-| **`bsc_signer_auth_token`** | Auto-created in RAM | Secret internal token so only `clob-api` can talk to `bsc-signer-1..3`. **Created automatically on every boot — you never type or save this.** | Automatically replaced on every reboot. |
+| **`B7` — `BSC_BRIDGE_VALIDATOR_1_PK`** | `0x962e3d547099052Cbc14106a8Eb63c33946bb4A9` (`bsc-signer-1`) | **Bridge approver #1.** Independently checks Sirius Mainnet nodes to confirm a real withdrawal burn happened, then signs approval #1. | 1 stolen key = **zero loss** (2 of 3 approvals required). |
+| **`B8` — `BSC_BRIDGE_VALIDATOR_2_PK`** | `0x87Dc799C590110E9d5a6cc51376532a7DBB05348` (`bsc-signer-2`) | **Bridge approver #2.** Independently verifies Sirius burns and signs approval #2. | 1 stolen key = **zero loss** (2 of 3 approvals required). |
+| **`B9` — `BSC_BRIDGE_VALIDATOR_3_PK`** | `0x3ffAeAFbf29aa7a897b6f63C571CE2A65C4362A0` (`bsc-signer-3`) | **Bridge approver #3.** Backup approver so the bridge keeps working if #1 or #2 is down. | 1 stolen key = **zero loss** (2 of 3 approvals required). |
+| **`B6` — `BSC_BRIDGE_RELAYER_PK`** | `0xC022a434dE59508Ed8c970b511956CCF22cCa599` (`clob-api`) | **Gas-fee wallet on BSC** (`~0.015 BNB`). Pays gas to sweep user deposits and submit approved withdrawals. Cannot sign approvals. | Attacker can only steal the tiny gas balance. |
+| **`S4` — `SIRIUS_BRIDGE_HOT_FLOAT_PK`** | `XCOIZWU2JTFTSYA365IEKGNI5A24D22WYIKYCQPH` (`clob-api`) | **Small spending wallet on Sirius** (separate from `S1`!). Sends `wBNB`/`wUSDT` + `5 XPX` welcome gas to depositors up to the hot-float cap. | Attacker can only steal the capped hot-float balance in `S4`. |
+| **`bsc_signer_auth_token`** | Auto-created in RAM | Secret internal token so only `clob-api` can talk to `bsc-signer-1..3`. **Created automatically on every boot.** | Automatically replaced on every reboot. |
 
 ---
 
-## 3. PUBLIC ADDRESSES & IDs (Safe to Be Public — Cannot Move Money)
+## 3. LIVE MAINNET PUBLIC CONTRACTS & IDs (Safe to Be Public — Cannot Move Money)
 
-These go into `/etc/sirius-clob/api.env` on the ThinkPad, Cloudflare Watchtower, and GitHub Variables. Anyone on the blockchain can already see them.
-
-| Exact Name | Blockchain | What It Is (Plain English) | Also Needed in Frontend (`VITE_*`)? |
+| Exact Name | Live Mainnet Value | Blockchain | Also Needed in Frontend (`VITE_*`)? |
 |---|---|---|---|
-| **`BSC_MAINNET_VAULT_ADDRESS`** | BSC Mainnet | The smart-contract safe that holds all locked user BNB & USDT. | Yes (`VITE_BSC_MAINNET_VAULT_ADDRESS`) |
-| **`BSC_MAINNET_TIMELOCK_ADDRESS`** | BSC Mainnet | The 48-hour waiting-room contract that forces a 2-day delay before big bridge changes. | No |
-| **`BSC_MAINNET_FACTORY_ADDRESS`** | BSC Mainnet | The contract that gives each user a personal keyless deposit address. | Yes (`VITE_BSC_MAINNET_FACTORY_ADDRESS`) |
-| **`BSC_MAINNET_USDT_CONTRACT`** | BSC Mainnet | Official BSC Mainnet USDT token (`0x55d398326f99059fF775485246999027B3197955`). | Built-in default |
-| **`SIRIUS_BNB_MOSAIC_ID`** | Sirius Mainnet | The 16-hex ID of your Mainnet wrapped BNB token (`siriusdex.bnb` / `wbnb`). | Yes (`VITE_SIRIUS_MAINNET_BNB_MOSAIC_ID`) |
-| **`SIRIUS_USDT_MOSAIC_ID`** | Sirius Mainnet | The 16-hex ID of your Mainnet wrapped USDT token (`siriusdex.usdt` / `wusdt`). | Yes (`VITE_SIRIUS_MAINNET_USDT_MOSAIC_ID`) |
-| **`SIRIUS_MAINNET_BRIDGE_ADDRESS`** | Sirius Mainnet | The public Sirius address (`X...`) where users send `wbnb`/`wusdt` when withdrawing to BSC. | Yes (`VITE_SIRIUS_MAINNET_BRIDGE_ADDRESS`) |
-| **`SIRIUS_MAINNET_HOT_FLOAT_ADDRESS`** | Sirius Mainnet | Public Sirius address (`X...`) of your hot-float wallet (used by Watchtower & `bsc-signer-1..3` `forbiddenBurnSenders`). | No |
-| **`SIRIUS_MAINNET_COLD_ISSUER_ADDRESS`** | Sirius Mainnet | Public Sirius address (`X...`) of your offline Cold Mosaic Creator (required by `bsc-signer-1..3` `forbiddenBurnSenders`). | No |
-| **`SIRIUS_FEE_COLLECTOR_ADDRESS`** *(optional)* | Sirius Mainnet | Fresh offline Sirius Mainnet `X...` wallet to receive DEX taker UI fees. Leave unset on Day-1 for `0%` taker fees (Testnet key is never reused). | Yes, if enabled (`VITE_MAINNET_FEE_COLLECTOR_ADDRESS`) |
-| **`age1...` Public Backup Key** | ThinkPad only | The **lock-only** half of your paper backup key *(already on ThinkPad)*. Locks nightly backups; cannot unlock them. | No |
-
-*(Plus `VITE_CLOB_MAINNET_API_URL=https://api.<your-domain>` in Cloudflare Workers for the web wallet, and `CLOB_CORS_ALLOWED_ORIGINS` / `CLOB_WS_ALLOWED_ORIGINS` in `/etc/sirius-clob/api.env` locked to your Mainnet web wallet domain.)*
+| **`BSC_MAINNET_VAULT_ADDRESS`** | **`0xBE370b017659058f83b2Ccf36C7980e086AF65a6`** *(block `141876129`)* | BSC Mainnet (`56`) | Yes (`VITE_BSC_MAINNET_VAULT_ADDRESS`) |
+| **`BSC_MAINNET_TIMELOCK_ADDRESS`** | **`0x9Fb4BabE1B3D03a556c425936046D3e485634f3c`** *(48h = `172800s`)* | BSC Mainnet (`56`) | No |
+| **`BSC_MAINNET_FACTORY_ADDRESS`** | **`0xD247C951519933dCc38767a162b2f3bd204A5BB4`** | BSC Mainnet (`56`) | Yes (`VITE_BSC_MAINNET_FACTORY_ADDRESS`) |
+| **`BSC_MAINNET_USDT_CONTRACT`** | **`0x55d398326f99059fF775485246999027B3197955`** | BSC Mainnet (`56`) | Default (`VITE_BSC_MAINNET_USDT_ADDRESS`) |
+| **`SIRIUS_BNB_MOSAIC_ID`** | **`29359BDADDA3F2FD`** *(permanent, 6 dec)* | Sirius Mainnet (`184`) | Yes (`VITE_SIRIUS_MAINNET_BNB_MOSAIC_ID`) |
+| **`SIRIUS_USDT_MOSAIC_ID`** | **`1F860AF8E86E6BB0`** *(permanent, 6 dec)* | Sirius Mainnet (`184`) | Yes (`VITE_SIRIUS_MAINNET_USDT_MOSAIC_ID`) |
+| **`SIRIUS_MAINNET_BRIDGE_ADDRESS`** | **`XBXJ7IL2TWAHPTNSBUVO73QUY7T4KLRBKAB7CMRB`** (`S1`) | Sirius Mainnet (`184`) | Yes (`VITE_SIRIUS_MAINNET_BRIDGE_ADDRESS`) |
+| **`SIRIUS_MAINNET_HOT_FLOAT_ADDRESS`** | **`XCOIZWU2JTFTSYA365IEKGNI5A24D22WYIKYCQPH`** (`S4`) | Sirius Mainnet (`184`) | No |
+| **`SIRIUS_MAINNET_COLD_ISSUER_ADDRESS`** | **`XBXJ7IL2TWAHPTNSBUVO73QUY7T4KLRBKAB7CMRB`** (`S1`) | Sirius Mainnet (`184`) | No |
+| **`SIRIUS_FEE_COLLECTOR_ADDRESS`** *(optional)* | *(unset while `L1_EXCHANGE_UI_FEE_BPS=0`)* | Sirius Mainnet (`184`) | Yes, if enabled (`VITE_MAINNET_FEE_COLLECTOR_ADDRESS`) |
+| **`age1...` Public Backup Key** | `/etc/sirius-clob/backup_age_recipients.txt` | ThinkPad only | No |
 
 ---
 
@@ -65,9 +61,8 @@ These go into `/etc/sirius-clob/api.env` on the ThinkPad, Cloudflare Watchtower,
 
 | Exact Name | Status | Where Stored | What It Does (Plain English) |
 |---|---|---|---|
-| **`BSC_MAINNET_RPC_URLS`** | **New for Mainnet** | ThinkPad + Cloudflare Watchtower + GitHub Secrets | **At least 2 distinct HTTPS** BSC Mainnet RPC URLs (required for multi-RPC deposit agreement — e.g. a paid Alchemy/QuickNode/NodeReal URL + `https://bsc-rpc.publicnode.com`). Plaintext `http://` is refused on Mainnet. |
-| **`BRIDGE_TELEGRAM_BOT_TOKEN`** | **Already set up** | ThinkPad + Cloudflare Watchtower + GitHub Secrets | Lets your alert bot send security alerts to your phone on Telegram. |
-| **`BRIDGE_TELEGRAM_CHAT_ID`** | **Already set up** | ThinkPad + Cloudflare Watchtower + GitHub Secrets | Your personal Telegram chat number so alerts go only to you. |
-| **`WATCHTOWER_HEARTBEAT_URL`** | **Already set up** | Cloudflare Watchtower + GitHub Secrets | Special `healthchecks.io` dead-man's-switch URL — emails you if the 10-minute security guard ever stops checking in. |
-| **Cloudflare R2 Backup Token** | **Already set up** | ThinkPad (`/root/.config/rclone/`) | Lets the ThinkPad upload nightly locked backups to your Cloudflare R2 bucket (and nothing else). |
-| **ThinkPad SSH Key** | **Already set up** | Your MacBook (`~/.ssh/id_ed25519`) | Your personal digital key to log into `sirius-server` over Tailscale. |
+| **`BSC_MAINNET_RPC_URLS` / `BSC_RPC_URLS`** | **Configured** | ThinkPad `api.env` + Cloudflare Watchtower Secret | **At least 2 distinct HTTPS** BSC Mainnet RPCs supporting `>= 500–1,000`-block `eth_getLogs` (**NodeReal MegaNode + `bsc.api.pocket.network`** for full-archive Watchtower scans; `publicnode` + `thirdweb` + `Alchemy` on ThinkPad). *Note: Alchemy Free caps `eth_getLogs` at 10 blocks.* |
+| **`BRIDGE_TELEGRAM_BOT_TOKEN` & `CHAT_ID`** | **Configured** | ThinkPad `/etc/sirius-clob/telegram.env` (**NEVER `api.env`**) + Cloudflare Watchtower Secret | Sends real-time security alerts to Telegram. |
+| **`WATCHTOWER_HEARTBEAT_URL`** | **Configured** | Cloudflare Watchtower Secret | Dedicated `healthchecks.io` check (`Sirius External Watchtower`) — separate from ThinkPad's local `systemd` check (`Sirius ThinkPad Mainnet Heartbeat` in `/etc/sirius-clob/heartbeat.env`). |
+| **Cloudflare R2 Backup Token** | **Configured** | ThinkPad (`/root/.config/rclone/`) | Uploads nightly `age`-encrypted backups to `r2:sirius-clob-backups`. |
+| **ThinkPad SSH Key** | **Configured** | Your MacBook (`~/.ssh/id_ed25519`) | Tailscale-only SSH login to `sirius-server`. |

@@ -56,7 +56,7 @@
        - If `siriusTxHash` was already signed with **different** parameters → **REFUSE (`409 Conflict`)** and alert.
     3. Query its **own** Sirius L1 RPC (`/transactions/confirmed/<hash>` + `/chain/height`, with automatic failover across `SIRIUS_SIGNER_RPC_URLS`):
        - Verify tx exists, is **confirmed**, is not an embedded aggregate inner tx (`!meta.aggregateHash`), `meta.hash === cleanHash`, and `(tx.version >>> 24) === siriusNetworkType`.
-       - Verify confirmations `chainHeight - txHeight + 1 >= minSiriusConfirmations` (e.g. `>= 4` on Mainnet, `>= 2` on Testnet).
+       - Verify confirmations `chainHeight - txHeight + 1 >= minSiriusConfirmations` (`>= 2` on Mainnet, `>= 1` on Testnet 2).
        - Verify `tx.signer` is valid and is **NOT** `siriusBridgeAddress`, `siriusHotFloatAddress`, or `siriusColdIssuerAddress` (`422 SELF_TRANSFER_REJECTED` — prevents a compromised `clob-api` from abusing its hot-float key to self-transfer to the bridge address).
        - Verify tx is a `TransferTransaction` (`type === 16724`) to the exact configured `siriusBridgeAddress`.
        - Verify single allowlisted mosaic (`wbnb` or `wusdt`) and exact quantized `amountWei = atomic * 1e12`.
@@ -91,16 +91,9 @@
 
 ---
 
-## 3. Effort Estimate
+## 3. Implementation Status (Completed)
 
-| Task | Files | Estimate |
-|---|---|---|
-| Minimal signer daemon (`dashboard/bsc_evm_signer_daemon.js`) with independent Sirius RPC verification + SQLite journal | 1 new file (~280 LOC) | 3–4 hours |
-| Update `dashboard/bsc_bridge_quorum.js` to fan out to `BSC_SIGNER_ENDPOINTS` when configured (keeping local mode for unit tests) | 1 modified file (~80 LOC) | 2 hours |
-| Compose & unlock script updates (`bsc-signer-1..3`, UIDs `1011..1013`, remove validator secrets from `clob-api`) | 3 modified files | 1–2 hours |
-| Automated unit + adversarial + Hardhat E2E test suite (all 8 test cases above) | 1 new test file (~300 LOC) | 3–4 hours |
-| Live Testnet 2-of-3 soak verification | Ops run | 1–2 hours |
-| **Total** | | **~1.5 – 2 focused days** |
+All components above are implemented, verified by `scripts/test_local_bsc_signer_separation.js` (`17/17` tests), and live on Mainnet (`docker-compose.prod.yml`, `bsc-signer-1..3` on `B7–B9`, `rc-16.4`).
 
 ---
 

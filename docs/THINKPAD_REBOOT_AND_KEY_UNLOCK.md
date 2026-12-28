@@ -25,22 +25,23 @@
 - Until you run `scripts/unlock_thinkpad_ram_keys.sh`:
   - `docker-compose.prod.yml` will not load bridge hot keys or keystore passphrases (because `/run/sirius-secrets` is wiped on every reboot).
   - Deposits and withdrawals simply wait on-chain; the SQLite block cursor resumes cleanly once unlocked (zero double-mint).
-- **External monitoring alerts you:** UptimeRobot + GitHub External Watchtower alert your Telegram if `/api/clob/health` goes down or pending transfers stop settling.
+- **External monitoring alerts you:** Cloudflare External Watchtower (`sirius-external-watchtower` + `healthchecks.io`) and your ThinkPad local `systemd` heartbeat timer (`sirius-local-heartbeat.timer` + separate `healthchecks.io` check) alert your email/Telegram if the ThinkPad goes offline, a signer dies, or pending transfers stop settling.
 
 ---
 
 ## 3. Where Every Secret Lives (Option B — RAM-Only `tmpfs`, Default)
 
-In `docker-compose.prod.yml`, **ALL** server-side hot secrets are split out of `/etc/sirius-clob/api.env` and mounted strictly from RAM-only `tmpfs` (`/run/sirius-secrets`):
+In `docker-compose.prod.yml`, **ALL** server-side hot secrets are split out of `/etc/sirius-clob/api.env` and mounted strictly from RAM-only `tmpfs` (`/run/sirius-secrets`, `noswap`):
 
 | File / Secret | Where It Lives | Survives Reboot / Power-Off? |
 |---|---|---|
-| `/etc/sirius-clob/api.env` | SSD (`chmod 600`) | Yes — **non-secret config ONLY** (RPC URLs, Vault address, caps, Telegram). **NO** `*_PK` keys. |
-| `./secrets/node{1,2,3}/validator_key.enc` | SSD (`chmod 600`) | Yes — **AES-256-GCM + scrypt encrypted** validator keystores (useless without passphrases). |
-| `/etc/sirius-clob/ram-keys.age` | SSD (`chmod 600`) | Yes — **passphrase-encrypted (`age -p`)** bundle of hot keys + keystore passphrases. |
-| `/run/sirius-secrets/bsc_bridge_*_pk`, `sirius_bridge_hot_float_pk` | **RAM `tmpfs` ONLY** (`4M`, `mode=0700`) | **NO — wiped instantly on power-off/reboot.** Mounted into `clob-api` as Docker Compose `secrets:` (`*_FILE=/run/secrets/...`) — **NEVER** via `env_file`, so `/var/lib/docker/containers/*/config.v2.json` contains **zero** plaintext keys. |
-| `/run/sirius-secrets/node{1,2,3}_keystore_pass` | **RAM `tmpfs` ONLY** (`4M`, `mode=0700`) | **NO — wiped instantly on power-off/reboot.** Mounted as Docker secrets into `signer-1..3` only. |
-| Gnosis Safe (2-of-3 HW), Guardian phone key, Sirius cold minting key, printed `age` backup key | **OFF THE SERVER** | Never stored on the ThinkPad at all. |
+| `/etc/sirius-clob/api.env` | SSD (`chmod 600`, `root:root`) | Yes — **non-secret config ONLY** (RPC URLs, Vault address, caps). **NO** `*_PK` keys and **NO** Telegram credentials (shared with `bsc-signer-1..3`). |
+| `/etc/sirius-clob/telegram.env` | SSD (`chmod 600`, `root:root`) | Yes — Telegram bot token & chat ID, mounted **exclusively** into `clob-api` (NEVER into `bsc-signer-1..3`). |
+| `/etc/sirius-clob/heartbeat.env` | SSD (`chmod 600`, `root:root`) | Yes — ThinkPad `healthchecks.io` heartbeat URL for `sirius-local-heartbeat.timer`. |
+| `/etc/sirius-clob/ram-keys.age` | SSD (`chmod 600`, `root:root`) | Yes — **passphrase-encrypted (`age -p`)** bundle of the 5 hot keys (`B6`, `S4`, `B7–B9`). |
+| `/run/sirius-secrets/bsc_bridge_relayer_pk` (`B6`), `sirius_bridge_hot_float_pk` (`S4`) | **RAM `tmpfs` ONLY** (`4M`, `mode=0700`, `noswap`, UID `1004`) | **NO — wiped instantly on power-off/reboot.** Mounted into `clob-api` only (`clob-api` holds **zero** BSC validator keys!). |
+| `/run/sirius-secrets/bsc_bridge_validator_{1,2,3}_pk` (`B7`, `B8`, `B9`) + `bsc_signer_auth_token_{1,2,3}` | **RAM `tmpfs` ONLY** (`4M`, `mode=0700`, `noswap`, UIDs `1011..1013`, `0400`) | **NO — wiped instantly on power-off/reboot.** Isolated **1 validator key per container** inside `bsc-signer-1..3` — NEVER mounted into `clob-api` and NEVER in Docker `config.v2.json`. |
+| **`SAFE`** (`B1`/`B2`/`B3`), Phone Guardian (**`B4`**), Sirius 2-of-2 cold issuer (**`S1`/`S2`/`S3`**), printed `age` backup key | **OFF THE SERVER** | Never stored on the ThinkPad at all. |
 
 > **Master Passphrase Strength Requirement:** Protect `/etc/sirius-clob/ram-keys.age` with **at least 5 random Diceware words** (≥ 64 bits of entropy, e.g., generated offline or in a password manager — never a reused password or dictionary phrase). Keep a backup copy offline (e.g., in your password manager or printed in your safe), never on the ThinkPad.
 

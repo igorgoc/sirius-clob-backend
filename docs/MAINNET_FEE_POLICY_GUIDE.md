@@ -1,6 +1,6 @@
 # Sirius DEX & BSC Bridge — Simple Guide to All Fees & Revenue
 
-> **Plain-English reference for Mainnet** — one row per fee or revenue stream, showing both the current Testnet defaults and the **recommended Mainnet launch targets**.
+> **Plain-English reference for Mainnet** — shows **actual Day-1 live deployed fees** (deployed on BSC Mainnet `0xBE370b01...` at block `141876129`: **`0.15%` bridge withdrawal fee with `0.002 BNB` / `1.00 USDT` minimum**, and **`0%` DEX taker UI fee `L1_EXCHANGE_UI_FEE_BPS=0`**) alongside optional future revenue targets if raised later via 48h `BridgeTimelock` (`SAFE`).
 
 ---
 

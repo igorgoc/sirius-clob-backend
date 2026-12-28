@@ -1,8 +1,8 @@
 # Design Note: Upgrading to Multi-Host Remote Signers (Post-Beta)
 
 This note outlines how to upgrade from `BRIDGE_MODE=single_host_capped` (single Ubuntu x86_64 server) to
-independent multi-host signing **with zero smart-contract changes** (the deployed `SiriusBridgeVault`
-already verifies 3-of-5 EIP-712 signatures on-chain).
+independent multi-host signing **with zero smart-contract changes** (the live Mainnet `SiriusBridgeVault`
+`0xBE370b017659058f83b2Ccf36C7980e086AF65a6` currently runs 2-of-3 `B7–B9` and natively supports upgrading up to 3-of-5 — or any M-of-N up to 15 — via 48h `BridgeTimelock` `setValidatorSet`).
 
 ## 1. Splitting Signers Across Separate Hosts
 - **Target topology:** 5 independent signer nodes across ≥2 cloud providers / jurisdictions (or independent operators), plus 1 stateless API/relayer host.

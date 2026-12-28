@@ -1,41 +1,26 @@
-# Sirius DEX & BSC Bridge — Mainnet Private Solo Launch Runbook (`rc-14`)
+# Sirius DEX & BSC Bridge — Mainnet Private Solo Launch Runbook (Backend `rc-16.4` / Frontend `rc-15.2`)
 
-> **Release Discipline:** Never deploy untagged moving `main`. Deploy ONLY the exact frozen **`rc-14`** release tags recorded in Section 1 below.
+> **Release Discipline:** Never deploy untagged moving `main`. Deploy ONLY the exact frozen release tags recorded in Section 1 below (**Backend `rc-16.4`**, **Frontend `rc-15.2`**).
 >
-> **Core Rule — Empty-Vault Gates First:** Every single safety control (Phone Pause + Safe Unpause, 48h Timelock `schedule + cancel`, ThinkPad Reboot + RAM Unlock, Mainnet External Watchtowers + real Telegram test alert, local ThinkPad `systemd` heartbeat, and 4–12 hours of quiet empty-vault observation) MUST pass **while the BSC Vault holds `$0`** — *before* you send your first real deposit!
+> **Core Rule — Empty-Vault Gates First:** Every single safety control (Phone Pause + Safe Unpause, 48h Timelock `schedule + cancel`, ThinkPad Reboot + RAM Unlock, Mainnet External Watchtower + real independent Telegram alert, local ThinkPad `systemd` heartbeat, fresh Mainnet R2 backup/restore, and 4–12 hours of quiet empty-vault observation) MUST pass **while the BSC Vault holds `$0`** — *before* you send your first real deposit!
 
 ---
 
-## 1. Frozen Release Candidate (`rc-14`) Verification
+## 1. Frozen Release Candidate Verification (`rc-16.4` / `rc-15.2`)
 
-`rc-14` closes the 3 residual Medium findings and 1 Low observation from Astra AI's independent `rc-13` remediation audit (0 Critical, 0 High remaining; zero Solidity contract changes since `rc-13`).
+| Repository | Deploy Tag | Exact 40-Char Commit SHA | Status |
+|---|---|---|---|
+| **`sirius-clob-backend`** | **`rc-16.4`** | `2aa88179fa0a2793ded0809a26ddd22d48b21e43` | CI run `52301464620` (3/3 jobs GREEN): closes all Astra `rc-13..rc-16.3` items + pre-Gate-E Mainnet height-aware Sirius reads, bounded trade scan, `/operator` `fee_wei` fix, and bounded `tx.wait()`. |
+| **`web-wallet-exchange`** | **`rc-15.2`** | `b0c48eae167f16d409d8959214a7798b2ccb2e2d` | CI run `52096954550` (GREEN, 66/66 tests): Astra-verified `0` open findings, byte-identical `<script>` blocks to accepted `rc-15`. |
 
-| Repository | Deploy Tag | What Changed Since `rc-13` |
-|---|---|---|
-| **`sirius-clob-backend`** | **`rc-14`** | **RC13-M-01:** Watchtower requires durable `WATCHTOWER_KV` + explicit `BSC_VAULT_DEPLOY_BLOCK` on Mainnet, fails closed (no fallback scan, no cursor advance, `heartbeatOk=false`, CRITICAL alert) on KV read error, corrupt cursor, ahead-of-tip cursor, or KV write error. **RC13-L-01:** `dedupeDistinctHostUrls` normalizes on `URL.hostname` (ignoring `:port`) so same-host different-port URLs never count as independent endpoints. **L-02:** Tightened `unlock_thinkpad_ram_keys.sh` Mainnet swap check to require zero disk-backed swap (removing filename-based `*crypt*` heuristic). |
-| **`web-wallet-exchange`** | **`rc-14`** | **RC13-M-02:** Guardian receipt verification strictly requires canonical 32-byte `transactionHash`, 20-byte `to` matching captured vault, valid `blockHash`, `blockNumber > 0`, and `status === 0x1/0x0` (zero truthiness-skip); verifies `eth_chainId` per public RPC; locks `(capturedNet, capturedVault, capturedTxHash)` across confirmation polling & handles mid-flight UI network switches cleanly. **RC13-M-03:** Wallet-scoped encrypted remote harvesting keys are now stored inside the single `sw` wallet record and committed in one single atomic `localStorage.setItem('sw', ...)` write (crash-safe & atomic under persistent storage failure, with seamless legacy `sirius_remote_key_*` migration), plus `commitAtomicStorageWrites` verifies every rollback key via readback and surfaces explicit `RECOVERY REQUIRED` errors if rollback cannot complete. |
-
-**Tagging Commands (run on MacBook right after both `rc-14` PRs merge):**
-```bash
-# Backend (sirius-clob-backend)
-cd /Users/igorgoc/Projects/sirius-clob-backend && git checkout main && git pull --ff-only
-git tag -a rc-14 -m "rc-14: Astra RC-13 residuals (RC13-M-01, RC13-L-01, L-02)" && git push origin rc-14
-git rev-parse --short 'rc-14^{commit}'
-
-# Frontend (web-wallet-exchange)
-cd /Users/igorgoc/Projects/web-wallet-exchange && git checkout main && git pull --ff-only
-git tag -a rc-14 -m "rc-14: Astra RC-13 residuals (RC13-M-02, RC13-M-03)" && git push origin rc-14
-git rev-parse --short 'rc-14^{commit}'
-```
-
-**Verify ThinkPad deploys exact `rc-14` tag:**
-> **Note:** Always dereference annotated tags with `^{commit}` (`rc-14^{commit}`), because plain `git rev-parse rc-14` prints the tag object SHA rather than the commit SHA.
+**Verify ThinkPad deploys exact `rc-16.4` tag:**
+> **Note:** Always dereference annotated tags with `^{commit}` (`rc-16.4^{commit}`), because plain `git rev-parse rc-16.4` prints the tag object SHA rather than the commit SHA.
 
 ```bash
 ssh sirius-server 'cd /opt/sirius-clob && git fetch --tags && \
-  HEAD_SHA=$(git rev-parse --short HEAD) && \
-  TAG_SHA=$(git rev-parse --short "rc-14^{commit}") && \
-  echo "HEAD=$HEAD_SHA rc-14=$TAG_SHA" && \
+  HEAD_SHA=$(git rev-parse HEAD) && \
+  TAG_SHA=$(git rev-parse "rc-16.4^{commit}") && \
+  echo "HEAD=$HEAD_SHA rc-16.4=$TAG_SHA" && \
   test "$HEAD_SHA" = "$TAG_SHA" && echo "TAG_MATCH=OK"'
 ```
 **Expected Output:**
@@ -50,8 +35,12 @@ TAG_MATCH=OK
 
 ### Stage 0 — Prerequisites *(Already Verified)*
 - [x] **0.1 Backup Fire Drill (`age` + Cloudflare R2)** — Verified `2026-12-24` (`sirius-backup-20261224T031501Z.tar.gz.age`, all SQLite tables & 3 signer journals OK).
-- [x] **0.2 Independent 2nd BSC Mainnet HTTPS RPC (Alchemy)** — Verified `2026-12-24` (`eth_chainId` = `0x38` = chain `56`, paired with `https://bsc-rpc.publicnode.com`).
-- [ ] **0.3 Starter Funds Ready:** ~`0.20–0.25 BNB` on BSC Mainnet + ~`10,600 XPX` on Sirius Mainnet (`8,000 XPX` permanent mosaic rental for `wBNB` + `wUSDT`, ~`500 XPX` Hot Float gas/welcome drips, small cosigner & test wallet gas).
+- [x] **0.2 Independent Archive/Wide-Span BSC Mainnet HTTPS RPCs** — **Important:** Alchemy Free Tier caps `eth_getLogs` at **10 blocks**, which fails both relayer (`200–500` blocks) and Watchtower (`1,000` blocks) log scans! Use **`NodeReal MegaNode`** (`https://bsc-mainnet.nodereal.io/v1/...`) + **`https://bsc.api.pocket.network`** for full-archive 1,000-block Watchtower scanning, and `publicnode` + `thirdweb` (or `NodeReal`) + `Alchemy` for ThinkPad relayer consensus.
+- [x] **0.3 Starter Funds Ready** & **Live Mainnet Addresses (`SAFE`, `B1–B9`, `S1–S4`) Deployed:**
+  - `SAFE` (`0x20CB499B176124542b4366937A03c789a886451e`, 2-of-3 `B1`/`B2`/`B3`), `B4` (`0x747215eA408dCEB484924238967aa06E5B352Ae2`), `B5` (retired/swept to `0`), `B6` (`0xC022a434...`), `B7–B9` (`0x962e...`, `0x87Dc...`, `0x3ffA...`)
+  - `S1` (`XBXJ7IL2TWAHPTNSBUVO73QUY7T4KLRBKAB7CMRB`, 2-of-2 `S2`+`S3`), `S4` (`XCOIZWU2JTFTSYA365IEKGNI5A24D22WYIKYCQPH`)
+  - BSC Mainnet Contracts (Block **`141876129`**): Vault **`0xBE370b017659058f83b2Ccf36C7980e086AF65a6`**, Timelock **`0x9Fb4BabE1B3D03a556c425936046D3e485634f3c`**, Factory **`0xD247C951519933dCc38767a162b2f3bd204A5BB4`** (all 3 verified `exact_match` on Sourcify)
+  - Sirius Mainnet Mosaics: `wUSDT = 1F860AF8E86E6BB0`, `wBNB = 29359BDADDA3F2FD`, native `XPX = 402B2F579FAEBC59`
 
 ### Stage 1 & 2 — Create Offline Governance Wallets & 5 Fresh ThinkPad Hot Keys
 Follow [MAINNET_KEYS_AND_ADDRESSES_GUIDE.md](MAINNET_KEYS_AND_ADDRESSES_GUIDE.md):
@@ -84,10 +73,10 @@ Expected: `owners` lists your 3 distinct `B1, B2, B3` addresses and `threshold: 
    SIRIUS_NETWORK=mainnet node scripts/setup_bridge_mosaics.js --issuer-pubkey <S1_COLD_64HEX_PUBKEY>
    ```
    Expected: Prints `divisibility=6, duration=0 PERMANENT, supplyMutable=true, initialSupply=0` and `8,000 XPX rental (4,000 XPX x 2)`.
-2. **Create both permanent Mainnet mosaics (`wUSDT` & `wBNB`)** from `S1` (Cold Creator) — save exact 16-hex `SIRIUS_USDT_MOSAIC_ID` and `SIRIUS_BNB_MOSAIC_ID` and verify both on `https://betelgeuse.xpxsirius.io/mosaic/<ID>` (`properties`: `id=0 value=3 [supplyMutable+transferable]`, `id=1 value=6 [divisibility]`, `id=2 value=0 [permanent]`).
+2. **Create both permanent Mainnet mosaics (`wUSDT` & `wBNB`)** from `S1` (Cold Creator) — save exact 16-hex `SIRIUS_USDT_MOSAIC_ID` (`1F860AF8E86E6BB0`) and `SIRIUS_BNB_MOSAIC_ID` (`29359BDADDA3F2FD`) and verify both on `https://arcturus.xpxsirius.io/mosaic/<ID>` (`properties`: `id=0 value=3 [supplyMutable+transferable]`, `id=1 value=6 [divisibility]`, `id=2 value=0 [permanent]`).
 3. **Convert `S1` into a 2-of-2 Sirius Multisig** (controlled by `S2` + `S3`) using Section 5's offline ceremony (`build-convert` → `sign-convert-cold` → `sign-convert-cosigner` x2 → `broadcast`). Verify:
    ```bash
-   curl -s https://betelgeuse.xpxsirius.io/account/<S1_COLD_ADDRESS>/multisig && echo ""
+   curl -s https://arcturus.xpxsirius.io/account/XBXJ7IL2TWAHPTNSBUVO73QUY7T4KLRBKAB7CMRB/multisig && echo ""
    ```
    Expected: `"minApproval":2,"minRemoval":2` with your exact `S2` & `S3` public keys in `"cosignatories"`.
 4. **Mint tiny private-phase starter Hot Float** via your new 2-of-2 offline ceremony (Section 5): **`0.10 wBNB`** and **`40 wUSDT`** to `S4` (`SIRIUS_MAINNET_HOT_FLOAT_ADDRESS`).
@@ -109,7 +98,7 @@ Run from `contracts/bsc-bridge/` (enter `BSC_BRIDGE_DEPLOYER_PK` privately via `
 cd /Users/igorgoc/Projects/sirius-clob-backend/contracts/bsc-bridge
 read -rsp "Temporary Deployer PK (B5): " BSC_BRIDGE_DEPLOYER_PK && echo ""
 export BSC_BRIDGE_DEPLOYER_PK
-export BSC_MAINNET_RPC_URL="<YOUR_ALCHEMY_BSC_MAINNET_HTTPS_URL>"
+export BSC_MAINNET_RPC_URL="https://bsc-dataseed1.binance.org" # Avoids ethers v6 'to: ""' issue on publicnode contract deploy txs
 export BSC_BRIDGE_ADMIN_ADDRESS="<YOUR_2OF3_SAFE_0x...>"
 export BSC_BRIDGE_GUARDIAN_ADDRESS="<YOUR_PHONE_GUARDIAN_B4_0x...>"
 export BSC_BRIDGE_VALIDATORS="<B7_VAL1_0x...>,<B8_VAL2_0x...>,<B9_VAL3_0x...>"
@@ -205,7 +194,8 @@ unset BSC_BRIDGE_DEPLOYER_PK
 3. **Create `/etc/sirius-clob/api.env` (`chmod 600`, ZERO `*_PK` lines!)** from `env.template` with:
    - `SIRIUS_NETWORK=mainnet`, `BRIDGE_MODE=single_host_capped`, `BSC_MAINNET_BRIDGE_ENABLED=true`, `BSC_BRIDGE_THRESHOLD=2`, `TRUST_CLOUDFLARE_PROXY=false`
    - `BSC_MAINNET_VAULT_ADDRESS`, `BSC_MAINNET_FACTORY_ADDRESS`, `BSC_MAINNET_TIMELOCK_ADDRESS`
-   - `BSC_MAINNET_RPC_URLS=<ALCHEMY_MAINNET_URL>,https://bsc-rpc.publicnode.com`
+   - `BSC_MAINNET_RPC_URLS=https://bsc-rpc.publicnode.com,https://56.rpc.thirdweb.com,<YOUR_ALCHEMY_OR_NODEREAL_URL>` *(at least 2 distinct HTTPS hosts supporting `>= 500`-block `eth_getLogs`!)*
+   - `SIRIUS_NODE_URL=https://arcturus.xpxsirius.io`
    - `SIRIUS_USDT_MOSAIC_ID`, `SIRIUS_BNB_MOSAIC_ID`, `SIRIUS_MAINNET_BRIDGE_ADDRESS`, `SIRIUS_MAINNET_HOT_FLOAT_ADDRESS`, `SIRIUS_MAINNET_COLD_ISSUER_ADDRESS`
    - Tight private caps: `BSC_MAINNET_BNB_MAX_SINGLE=0.05`, `DAILY=0.1`, `TOTAL=0.1`; `USDT_MAX_SINGLE=20`, `DAILY=40`, `TOTAL=40`; `SIRIUS_MAINNET_BNB_HOT_FLOAT_LIMIT=0.15`, `USDT_HOT_FLOAT_LIMIT=60`
    - `L1_EXCHANGE_UI_FEE_BPS=0`, `BRIDGE_WELCOME_XPX_DRIP=5`
@@ -237,10 +227,11 @@ unset BSC_BRIDGE_DEPLOYER_PK
 
 ### GATE D (EMPTY VAULT = `$0`) — Mainnet External Watchtowers + Live Telegram Alert + 4–12h Observation
 
-1. **Switch Cloudflare External Watchtower (`cloudflare-watchtower/wrangler.toml`):**
-   - Set `SIRIUS_NETWORK = "mainnet"`, **`WATCHTOWER_API_BASE_URL = ""`** *(private solo mode — skips public API ping cleanly while running 100% of on-chain BSC + Sirius solvency checks!)*, `ALERT_ON_RESERVE_DEFICIT = "true"`, Mainnet `BSC_RPC_URLS` *(at least 2 distinct hostnames required on Mainnet for cross-checked log scanning)*, `BSC_VAULT_ADDRESS`, **`BSC_VAULT_DEPLOY_BLOCK = "<deployedAtBlock_FROM_deployments/bscMainnet.json>"`** *(mandatory positive integer on Mainnet so KV seeds strictly from Vault deployment block with zero implicit lookback fallback!)*, `BSC_TIMELOCK_ADDRESS`, `BSC_USDT_ADDRESS = "0x55d398326f99059fF775485246999027B3197955"`, `SIRIUS_RPC_URLS = "https://betelgeuse.xpxsirius.io,https://arcturus.xpxsirius.io,https://aldebaran.xpxsirius.io"`, and your Mainnet Sirius addresses + mosaic IDs. Confirm `WATCHTOWER_KV` binding is attached.
-   - Deploy: `cd cloudflare-watchtower && npx wrangler deploy`.
-2. **Switch GitHub Actions Watchtower Repository Variables** (`SIRIUS_NETWORK=mainnet`, Mainnet contract/mosaic addresses, `WATCHTOWER_API_BASE_URL=""` during private phase) and trigger **Run workflow** manually.
+1. **Deploy Cloudflare External Watchtower on a Dedicated Mainnet KV Namespace (`WATCHTOWER_KV_MAINNET`):**
+   - **Important (`MAINNET-OPS-04`):** Create a **brand-new empty KV namespace** (`npx wrangler kv namespace create WATCHTOWER_KV_MAINNET`, bound as `binding = "WATCHTOWER_KV"`) — NEVER reuse Testnet KV!
+   - **Important (`wrangler deploy` behavior):** `npx wrangler deploy` overwrites Dashboard `[vars]` from your TOML file (only **Secrets** persist). Put private RPC URLs (e.g. NodeReal API key) in **encrypted Cloudflare Secret `BSC_RPC_URLS`** (`npx wrangler secret put BSC_RPC_URLS`) with 2+ full-archive 1,000-block RPCs (`NodeReal` + `https://bsc.api.pocket.network` + `https://bsc-rpc.publicnode.com` — NOT Alchemy Free 10-block cap!).
+   - Set `SIRIUS_NETWORK = "mainnet"`, **`WATCHTOWER_API_BASE_URL = ""`** *(Private Solo mode)*, `ALERT_ON_RESERVE_DEFICIT = "true"`, `BSC_VAULT_ADDRESS = "0xBE370b017659058f83b2Ccf36C7980e086AF65a6"`, **`BSC_VAULT_DEPLOY_BLOCK = "141876129"`**, `BSC_TIMELOCK_ADDRESS = "0x9Fb4BabE1B3D03a556c425936046D3e485634f3c"`, `BSC_USDT_ADDRESS = "0x55d398326f99059fF775485246999027B3197955"`, `SIRIUS_RPC_URLS = "https://arcturus.xpxsirius.io,https://aldebaran.xpxsirius.io,https://betelgeuse.xpxsirius.io"` (`arcturus` first!), and live `S1`/`S4` addresses + `1F860AF8E86E6BB0` / `29359BDADDA3F2FD` mosaics.
+2. **Disable Legacy Stateless GitHub Actions Watchtower During Private Solo Phase (`WATCHTOWER_ENABLED=false`):** Keeps Cloudflare Edge Watchtower as the sole authoritative external dead-man's-switch monitor (preventing `healthchecks.io` heartbeat collision and Phase-2 daily-cap mismatches).
 3. **Verify a REAL Telegram test alert arrives on your phone:**
    ```bash
    ssh -t sirius-server "sudo bash /opt/sirius-clob/scripts/status.sh --test-telegram"
@@ -263,19 +254,19 @@ unset BSC_BRIDGE_DEPLOYER_PK
 3. **Final Step — Withdraw EVERYTHING & Verify Vault Backing Returns to Zero (`0`):**
    - Burn ALL remaining `wBNB` (min `0.01`) and `wUSDT` (min `5`) from your test Sirius wallet(s) back to your personal BSC address (e.g., `0.015 wBNB` -> receives `0.013 BNB` after `0.002 BNB` min fee; `12 wUSDT` -> receives `11 USDT` after `1 USDT` min fee).
    - Confirm 2 Sirius confirmations → 2-of-3 `bsc-signer-1..3` approvals → real BNB & USDT land back in your BSC wallet.
-   - **Verify Vault Backing == `0` on-chain:**
+   - **Verify Vault Backing == `0` on-chain (`getReserveSnapshot`):**
      ```bash
      node -e '
      const { ethers } = require("ethers");
      const p = new ethers.JsonRpcProvider("https://bsc-rpc.publicnode.com", 56, { staticNetwork: true });
-     const v = new ethers.Contract(process.argv[1], ["function getReserveAccounting(address) view returns (uint256 total, uint256 fees, uint256 backing)"], p);
+     const v = new ethers.Contract(process.argv[1], ["function getReserveSnapshot(address) view returns (uint256 totalBalanceWei, uint256 accruedFeesWei, uint256 backingReserveWei, uint256 backingReserveSiriusAtomic, uint256 remainingDailyCapWei, bool isPaused)"], p);
      (async () => {
        for (const [sym, tok] of [["BNB", ethers.ZeroAddress], ["USDT", "0x55d398326f99059fF775485246999027B3197955"]]) {
-         const [tot, fees, back] = await v.getReserveAccounting(tok);
-         console.log(sym, { total: ethers.formatEther(tot), accruedFees: ethers.formatEther(fees), backingReserve: ethers.formatEther(back) });
+         const [tot, fees, back, , remDaily, paused] = await v.getReserveSnapshot(tok);
+         console.log(sym, { total: ethers.formatEther(tot), accruedFees: ethers.formatEther(fees), backingReserve: ethers.formatEther(back), remainingDailyCap: ethers.formatEther(remDaily), paused });
        }
      })();
-     ' <MAINNET_VAULT>
+     ' 0xBE370b017659058f83b2Ccf36C7980e086AF65a6
      ```
    - **Expected Output:**
      - `BNB`: `backingReserve: "0.0"`, `accruedFees: "0.002"` (only your earned withdrawal fee remains!)
@@ -398,7 +389,7 @@ node contracts/bsc-bridge/scripts/rehearsal_calldata.js \
 
 > **Honest Governance & Security Model:** `SiriusBridgeVault.sol` has **no `sweepAll` function** and no direct admin reserve withdrawal function. However, because `SiriusBridgeVault` verifies validator EIP-712 signatures off-chain, the 2-of-3 Safe **can** rotate validators (`setValidatorSet`) and raise withdrawal caps (`configureToken`) after passing through the **48-hour `BridgeTimelock`**. Therefore, user protection against unilateral admin misuse is **not** "impossible to move" — it is the **public 48-hour on-chain delay + external monitoring (`CallScheduled` alerts) + explicit caps**.
 
-### Scenario A: Public Sirius API Nodes (`betelgeuse` / `arcturus` / `aldebaran`) Go Down or Lag (Sirius Chain Still Running)
+### Scenario A: Public Sirius API Nodes (`arcturus` / `aldebaran` / `betelgeuse`) Go Down or Lag (Sirius Chain Still Running)
 1. **Pause new deposits immediately** via Phone Guardian (`pause()`) so no new users deposit while RPCs are degraded.
 2. **Switch RPC endpoints** in `/etc/sirius-clob/api.env` (`SIRIUS_NODE_URL`, `SIRIUS_FALLBACK_NODE_URLS`, and `SIRIUS_SIGNER_RPC_URLS` — requires ≥ 2 distinct HTTPS Sirius API nodes on Mainnet; spin up 2 lightweight self-hosted Sirius REST/Catapult API nodes or point to trusted community Mainnet nodes).
 3. Restart stack (`scripts/update_sirius.sh`), verify `3/3` `bsc-signer-1..3` healthy on `/operator`, unpause via 2-of-3 Safe if resuming, OR leave deposits capped at `0` (`emergencyLowerTotalDepositCap`) while users withdraw 100% of remaining wrapped tokens back to BSC.
@@ -407,7 +398,7 @@ node contracts/bsc-bridge/scripts/rehearsal_calldata.js \
 1. Announce wind-down window (e.g., 30 days) on web wallet banner.
 2. From 2-of-3 Safe, call `emergencyLowerTotalDepositCap(token, currentReserve)` (or disable new deposits) while keeping **withdrawals open**!
 3. Users burn `wBNB`/`wUSDT` on Sirius → 2-of-3 isolated signers sign → users receive 100% of their BSC BNB/USDT back.
-4. Once `getReserveAccounting(token).backingReserveWei == 0`, schedule `claimFees(token, safeOrTreasury)` via 48h Timelock to withdraw earned `accruedFees`, then pause Vault permanently and shut down ThinkPad.
+4. Once `getReserveSnapshot(token).backingReserveWei == 0`, schedule `claimFees(token, safeOrTreasury)` via 48h Timelock to withdraw earned `accruedFees`, then pause Vault permanently and shut down ThinkPad.
 
 ### Scenario C: Sirius L1 Blockchain Permanently Stops Producing Blocks (Operator-Assisted Refund Path)
 If Sirius L1 permanently halts so users can no longer broadcast burn transactions, locked BNB and USDT can still be returned through a **public, 48-hour timelocked, operator-assisted refund procedure**:
@@ -421,7 +412,7 @@ If Sirius L1 permanently halts so users can no longer broadcast burn transaction
      - Call `configureToken(...)` (if needed) to set `maxSingleWithdrawWei` / `maxDailyWithdrawWei` high enough for orderly per-user refund payouts (and optionally set `feeBps = 0, minFeeWei = 0` so holders receive 100% refunds without fees).
      - Call `setValidatorSet(...)` to authorize dedicated offline recovery validator keys (meeting Mainnet floor `>= 3` validators, `threshold >= 2`) that will sign per-user refund payloads without relying on halted Sirius RPC burn queries.
   5. **Wait 48 Hours Publicly:** Allow users and Watchtowers to verify that the scheduled `BridgeTimelock` transactions match the published refund plan.
-  6. **Execute & Refund Per User:** After 48 hours, execute the Timelock operations via 2-of-3 Safe, unpause the Vault, and generate per-user 2-of-3 EIP-712 `withdraw()` signatures using a deterministic unique `siriusTxHash = keccak256("SIRIUS_HALT_REFUND:" + finalHeight + ":" + siriusAddress + ":" + token)` (preserving replay protection so each holder is paid strictly once!). Submit/self-claim each refund until `getReserveAccounting(token).backingReserveWei == 0`.
+  6. **Execute & Refund Per User:** After 48 hours, execute the Timelock operations via 2-of-3 Safe, unpause the Vault, and generate per-user 2-of-3 EIP-712 `withdraw()` signatures using a deterministic unique `siriusTxHash = keccak256("SIRIUS_HALT_REFUND:" + finalHeight + ":" + siriusAddress + ":" + token)` (preserving replay protection so each holder is paid strictly once!). Submit/self-claim each refund until `getReserveSnapshot(token).backingReserveWei == 0`.
   7. **Close Out:** Claim remaining `accruedFees` via 48h Timelock, pause the Vault permanently (`pause()`), and publish the final zero-reserve reconciliation report with every BSC refund transaction hash.
 
 ---
