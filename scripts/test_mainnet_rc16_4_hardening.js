@@ -64,7 +64,7 @@ function makeGenesisResp(genHash = MAINNET_GENESIS, networkType = 184) {
   };
 }
 
-const EXPECTED_TESTS = 16;
+const EXPECTED_TESTS = 18;
 let passed = 0;
 let failed = 0;
 let suiteFinished = false;
@@ -91,7 +91,7 @@ async function runTest(name, fn) {
 }
 
 (async () => {
-  console.log('=== rc-16.4 / rc-16.5 / rc-16.6 Mainnet Hardening Regression Suite ===');
+  console.log('=== rc-16.4 / rc-16.5 / rc-16.6 / rc-16.7 Mainnet Hardening Regression Suite ===');
 
   // 1. operator_dashboard.queryBridgeSqliteSummary
   await runTest('1. operator_dashboard reads fee_wei, formats 6-dec amounts, marks FAILED_PERMANENT terminal, and avoids broken self-claim links', async () => {
@@ -936,7 +936,9 @@ async function runTest(name, fn) {
       db.close();
       db = clobDb.getDb(dbPath);
       const savedAfterRestart = bridgeRelayer.readPendingSweepRecord('mainnet', siriusAddr, 'BNB', db);
-      assert.ok(savedAfterRestart && savedAfterRestart.txHash === sweepHash, 'Pending sweep txHash MUST survive SQLite restart!');
+      assert.strictEqual(savedAfterRestart.state, 'PRESENT', 'Pending sweep state MUST be PRESENT after SQLite restart!');
+      assert.strictEqual(savedAfterRestart.txHash, sweepHash, 'Pending sweep txHash MUST survive SQLite restart!');
+      assert.ok(savedAfterRestart.submittedAt > 0, 'Pending sweep submittedAt MUST be positive');
 
       // Tick 2 (after restart, RPC error): MUST defer as deferredUnknown=1 with 0 duplicate sweep calls!
       mode = 'RPC_ERROR';
@@ -967,7 +969,7 @@ async function runTest(name, fn) {
       });
       assert.strictEqual(sweepCalls, 1);
       assert.strictEqual(tickDone.swept, 1);
-      assert.strictEqual(bridgeRelayer.readPendingSweepRecord('mainnet', siriusAddr, 'BNB', db), null);
+      assert.strictEqual(bridgeRelayer.readPendingSweepRecord('mainnet', siriusAddr, 'BNB', db).state, 'ABSENT');
     } finally {
       try { db.close(); } catch (_) {}
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1046,6 +1048,186 @@ async function runTest(name, fn) {
     assert.ok(composeUpLines.length >= 2);
     for (const line of composeUpLines) {
       assert.ok(line.includes('SIRIUS_SIGNER_RPC_URLS='), `Missing SIRIUS_SIGNER_RPC_URLS on line: ${line}`);
+    }
+  });
+
+  // 17. RC166-L-01: High-water storage read/write faults fail closed with storageDegraded=true (never silent 0!)
+  await runTest('17. RC166-L-01: Durable Sirius high-water read/write storage faults fail closed (storageDegraded=true) & never persist unverified tips', async () => {
+    l1Client.resetNodeHeightCacheForTests();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc167-hw-fault-'));
+    const dbPath = path.join(tmpDir, 'clob_state.db');
+    const db = clobDb.getDb(dbPath);
+    const nowMs = Date.now();
+    try {
+      // 17a. Closed DB triggers real SQLite storage read error -> readDurableSiriusHighWater returns ok: false (NEVER 0!)
+      db.close();
+      const closedRead = l1Client.readDurableSiriusHighWater(184, db);
+      assert.strictEqual(closedRead.ok, false);
+      assert.ok(closedRead.error);
+
+      // 17b. selectBestSiriusNode({ requireFresh: true }) fails closed on high-water read error (restart under storage fault)
+      const readFaultSel = await l1Client.selectBestSiriusNode({
+        force: true,
+        requireFresh: true,
+        expectedNetworkType: 184,
+        expectedGenerationHash: MAINNET_GENESIS,
+        candidateUrls: ['https://arcturus.xpxsirius.io'],
+        readHighWaterFn: () => { throw new Error('SQLITE_IOERR'); },
+        fetchFn: async (url) => {
+          if (url.endsWith('/chain/height')) return { height: [14499500, 0] };
+          if (url.endsWith('/block/1')) return makeGenesisResp(MAINNET_GENESIS, 184);
+          if (url.endsWith('/block/14499500')) return makeBlockResp(14499500, 184, 15, nowMs);
+          throw new Error(`unexpected ${url}`);
+        },
+        nowMs,
+      });
+      assert.strictEqual(readFaultSel.verifiedFresh, false);
+      assert.strictEqual(readFaultSel.storageDegraded, true);
+      assert.deepStrictEqual(readFaultSel.verifiedUrls, []);
+      assert.ok(String(readFaultSel.freshnessReason).includes('HIGH_WATER_STORAGE_READ_FAILED'));
+
+      // 17c. High-water write failure fails closed with storageDegraded=true & verifiedFresh=false
+      const writeFaultSel = await l1Client.selectBestSiriusNode({
+        force: true,
+        requireFresh: true,
+        expectedNetworkType: 184,
+        expectedGenerationHash: MAINNET_GENESIS,
+        candidateUrls: ['https://arcturus.xpxsirius.io'],
+        readHighWaterFn: () => ({ ok: true, height: 14499000 }),
+        persistHighWaterFn: () => { throw new Error('SQLITE_READONLY'); },
+        fetchFn: async (url) => {
+          if (url.endsWith('/chain/height')) return { height: [14499500, 0] };
+          if (url.endsWith('/block/1')) return makeGenesisResp(MAINNET_GENESIS, 184);
+          if (url.endsWith('/block/14499500')) return makeBlockResp(14499500, 184, 15, nowMs);
+          throw new Error(`unexpected ${url}`);
+        },
+        nowMs,
+      });
+      assert.strictEqual(writeFaultSel.verifiedFresh, false);
+      assert.strictEqual(writeFaultSel.storageDegraded, true);
+      assert.deepStrictEqual(writeFaultSel.verifiedUrls, []);
+      assert.ok(String(writeFaultSel.freshnessReason).includes('HIGH_WATER_STORAGE_WRITE_FAILED'));
+
+      // 17d. Stale/unverified tip MUST NEVER call persistHighWaterFn
+      let persistedUnverified = false;
+      const staleSel = await l1Client.selectBestSiriusNode({
+        force: true,
+        requireFresh: true,
+        expectedNetworkType: 184,
+        expectedGenerationHash: MAINNET_GENESIS,
+        candidateUrls: ['https://arcturus.xpxsirius.io'],
+        readHighWaterFn: () => ({ ok: true, height: 0 }),
+        persistHighWaterFn: () => { persistedUnverified = true; },
+        fetchFn: async (url) => {
+          if (url.endsWith('/chain/height')) return { height: [14499500, 0] };
+          if (url.endsWith('/block/1')) return makeGenesisResp(MAINNET_GENESIS, 184);
+          if (url.endsWith('/block/14499500')) return makeBlockResp(14499500, 184, 1800, nowMs); // stale!
+          throw new Error(`unexpected ${url}`);
+        },
+        nowMs,
+      });
+      assert.strictEqual(staleSel.verifiedFresh, false);
+      assert.strictEqual(persistedUnverified, false, 'Unverified observation MUST NEVER persist high-water');
+    } finally {
+      l1Client.resetNodeHeightCacheForTests();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // 18. RC166-R-01: Typed ABSENT/PRESENT/UNKNOWN sweep records + fail-closed deferral on corrupt JSON or unwritable SQLite
+  await runTest('18. RC166-R-01: Typed sweep records (ABSENT/PRESENT/UNKNOWN) defer & alert on corrupt JSON, read fault, or unwritable SQLite', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc167-sweep-fault-'));
+    const dbPath = path.join(tmpDir, 'clob_state.db');
+    let db = clobDb.getDb(dbPath);
+    try {
+      const siriusAddr = 'XBW7GQUWJ2ILUZPZJ3FUPTVLNCWPKSYLFDIF5HYF';
+      const fwdAddr = '0xC643399BEF3c08f70b03cCAe198549c00ACCADF1';
+      clobDb.registerWatchedBridgeForwarder({ siriusAddress: siriusAddr, forwarderAddress: fwdAddr, networkEnv: 'mainnet' }, db);
+
+      // 18a. Clean absent record -> { state: 'ABSENT' }
+      assert.strictEqual(bridgeRelayer.readPendingSweepRecord('mainnet', siriusAddr, 'BNB', db).state, 'ABSENT');
+
+      // 18b. Corrupt JSON in bridge_kv_state -> { state: 'UNKNOWN' } (NEVER ABSENT!)
+      const key = `pending_sweep:mainnet:${siriusAddr}:BNB`;
+      db.prepare('INSERT OR REPLACE INTO bridge_kv_state (state_key, state_json, updated_at) VALUES (?, ?, ?)').run(key, '{bad-json', Date.now());
+      const corruptRes = bridgeRelayer.readPendingSweepRecord('mainnet', siriusAddr, 'BNB', db);
+      assert.strictEqual(corruptRes.state, 'UNKNOWN');
+      assert.ok(corruptRes.reason.startsWith('CORRUPT_SWEEP_JSON'));
+
+      // 18c. sweepWatchedForwarders MUST defer (deferredUnknown=1, 0 broadcasts!) on corrupt sweep record
+      let sweepBroadcasts = 0;
+      const mockFactory = {
+        deployAndSweepBNB: async () => {
+          sweepBroadcasts += 1;
+          return { hash: '0x' + '88'.repeat(32), wait: async () => ({ status: 1, hash: '0x' + '88'.repeat(32) }) };
+        },
+      };
+      const mockProvider = {
+        getBalance: async () => 20_000_000_000_000_000n,
+        getTransactionReceipt: async () => null,
+        getTransaction: async () => null,
+      };
+      const cfg = {
+        networkEnv: 'mainnet',
+        isMainnet: true,
+        ready: true,
+        contractsDeployed: true,
+        factoryAddress: '0xD247C951519933dCc38767a162b2f3bd204A5BB4',
+        usdtContract: '',
+        tokens: { BNB: { minDepositAtomic: 10_000n }, USDT: { minDepositAtomic: 10_000_000n } },
+      };
+
+      const resCorrupt = await bridgeRelayer.sweepWatchedForwarders({
+        overrideConfig: cfg,
+        overrideProvider: mockProvider,
+        overrideFactory: mockFactory,
+        overrideUsdt: null,
+        overrideReconcileProviders: [mockProvider],
+        customDb: db,
+      });
+      assert.strictEqual(sweepBroadcasts, 0, 'Corrupt sweep storage MUST NOT trigger blind sweep broadcast');
+      assert.strictEqual(resCorrupt.deferredUnknown, 1);
+
+      // 18d. Invalid timestamp (0) in sweep record -> UNKNOWN
+      db.prepare('INSERT OR REPLACE INTO bridge_kv_state (state_key, state_json, updated_at) VALUES (?, ?, ?)').run(
+        key,
+        JSON.stringify({ txHash: '0x' + '99'.repeat(32), submittedAt: 0 }),
+        Date.now()
+      );
+      const badTsRes = bridgeRelayer.readPendingSweepRecord('mainnet', siriusAddr, 'BNB', db);
+      assert.strictEqual(badTsRes.state, 'UNKNOWN');
+      assert.strictEqual(badTsRes.reason, 'INVALID_SWEEP_TIMESTAMP');
+
+      // 18e. Clean absent record, BUT SQLite is unwritable (read-only proxy DB) -> refuses broadcast BEFORE spending gas!
+      db.prepare('DELETE FROM bridge_kv_state WHERE state_key = ?').run(key);
+      const readOnlyDbProxy = {
+        prepare: (sql) => {
+          if (/INSERT|DELETE|UPDATE/i.test(sql)) {
+            return { run: () => { throw new Error('SQLITE_READONLY'); } };
+          }
+          return db.prepare(sql);
+        },
+        transaction: (fn) => (...args) => fn(...args),
+      };
+      const resReadOnly = await bridgeRelayer.sweepWatchedForwarders({
+        overrideConfig: cfg,
+        overrideProvider: mockProvider,
+        overrideFactory: mockFactory,
+        overrideUsdt: null,
+        overrideReconcileProviders: [mockProvider],
+        customDb: readOnlyDbProxy,
+      });
+      assert.strictEqual(sweepBroadcasts, 0, 'Unwritable SQLite MUST refuse sweep broadcast before spending gas');
+      assert.strictEqual(resReadOnly.deferredUnknown, 1);
+
+      // 18f. Closed DB triggers real SQLite read error -> UNKNOWN (NEVER ABSENT!)
+      db.close();
+      const closedSweep = bridgeRelayer.readPendingSweepRecord('mainnet', siriusAddr, 'BNB', db);
+      assert.strictEqual(closedSweep.state, 'UNKNOWN');
+      assert.ok(closedSweep.reason.startsWith('STORAGE_READ_ERROR'));
+    } finally {
+      try { db.close(); } catch (_) {}
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
