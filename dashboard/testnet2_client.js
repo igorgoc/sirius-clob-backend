@@ -66,6 +66,7 @@ let cachedNodeHeights = {
   heightsByUrl: {},
   maxHeight: 0,
   verifiedFresh: false,
+  storageDegraded: false,
   freshnessReason: null,
 };
 let lastKnownGoodSiriusHeight = 0;
@@ -74,29 +75,57 @@ function getSiriusHighWaterCursorKey(networkType = config.NETWORK_TYPE) {
   return Number(networkType) === 184 ? 'sirius_high_water_height:mainnet' : 'sirius_high_water_height:testnet2';
 }
 
+/**
+ * rc-16.7 (RC166-L-01): Explicit typed high-water cursor reader.
+ * Distinguishes clean absent/present values (`ok: true`) from SQLite storage errors (`ok: false`)
+ * so storage faults are NEVER silently collapsed to `0`!
+ */
 function readDurableSiriusHighWater(networkType = config.NETWORK_TYPE, customDb = null) {
   try {
     const clobDb = require('./clob_db');
-    if (!clobDb || typeof clobDb.getBridgeCursor !== 'function') return 0;
+    if (!clobDb || typeof clobDb.getBridgeCursor !== 'function') {
+      return { ok: false, height: 0, error: 'BRIDGE_CURSOR_READER_UNAVAILABLE' };
+    }
     const raw = clobDb.getBridgeCursor(getSiriusHighWaterCursorKey(networkType), customDb);
+    if (raw === null || raw === undefined) {
+      return { ok: true, height: 0, error: null };
+    }
     const n = Number(raw);
-    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
-  } catch (_) {
-    return 0;
+    if (!Number.isFinite(n) || n < 0) {
+      return { ok: false, height: 0, error: `CORRUPT_HIGH_WATER_VALUE(${String(raw)})` };
+    }
+    return { ok: true, height: Math.floor(n), error: null };
+  } catch (err) {
+    return { ok: false, height: 0, error: err && err.message ? err.message : String(err) };
   }
 }
 
+/**
+ * rc-16.7 (RC166-L-01): Explicit typed high-water cursor writer (verified observations only).
+ * Returns `{ ok: false, error }` on SQLite write failure instead of suppressing faults.
+ */
 function persistDurableSiriusHighWater(height, networkType = config.NETWORK_TYPE, customDb = null) {
   const h = Math.floor(Number(height));
-  if (!Number.isFinite(h) || h <= 0) return;
+  if (!Number.isFinite(h) || h <= 0) {
+    return { ok: false, persisted: false, height: 0, error: 'INVALID_HIGH_WATER_HEIGHT' };
+  }
+  const prevRes = readDurableSiriusHighWater(networkType, customDb);
+  if (!prevRes.ok) {
+    return { ok: false, persisted: false, height: 0, error: prevRes.error };
+  }
+  if (h <= prevRes.height) {
+    return { ok: true, persisted: false, height: prevRes.height, error: null };
+  }
   try {
     const clobDb = require('./clob_db');
-    if (!clobDb || typeof clobDb.setBridgeCursor !== 'function') return;
-    const prev = readDurableSiriusHighWater(networkType, customDb);
-    if (h > prev) {
-      clobDb.setBridgeCursor(getSiriusHighWaterCursorKey(networkType), String(h), customDb);
+    if (!clobDb || typeof clobDb.setBridgeCursor !== 'function') {
+      return { ok: false, persisted: false, height: prevRes.height, error: 'BRIDGE_CURSOR_WRITER_UNAVAILABLE' };
     }
-  } catch (_) {}
+    clobDb.setBridgeCursor(getSiriusHighWaterCursorKey(networkType), String(h), customDb);
+    return { ok: true, persisted: true, height: h, error: null };
+  } catch (err) {
+    return { ok: false, persisted: false, height: prevRes.height, error: err && err.message ? err.message : String(err) };
+  }
 }
 
 function getExpectedGenerationHashForNetwork(networkType = config.NETWORK_TYPE) {
@@ -455,16 +484,63 @@ async function selectBestSiriusNode({
   healthy.sort((a, b) => b.height - a.height);
   const maxHeight = healthy[0].height;
 
-  // Durable high-water floor: applies to BOTH default and candidateUrls modes in production!
+  // rc-16.7 (RC166-L-01): Affirmative durable high-water read (never silently collapse storage faults to 0!)
   let durableHighWater = 0;
+  let storageDegraded = false;
+  let storageError = null;
   if (typeof readHighWaterFn === 'function') {
     try {
-      const v = Number(readHighWaterFn());
-      if (Number.isFinite(v) && v > 0) durableHighWater = Math.floor(v);
-    } catch (_) {}
+      const rawHw = readHighWaterFn();
+      if (rawHw && typeof rawHw === 'object') {
+        if (rawHw.ok === false) {
+          storageDegraded = true;
+          storageError = rawHw.error || 'HIGH_WATER_READ_FAILED';
+        } else {
+          const v = Number(rawHw.height);
+          if (!Number.isFinite(v) || v < 0) {
+            storageDegraded = true;
+            storageError = `INVALID_HIGH_WATER_VALUE(${String(rawHw.height)})`;
+          } else {
+            durableHighWater = Math.floor(v);
+          }
+        }
+      } else {
+        const v = Number(rawHw);
+        if (!Number.isFinite(v) || v < 0) {
+          storageDegraded = true;
+          storageError = `INVALID_HIGH_WATER_VALUE(${String(rawHw)})`;
+        } else {
+          durableHighWater = Math.floor(v);
+        }
+      }
+    } catch (err) {
+      storageDegraded = true;
+      storageError = err && err.message ? err.message : String(err);
+    }
   } else if (!fetchFn) {
-    durableHighWater = readDurableSiriusHighWater(effNetType, customDb);
+    const hwRes = readDurableSiriusHighWater(effNetType, customDb);
+    if (!hwRes.ok) {
+      storageDegraded = true;
+      storageError = hwRes.error || 'HIGH_WATER_READ_FAILED';
+    } else {
+      durableHighWater = hwRes.height;
+    }
   }
+
+  if (requireFresh && storageDegraded) {
+    return {
+      bestUrl: healthy[0].url,
+      rankedUrls: healthy.map((n) => n.url),
+      verifiedUrls: [],
+      staleUrls: [],
+      heightsByUrl,
+      maxHeight,
+      verifiedFresh: false,
+      storageDegraded: true,
+      freshnessReason: `HIGH_WATER_STORAGE_READ_FAILED:${storageError}`,
+    };
+  }
+
   const inMemoryFloor = !fetchFn && effNetType === Number(config.NETWORK_TYPE) ? lastKnownGoodSiriusHeight : 0;
   const explicitFloor = Number.isFinite(Number(minHeightFloor)) && Number(minHeightFloor) > 0 ? Number(minHeightFloor) : 0;
   const effectiveFloor = Math.max(explicitFloor, durableHighWater, inMemoryFloor);
@@ -479,6 +555,7 @@ async function selectBestSiriusNode({
       heightsByUrl,
       maxHeight,
       verifiedFresh: false,
+      storageDegraded: false,
       freshnessReason: `ALL_NODES_BELOW_HIGH_WATER(${maxHeight}<${effectiveFloor})`,
     };
   }
@@ -518,6 +595,35 @@ async function selectBestSiriusNode({
     freshnessReason = verifiedFresh ? 'OK' : (failReasons[0] || 'NO_WALLCLOCK_FRESH_NODES');
   }
 
+  // Persist verified observations ONLY; fail closed with storageDegraded=true if durable write fails!
+  if (verifiedFresh) {
+    if (typeof persistHighWaterFn === 'function') {
+      try {
+        const pwRes = persistHighWaterFn(maxHeight);
+        if (pwRes && typeof pwRes === 'object' && pwRes.ok === false) {
+          storageDegraded = true;
+          storageError = pwRes.error || 'HIGH_WATER_WRITE_FAILED';
+        }
+      } catch (err) {
+        storageDegraded = true;
+        storageError = err && err.message ? err.message : String(err);
+      }
+    } else if (!fetchFn) {
+      const pwRes = persistDurableSiriusHighWater(maxHeight, effNetType, customDb);
+      if (!pwRes.ok) {
+        storageDegraded = true;
+        storageError = pwRes.error || 'HIGH_WATER_WRITE_FAILED';
+      }
+    }
+    if (storageDegraded) {
+      verifiedFresh = false;
+      verifiedUrls = [];
+      freshnessReason = `HIGH_WATER_STORAGE_WRITE_FAILED:${storageError}`;
+    } else if (!fetchFn && effNetType === Number(config.NETWORK_TYPE) && maxHeight > lastKnownGoodSiriusHeight) {
+      lastKnownGoodSiriusHeight = maxHeight;
+    }
+  }
+
   const allStaleUrls = Array.from(new Set([...stale.map((s) => s.url), ...extraStale]));
   const rankedUrls = (
     verifiedUrls.length > 0
@@ -528,19 +634,6 @@ async function selectBestSiriusNode({
   );
   const bestUrl = rankedUrls[0];
 
-  if (verifiedFresh) {
-    if (!fetchFn && effNetType === Number(config.NETWORK_TYPE) && maxHeight > lastKnownGoodSiriusHeight) {
-      lastKnownGoodSiriusHeight = maxHeight;
-    }
-    if (typeof persistHighWaterFn === 'function') {
-      try {
-        persistHighWaterFn(maxHeight);
-      } catch (_) {}
-    } else if (!fetchFn) {
-      persistDurableSiriusHighWater(maxHeight, effNetType, customDb);
-    }
-  }
-
   if (!candidateUrls && !fetchFn) {
     cachedNodeHeights = {
       checkedAt: now,
@@ -550,6 +643,7 @@ async function selectBestSiriusNode({
       heightsByUrl,
       maxHeight,
       verifiedFresh,
+      storageDegraded,
       freshnessReason,
     };
     if (bestUrl && bestUrl !== activeNodeUrl && (!requireFresh || verifiedFresh)) {
@@ -574,6 +668,7 @@ async function selectBestSiriusNode({
     heightsByUrl,
     maxHeight,
     verifiedFresh,
+    storageDegraded,
     freshnessReason,
   };
 }
@@ -1293,6 +1388,8 @@ module.exports = {
   getActiveNodeUrl,
   selectBestSiriusNode,
   resolveVerifiedSiriusNodes,
+  readDurableSiriusHighWater,
+  persistDurableSiriusHighWater,
   parseValidatedAccountMosaics,
   fetchVerifiedMainnetAccountBalances,
   verifySiriusTipFreshness,
