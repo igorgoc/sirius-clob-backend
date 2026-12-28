@@ -1,4 +1,6 @@
-# ThinkPad Migration, Failure-Drill & Rollback Runbook — Isolated BSC Signers (`bsc-signer-1..3`)
+# ThinkPad Migration, Failure-Drill & Rollback Runbook — Isolated BSC Signers (`bsc-signer-1..3`) *(Historical Testnet Migration)*
+
+> **Historical Archive:** Completed during Testnet 2 soak migration. For live Mainnet operations, see `docs/MAINNET_LAUNCH_RUNBOOK.md` and `docs/INCIDENT_RUNBOOK.md` (transfer IDs use `IN:<chainId>:<vault8>:<depositId>`).
 
 > **Scope:** Moving the running ThinkPad (`sirius-server`) soak stack (`docker-compose.testnet-2of3-soak.yml`) onto isolated non-root BSC EVM signer containers (`bsc-signer-1..3` on dedicated `bsc-signer-net`, UIDs `1011..1013`), verifying live deposits/withdrawals, running Kill-1 and Kill-2 failure drills, verifying zero keys on disk, and rolling back safely if anything fails.
 >

@@ -1,4 +1,6 @@
-# 14-Day Mainnet-Shaped Testnet Soak Log Template
+# 14-Day Mainnet-Shaped Testnet Soak Log Template *(Historical Pre-Mainnet Record)*
+
+> **Archived Pre-Mainnet Soak Record:** Superseded by live Mainnet launch tracking (Backend `rc-16.4` / Frontend `rc-15.2`, `docs/MAINNET_LAUNCH_RUNBOOK.md`).
 
 > **Goal:** Run the Mainnet-shaped 2-of-3 Testnet stack (`docs/TESTNET_2OF3_SOAK_GUIDE.md` + isolated `bsc-signer-1..3` from `docs/ISOLATED_BSC_SIGNER_MIGRATION_RUNBOOK.md`) on `sirius-server` with zero Sev-1/Sev-2 failures before touching Mainnet.
 >

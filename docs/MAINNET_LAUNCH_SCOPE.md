@@ -25,8 +25,8 @@ To minimize hot-key exposure and operational surface area on Day 1, all of the f
    - `clob-api` (UID `1004`) + 3 isolated non-root `bsc-signer-1..3` containers (UIDs `1011..1013`) on dedicated `bsc-signer-net`, each verifying burns independently against a different Mainnet Sirius RPC (`arcturus`, `betelgeuse`, `aldebaran`) and enforcing `forbiddenBurnSenders` (bridge + hot-float + cold issuer).
 2. **Native Sirius L1 DEX (Non-Custodial)**
    - Users sign orders directly in their browser wallet (`web-wallet-exchange`); the backend never holds user DEX funds.
-3. **Zero-Key External Cloudflare Watchtower (`sirius-external-watchtower`)**
-   - Runs every 10 minutes on Cloudflare Edge with `SIRIUS_NETWORK="mainnet"`, **`ALERT_ON_RESERVE_DEFICIT="true"`** (hard-enforced), unmatched-withdrawal verification, governance/Timelock alerts, Telegram alerting, and `healthchecks.io` dead-man's switch.
+3. **Zero-Key External Cloudflare Watchtower (`sirius-external-watchtower`) + Local `systemd` Heartbeat**
+   - Runs every 10 minutes on Cloudflare Edge with `SIRIUS_NETWORK="mainnet"`, dedicated **`WATCHTOWER_KV_MAINNET`**, exact **`BSC_VAULT_DEPLOY_BLOCK="141876129"`**, **`ALERT_ON_RESERVE_DEFICIT="true"`** (hard-enforced), 2-of-2 full-archive BSC RPC log cross-check (NodeReal + Pocket), unmatched-withdrawal verification, governance/Timelock alerts, Telegram alerting, and dedicated `healthchecks.io` dead-man's switch — complemented by ThinkPad's local `systemd` heartbeat timer (`sirius-local-heartbeat.timer`).
 4. **Encrypted Off-Server Backups & Timed Pause Drill Ready**
    - Daily `age`-encrypted SQLite backups + 1-tap `/guardian-pause.html` phone pause path.
 
@@ -36,28 +36,28 @@ To minimize hot-key exposure and operational surface area on Day 1, all of the f
 
 ### A. Hot Keys on the ThinkPad Server (RAM-Only `tmpfs` `/run/sirius-secrets` — **5 Private Keys Total**)
 
-| Container (UID) | Key Secret File | Purpose & Cap |
+| Container (UID) | Canonical Label & Secret File | Purpose & Cap |
 | --- | --- | --- |
-| `clob-api` (`1004`) | `bsc_bridge_relayer_pk` | BSC gas-only wallet (~$30–$50 BNB) to submit `withdraw()` & CREATE2 sweeps. Cannot sign validator quorum. |
-| `clob-api` (`1004`) | `sirius_bridge_hot_float_pk` | Sirius hot float holding **only capped float** (`HOT_FLOAT_LIMIT`) for crediting incoming BSC deposits. Blocked as a burn sender in `bsc-signer-1..3`. |
-| `bsc-signer-1` (`1011`) | `bsc_bridge_validator_1_pk` | Isolated EVM Validator #1 (1 of 3; needs 2-of-3 to release from Vault). |
-| `bsc-signer-2` (`1012`) | `bsc_bridge_validator_2_pk` | Isolated EVM Validator #2 (1 of 3). |
-| `bsc-signer-3` (`1013`) | `bsc_bridge_validator_3_pk` | Isolated EVM Validator #3 (1 of 3). |
+| `clob-api` (`1004`) | **`B6`** (`bsc_bridge_relayer_pk`) | BSC gas-only wallet (`0xC022a434...`) to submit `withdraw()` & CREATE2 sweeps. Cannot sign validator quorum. |
+| `clob-api` (`1004`) | **`S4`** (`sirius_bridge_hot_float_pk`) | Sirius hot float (`XCOIZWU2...`) holding **only capped float** (`HOT_FLOAT_LIMIT`) for crediting incoming BSC deposits. Blocked as a burn sender in `bsc-signer-1..3`. |
+| `bsc-signer-1` (`1011`) | **`B7`** (`bsc_bridge_validator_1_pk`) | Isolated EVM Validator #1 (`0x962e...4A9`; 1 of 3; needs 2-of-3 to release from Vault). |
+| `bsc-signer-2` (`1012`) | **`B8`** (`bsc_bridge_validator_2_pk`) | Isolated EVM Validator #2 (`0x87Dc...48`; 1 of 3). |
+| `bsc-signer-3` (`1013`) | **`B9`** (`bsc_bridge_validator_3_pk`) | Isolated EVM Validator #3 (`0x3ffA...2A0`; 1 of 3). |
 
 *(Plus internal container-to-container auth tokens `bsc_signer_auth_token_{api,1,2,3}` — not blockchain keys. **Zero** Market Maker keys, **zero** Gasless Sponsor keys, **zero** Sirius Mosaic Creator keys, and **zero** Admin/Guardian/Unpauser keys exist on the server.)*
 
 ### B. Offline / Hardware-Only Governance Roles (**NEVER** on the Server)
 
-Reconciled directly against `contracts/bsc-bridge/contracts/SiriusBridgeVault.sol` (constructor lines 162–165) and `contracts/bsc-bridge/scripts/deploy.js` (lines 198–260, 311–314):
+Reconciled directly against `contracts/bsc-bridge/contracts/SiriusBridgeVault.sol` (constructor lines 163–166) and `contracts/bsc-bridge/scripts/deploy.js`:
 
-| On-Chain Role | Holder Address / Device | What It Can Do | Delay |
+| On-Chain Role | Canonical Holder Label | What It Can Do | Delay |
 | --- | --- | --- | --- |
-| **Vault `DEFAULT_ADMIN_ROLE`** | `BridgeTimelock` contract (self-administered; deployer renounces & holds 0 roles) | `setValidatorSet()`, `configureToken()`, `claimFees()`, `topUpBacking()`, role grants/revokes | **48h** (`172800s`) |
-| **Timelock `PROPOSER_ROLE`, `EXECUTOR_ROLE`, `CANCELLER_ROLE`** | **BSC Gnosis Safe (`admin`)** — `2-of-3` Safe contract (min `2-of-2` enforced by `deploy.js`) | Schedules, cancels, and executes delayed `DEFAULT_ADMIN_ROLE` actions on `BridgeTimelock` | **48h** to execute (`0s` to cancel) |
-| **Vault `UNPAUSER_ROLE`** | **Same BSC Gnosis Safe (`admin`)** — passed as `unpauser` in `deploy.js` (NOT a separate wallet) | Calls `unpause()` to resume the Vault after an incident is resolved | **Immediate** (2-of-3 Safe sigs) |
-| **Vault `RISK_REDUCER_ROLE`** | **Same BSC Gnosis Safe (`admin`)** — granted to `unpauser` in Vault constructor (NOT a separate wallet; explicitly forbidden on Guardian) | Strictly reduce-only emergency actions: `emergencyLowerCaps()`, `emergencyDisableToken()`, `emergencyRemoveValidator()` | **Immediate** (2-of-3 Safe sigs) |
-| **Vault `GUARDIAN_ROLE`** | **Dedicated Phone Wallet (`guardian` EOA)** — distinct from Safe, deployer, and all validators | Calls `pause()` ONLY via `/guardian-pause.html`. Cannot unpause, lower/raise caps, or move funds. | **Immediate** (1 tap, ~15s) |
-| **Sirius Cold Mosaic Creator (`2-of-2` Multisig)** | **2 offline Sirius cosigner keys** (paper/offline devices in separate safes) | Holds unissued wBNB/wUSDT cold supply; tops up hot float manually; renews `siriusdex` namespace. Blocked as burn sender in `bsc-signer-1..3`. | Manual offline signing |
+| **Vault `DEFAULT_ADMIN_ROLE`** | `BridgeTimelock` (`0x9Fb4BabE...`, self-administered; temp deployer **`B5`** holds 0 roles & retired) | `setValidatorSet()`, `configureToken()`, `claimFees()`, `topUpBacking()`, role grants/revokes | **48h** (`172800s`) |
+| **Timelock `PROPOSER_ROLE`, `EXECUTOR_ROLE`, `CANCELLER_ROLE`** | **`SAFE`** (`0x20CB499B...`, 2-of-3 owners **`B1`/`B2`/`B3`**) | Schedules, cancels, and executes delayed `DEFAULT_ADMIN_ROLE` actions on `BridgeTimelock` | **48h** to execute (`0s` to cancel) |
+| **Vault `UNPAUSER_ROLE`** | **`SAFE`** (`0x20CB499B...`, same 2-of-3 Safe) | Calls `unpause()` to resume the Vault after an incident is resolved | **Immediate** (2-of-3 Safe sigs) |
+| **Vault `RISK_REDUCER_ROLE`** | **`SAFE`** (`0x20CB499B...`, same 2-of-3 Safe; forbidden on Guardian) | Strictly reduce-only emergency actions: `emergencyLowerCaps()`, `emergencyDisableToken()`, and `emergencyRemoveValidator()` *(only when `validators.length >= 4`, since Mainnet `'X'` enforces a 3-validator floor!)* | **Immediate** (2-of-3 Safe sigs) |
+| **Vault `GUARDIAN_ROLE`** | **`B4`** (`0x747215eA...`, dedicated Phone Guardian EOA) | Calls `pause()` ONLY via `/guardian-pause.html`. Cannot unpause, lower/raise caps, or move funds. | **Immediate** (1 tap, ~15s) |
+| **Sirius Cold Mosaic Creator (`2-of-2` Multisig)** | **`S1`** (`XBXJ7IL2...`, offline 2-of-2 cosigners **`S2` + `S3`**) | Permanent owner of `wUSDT` (`1F860AF8E86E6BB0`) & `wBNB` (`29359BDADDA3F2FD`); tops up `S4` manually offline. Blocked as burn sender in `bsc-signer-1..3`. | Manual offline signing |
 
 #### Minimum Physical Devices Needed (Offline Governance)
 - **BSC Governance (Recommended `2-of-3` Safe + Phone Guardian): 4 physical devices**

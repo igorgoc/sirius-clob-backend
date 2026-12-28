@@ -1,4 +1,6 @@
-# Mainnet-Shaped 2-of-3 Testnet Soak Guide (and Rollback)
+# Mainnet-Shaped 2-of-3 Testnet Soak Guide (and Rollback) *(Historical Pre-Isolation Doc)*
+
+> **Historical Archive:** Predates isolated `bsc-signer-1..3` containers (now mandatory on Mainnet in `docker-compose.prod.yml`; `clob-api` holds ZERO BSC EVM validator keys). See `docs/MAINNET_LAUNCH_RUNBOOK.md` for current Mainnet architecture.
 
 This guide runs the **current `BRIDGE_MODE=single_host_capped` 4-container topology** (`signer-1..3` Sirius L1 gRPC/WASM executors + `clob-api` with 2-of-3 on-chain EIP-712 validator threshold via `BridgeTimelock` + RAM-only `tmpfs` Docker secrets + `restart: "no"`) against your **live BSC Testnet Vault v4**:
 

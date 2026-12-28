@@ -1,4 +1,6 @@
-# Solidity Automated Security Scan Report — 2026-12-09
+# Solidity Automated Security Scan Report — 2026-12-09 *(Historical Snapshot)*
+
+> **Historical Point-in-Time Snapshot (`main @ 5672449`):** Predates `rc-13` (`SiriusAddressChecksum.sol` SHA3-256 checksum library) and subsequent Foundry/Slither CI gates. See live CI (`solidity-security` job) and `docs/MAINNET_LAUNCH_RUNBOOK.md` for current `rc-16.4` Mainnet status.
 
 - **Date:** 2026-12-09
 - **Baseline Commit:** `main @ 5672449`

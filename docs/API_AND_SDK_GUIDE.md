@@ -87,16 +87,16 @@ const client = new SiriusDexClient({
   siriusNodeUrls: ['https://api-2.testnet2.xpxsirius.io'],
 });
 
-// 2. Mainnet (HTTPS required; pin canonical bridged USDT/BNB mosaics + >=2 distinct Sirius nodes!)
+// 2. Mainnet (HTTPS required; pin live bridged USDT/BNB mosaics + >=2 distinct synced Sirius nodes!)
 // const client = new SiriusDexClient({
 //   apiBase: 'https://your-mainnet-dex-host',
 //   network: 'mainnet',
-//   usdtMosaicId: '<16-HEX-MAINNET-USDT-MOSAIC-ID>',
-//   bnbMosaicId: '<16-HEX-MAINNET-BNB-MOSAIC-ID>',
-//   feeCollectorAddresses: ['<40-CHAR-X-FEE-COLLECTOR-IF-ENABLED>'],
+//   usdtMosaicId: '1F860AF8E86E6BB0',
+//   bnbMosaicId: '29359BDADDA3F2FD',
+//   feeCollectorAddresses: [], // leave empty while L1_EXCHANGE_UI_FEE_BPS=0
 //   siriusNodeUrls: [
 //     'https://arcturus.xpxsirius.io',
-//     'https://sirius-node-2.example.com',
+//     'https://aldebaran.xpxsirius.io',
 //   ],
 // });
 
@@ -469,7 +469,9 @@ Because `POST /api/l1-exchange/quote`, `/replace-plan`, and `/cancel-plan` retur
 | `networkType` | `168` (`0xA8`, prefix `V`) | `184` (`0xB8`, prefix `X`) |
 | `generationHash` | `56D112C98F7A7E34D1AEDC4BD01BC06CA2276DD546A93E36690B785E82439CA9` | `10540AD3A1BF46B1A05D8B1CF0252BC9FB2E0B53CFD748262B0CE341CEAFEB6B` |
 | Native `XPX` Mosaic ID | `13BFC518E40549D7` | `402B2F579FAEBC59` |
-| Wrapped `USDT` Mosaic ID | `4430AEFEF7E15D0C` | Configured & pinned explicitly at Mainnet Day-1 launch |
-| Wrapped `BNB` Mosaic ID | `3CC1D3CE7447B6F9` | Configured & pinned explicitly at Mainnet Day-1 launch |
+| Wrapped `USDT` Mosaic ID | `4430AEFEF7E15D0C` | **`1F860AF8E86E6BB0`** *(permanent, 6 dec, owner `S1`)* |
+| Wrapped `BNB` Mosaic ID | `3CC1D3CE7447B6F9` | **`29359BDADDA3F2FD`** *(permanent, 6 dec, owner `S1`)* |
 | Max Offer Duration | `57600` blocks (~10 days @ 15s/block) | `57600` blocks (~10 days @ 15s/block) |
-| Direct Sirius Node Announce | `PUT https://api-2.testnet2.xpxsirius.io/transactions` | `PUT <SIRIUS_MAINNET_NODE>/transactions` |
+| Direct Sirius Node Announce | `PUT https://api-2.testnet2.xpxsirius.io/transactions` | `PUT https://arcturus.xpxsirius.io/transactions` *(or synced peer)* |
+
+> **Backend `rc-16.4` Mainnet Runtime Note:** `/api/l1-exchange/trades`, `/api/clob/account/onchain-balance`, `/api/l1-exchange/announce`, and the L1 WebSocket listener use height-aware Sirius node selection (automatically excluding lagging peers) and bound trade-history queries with `L1_TRADES_LOOKBACK_BLOCKS` (default `100,000` blocks ≈ 17 days) for `<1s` Mainnet response times.

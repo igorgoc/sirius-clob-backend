@@ -1,4 +1,6 @@
-# ⚡ SiriusCLOB: High-Performance On-Chain Central Limit Order Book DEX
+# ⚡ SiriusCLOB: Legacy SuperContract V2 WASM CLOB *(Archived / Superseded by Native L1 DEX)*
+
+> **Note:** Production Sirius DEX runs **100% Non-Custodial Native Sirius L1 Exchange (`catapult.plugins.exchange`)** (`dashboard/native_l1_exchange.js` + `docs/API_AND_SDK_GUIDE.md`). The SuperContract V2 WASM CLOB below is legacy/experimental and remains disabled on Mainnet (`signer-1..3` OFF by default).
 
 **SiriusCLOB** is an autonomous, on-chain **Central Limit Order Book (CLOB) Decentralized Exchange** engineered natively for **ProximaX Sirius SuperContract V2**.
 

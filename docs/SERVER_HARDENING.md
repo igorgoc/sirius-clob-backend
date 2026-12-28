@@ -49,29 +49,21 @@
    - Store `/etc/sirius-clob/api.env` and `/etc/sirius-clob/secrets/*` as `chmod 600` root-owned files outside git.
    - Configure Docker `json-file` log rotation (`max-size: 20m`, `max-file: 5`).
 
-## 4. Key Separation on the VPS
-- **NEVER on the VPS:** `BSC_BRIDGE_ADMIN_PK` (Safe multisig), `BSC_BRIDGE_UNPAUSER_PK` (Safe multisig), `BSC_BRIDGE_GUARDIAN_PK` (hardware/phone wallet). Both `server.js` and `deploy.js` refuse to start on Mainnet if any of these env vars are set.
-- **Encrypted on the VPS:** Validator keys are stored as AES-256-GCM + scrypt envelopes (`validator_key.enc`) readable ONLY by their dedicated unprivileged signer container UID (`1001`, `1002`, `1003`).
-- **Passphrases:** Supplied at boot via systemd credentials or root-owned `/etc/sirius-clob/secrets/*` files (never in git or plain `.env`).
+## 4. Key Separation on the Host (`Option B` — RAM-Only `tmpfs`)
+- **NEVER on the Host:** `SAFE` (`B1`/`B2`/`B3` Gnosis Safe — admin/unpauser/risk-reducer), `B4` (Phone Guardian `GUARDIAN_ROLE`), `S1`/`S2`/`S3` (offline 2-of-2 Sirius cold mosaic creator), and your offline paper `age` backup private key (`AGE-SECRET-KEY-...`). Both `server.js` and `deploy.js` fail closed on Mainnet if offline governance/guardian env vars are set.
+- **Hot Bridge Keys (RAM-only `tmpfs`, ZERO plaintext on SSD):** `B6` (relayer), `S4` (Sirius hot float), `B7–B9` (1 key per isolated `bsc-signer-1..3` container, UIDs `1011..1013`), and inter-container signer auth tokens are sealed with `age -p` in `/etc/sirius-clob/ram-keys.age` and unlocked into RAM-only `tmpfs` (`/run/sirius-secrets`, `mode=700`, `noswap`) via `sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --up`.
+- **Telegram Credentials Isolated:** Stored strictly in `/etc/sirius-clob/telegram.env` (`chmod 600`, mounted ONLY into `clob-api` — NEVER in `/etc/sirius-clob/api.env` which is shared with `bsc-signer-1..3`).
 
-## 5. External Alert-Only Watchtower & Independent Uptime Monitoring
-- **External Watchtower (`scripts/external_watchtower.js`):** Runs **outside** the VPS (e.g. `.github/workflows/external-watchtower.yml` every 10 minutes, or a cheap secondary cron box). Holds **zero** private keys and alerts Telegram on:
-  - VPS/API unreachable,
-  - Reserve vs Sirius circulating supply drift,
-  - Timelock `CallScheduled`, `CallExecuted`, `Cancelled`,
-  - Vault `Paused`, `ValidatorSetUpdated`, `TokenConfigured`, `EmergencyCapsLowered`, `EmergencyTokenDisabled`, `EmergencyValidatorRemoved`,
-  - Outflow approaching daily cap (≥80%).
-- **GitHub Actions Cron Caveats & Dead-Man's-Switch:**
-  - Scheduled GitHub Actions workflows can be delayed under GitHub load and are **automatically disabled after 60 days of repository inactivity**.
-  - Set `WATCHTOWER_HEARTBEAT_URL` (e.g. a `https://hc-ping.com/<uuid>` check on **healthchecks.io** with a 30-minute period + 15-minute grace) so **silence alerts you** if the watchtower stops running.
-- **End-to-End Alert Test:** Prove Telegram delivery works before launch:
+## 5. External Alert-Only Watchtower & Independent Heartbeats
+- **Primary External Watchtower (`cloudflare-watchtower/`):** Runs every 10 minutes on Cloudflare's edge (completely independent of the ThinkPad and GitHub) with **zero private keys**, dedicated `WATCHTOWER_KV_MAINNET`, exact `BSC_VAULT_DEPLOY_BLOCK` (`141876129`), 2-of-2 archive BSC RPC log cross-check (NodeReal + Pocket), and 2-of-3 Sirius L1 withdrawal verification, pinging its dedicated `healthchecks.io` dead-man's switch (`Sirius External Watchtower`).
+- **Local ThinkPad `systemd` Heartbeat (`scripts/thinkpad_local_heartbeat.sh`):** Runs every 5 minutes on the ThinkPad (`sirius-local-heartbeat.timer`), checking `/run/sirius-secrets` tmpfs, local `/api/clob/health`, and `3/3` isolated `bsc-signer-1..3` containers, pinging a **second separate** `healthchecks.io` check (`Sirius ThinkPad Mainnet Heartbeat`) so silence alerts even in Private Solo Mode when public exposure is OFF.
+- **Live Telegram Alert Verification:**
   ```bash
-  BRIDGE_TELEGRAM_BOT_TOKEN=... BRIDGE_TELEGRAM_CHAT_ID=... node scripts/external_watchtower.js --test-alert
+  sudo bash /opt/sirius-clob/scripts/status.sh --test-telegram
   ```
-- **Second Independent Uptime Monitor (UptimeRobot / Better Stack):**
-  - Configure an independent HTTP(S) monitor polling `GET https://<your-api-domain>/api/clob/health` every 5 minutes, alerting on non-200 or `"ok":true` missing.
-  - `/api/clob/health` returns ONLY `{ "ok": true, "status": "ok", "network": "mainnet" }` (no keys, paths, state roots, volumes, or commit hashes).
-- **Manual Pause Procedure:** On any critical alert, follow `docs/INCIDENT_RUNBOOK.md` and call `SiriusBridgeVault.pause()` from your offline Guardian hardware/phone wallet.
+- **Second Independent Public Uptime Monitor (Stage 7 Public Phase — UptimeRobot / Better Stack):**
+  - Once public domain/tunnel is enabled in Stage 7, poll `GET https://<your-api-domain>/api/clob/health` every 5 minutes.
+- **Manual Pause Procedure:** On any critical alert, follow [docs/EMERGENCY_PAUSE_RUNBOOK.md](EMERGENCY_PAUSE_RUNBOOK.md) and [docs/INCIDENT_RUNBOOK.md](INCIDENT_RUNBOOK.md) to call `SiriusBridgeVault.pause()` from **`B4`** (`0x747215eA...`).
 
 ## 6. Nightly Off-Provider Backups with `age` Public-Key Encryption & 3am Restore Procedure
 
@@ -92,9 +84,9 @@ age-keygen -y backup-identity.agekey > backup_age_recipients.txt
 
 ### What Is Backed Up & Retention
 - **Contents (`scripts/backup_encrypted.sh`):**
-  1. WAL-safe SQLite snapshot (`clob.db`) + exact per-table row counts (`row_counts.txt`).
-  2. Encrypted validator keystores (`validator_key.enc` ONLY — never plaintext keys or passphrases).
-  3. Deployment manifests (`contracts/bsc-bridge/deployments/*.json`).
+  1. WAL-safe SQLite snapshot (`clob_state.db`) + exact per-table row counts (`row_counts.txt`).
+  2. WAL-safe snapshots of all 3 isolated BSC signer anti-equivocation journals (`signer-journals/data/bsc-signer-{1,2,3}.db`).
+  3. Deployment manifests (`contracts/bsc-bridge/deployments/*.json`, including `bscMainnet.json`).
   4. Non-secret environment template (`env.template`).
 - **Schedule:** Nightly at `03:15 UTC` via `/etc/cron.d/sirius-backup`, uploaded via `rclone` to **Cloudflare R2** (`r2:sirius-clob-backups`, off-site from the local server).
 - **Retention:** Keep **30 daily** backups + **6 monthly** backups using R2/B2 lifecycle rules (enable object lock / versioning on the bucket so a compromised VPS R2 write token cannot delete old backups!).
@@ -115,20 +107,22 @@ Run locally or in CI with zero production impact:
    ./scripts/test_backup_restore.sh sirius-backup-<STAMP>.tar.gz.age /path/to/backup-identity.agekey
    mkdir -p ./restored && age -d -i /path/to/backup-identity.agekey sirius-backup-<STAMP>.tar.gz.age | tar -C ./restored -xzf -
    ```
-5. **Copy restored artifacts to the new VPS:**
-   - `./restored/clob.db` → `/opt/sirius-clob/data/sqlite/clob.db` (`chown 1004:1004`, `chmod 600`)
-   - `./restored/keystores/node*/validator_key.enc` → `/opt/sirius-clob/secrets/node*/validator_key.enc` (`chown 1001..1003`, `chmod 600`)
-   - Recreate `/etc/sirius-clob/api.env` from `env.template` and `/etc/sirius-clob/secrets/node*_keystore_pass` (`chmod 600`).
-6. **Start & verify:**
+5. **Copy restored artifacts to the new host:**
+   - `./restored/clob_state.db` → `/opt/sirius-clob/data/sqlite/clob_state.db` (`chown 1004:1004`, `chmod 600`)
+   - `./restored/signer-journals/data/bsc-signer-{1,2,3}.db` → `/opt/sirius-clob/data/bsc-signer-{1,2,3}/signer.db` (`chown 1011..1013`, `chmod 600`)
+   - `./restored/deployments/bscMainnet.json` → `/opt/sirius-clob/contracts/bsc-bridge/deployments/bscMainnet.json`
+   - Recreate `/etc/sirius-clob/api.env` (zero keys), `/etc/sirius-clob/telegram.env`, and `/etc/sirius-clob/heartbeat.env` (`chmod 600`).
+   - Seal hot keys (`B6`, `S4`, `B7–B9` — freshly rotated if host was compromised!) into `/etc/sirius-clob/ram-keys.age` via `sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --seal`.
+6. **Unlock RAM secrets, start & verify:**
    ```bash
-   docker compose -f docker-compose.prod.yml up -d
-   curl -fsS http://127.0.0.1:8088/api/clob/health
+   sudo bash /opt/sirius-clob/scripts/unlock_thinkpad_ram_keys.sh --up
+   sudo bash /opt/sirius-clob/scripts/status.sh --test-telegram
    ```
-7. **Unpause** via Safe multisig (`UNPAUSER_ROLE`) only after confirming reserves and health match on-chain state.
+7. **Unpause** via **`SAFE`** (`0x20CB499B...`, `UNPAUSER_ROLE`) only after confirming reserves and health match on-chain state.
 
 ---
 
-## 9. Protecting Your GitHub Account & `main` Branch (Supply-Chain Defense)
+## 7. Protecting Your GitHub Account & `main` Branch (Supply-Chain Defense)
 
 Because `sirius-server` pulls and builds production images from `github.com/igorgoc/sirius-clob-backend` (and Cloudflare Workers deploys `web-wallet-exchange` directly from GitHub `main`), a compromised GitHub account equals code execution on your server and wallet UI.
 
