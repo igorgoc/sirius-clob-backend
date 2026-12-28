@@ -113,6 +113,28 @@ const verifiedHotFloatNonOwner = new Set(); // mosaicIdHex:pubKey -> verified no
 const RELAYER_INTERVAL_MS = Math.max(5_000, Number(process.env.BRIDGE_RELAYER_INTERVAL_MS) || 20_000);
 const MAX_BSC_LOG_SPAN = Math.max(50, Math.min(2000, Number(process.env.BRIDGE_RELAYER_LOG_SPAN) || 500));
 const BSC_REORG_LOOKBACK = 5;
+const BSC_TX_WAIT_TIMEOUT_MS = Math.max(5_000, Number(process.env.BSC_TX_WAIT_TIMEOUT_MS) || 120_000);
+
+/**
+ * rc-16.4: Bound tx.wait() so a stalled BSC RPC or dropped pending tx can NEVER hang
+ * tickInFlight permanently until container restart.
+ */
+async function waitForBscTxReceipt(tx, timeoutMs = BSC_TX_WAIT_TIMEOUT_MS) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      tx.wait(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`BSC_TX_WAIT_TIMEOUT after ${timeoutMs}ms (txHash=${tx && tx.hash ? tx.hash : 'unknown'})`));
+        }, timeoutMs);
+        if (timer.unref) timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 const ERC20_BALANCE_ABI = ['function balanceOf(address account) external view returns (uint256)'];
 
@@ -246,7 +268,7 @@ async function sweepWatchedForwarders({
       consecutiveRpcFailures = 0;
       if (bnbBal >= minBnbWei) {
         const tx = await factory.deployAndSweepBNB(siriusAddr);
-        const rec = await tx.wait();
+        const rec = await waitForBscTxReceipt(tx);
         if (rec && rec.status === 1) {
           swept += 1;
           relayerMetrics.forwardersSwept += 1;
@@ -277,7 +299,7 @@ async function sweepWatchedForwarders({
         consecutiveRpcFailures = 0;
         if (usdtBal >= minUsdtWei) {
           const tx = await factory.deployAndSweepToken(siriusAddr, cfg.usdtContract);
-          const rec = await tx.wait();
+          const rec = await waitForBscTxReceipt(tx);
           if (rec && rec.status === 1) {
             swept += 1;
             relayerMetrics.forwardersSwept += 1;
@@ -1431,7 +1453,7 @@ async function relaySignedBscWithdrawals({
         v.deadline,
         proof.signatures
       );
-      const rec = await tx.wait();
+      const rec = await waitForBscTxReceipt(tx);
       if (rec && rec.status === 1) {
         clobDb.upsertBridgeTransfer(
           {
@@ -1556,6 +1578,7 @@ module.exports = {
   getSiriusDeliveryAccount,
   getConfiguredWelcomeXpxDripWhole,
   resolveWelcomeGasDripAtomic,
+  waitForBscTxReceipt,
   defaultDeliverSiriusDeposit,
   findExistingSiriusDepositDelivery,
   sweepWatchedForwarders,

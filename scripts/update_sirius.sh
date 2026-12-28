@@ -461,7 +461,7 @@ check_in_flight_transfers_before_restart
 backup_sqlite_before_restart
 ensure_signer_data_dirs
 resolve_vault_pubkey_for_compose
-SIRIUS_SECRETS_DIR="$RAM_DIR" SIRIUS_VAULT_PUBLIC_KEY="${SIRIUS_VAULT_PUBLIC_KEY:-}" docker compose -f "$COMPOSE_FILE" up -d --force-recreate --remove-orphans
+SIRIUS_SECRETS_DIR="$RAM_DIR" SIRIUS_VAULT_PUBLIC_KEY="${SIRIUS_VAULT_PUBLIC_KEY:-}" SIRIUS_SIGNER_RPC_URLS="${SIRIUS_SIGNER_RPC_URLS:-}" docker compose -f "$COMPOSE_FILE" up -d --force-recreate --remove-orphans
 
 verify_post_start
 echo ""

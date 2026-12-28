@@ -348,7 +348,7 @@ async function fetchDexLiveActivity(nativeL1Exchange, l1Config) {
       )
     ),
     Promise.all(
-      allPairs.map((p) => withTimeout(nativeL1Exchange.getL1RecentTrades(p, { limit: 30, forceRefresh: false }), 4000, []))
+      allPairs.map((p) => withTimeout(nativeL1Exchange.getL1RecentTrades(p, { limit: 30, forceRefresh: false }), 8000, []))
     ),
   ]);
 
@@ -457,7 +457,7 @@ function queryBridgeSqliteSummary(clobDb, networkEnv) {
   const statusCounts = {};
   let totalTransfers = 0;
   let nonTerminalCount = 0;
-  const TERMINAL = new Set(['COMPLETED', 'FAILED', 'EXPIRED', 'REJECTED']);
+  const TERMINAL = new Set(['COMPLETED', 'FAILED', 'FAILED_PERMANENT', 'EXPIRED', 'REJECTED']);
   for (const r of statusRows) {
     const st = String(r.status || 'UNKNOWN').toUpperCase();
     const cnt = Number(r.cnt || 0);
@@ -468,7 +468,7 @@ function queryBridgeSqliteSummary(clobDb, networkEnv) {
 
   const allTransfers = db
     .prepare(
-      `SELECT transfer_id, direction, token, amount_atomic, fee_atomic, source_tx_hash, dest_tx_hash,
+      `SELECT transfer_id, direction, token, amount_atomic, fee_wei, source_tx_hash, dest_tx_hash,
               source_address, dest_address, status, error_message, created_at, updated_at
        FROM bridge_transfers
        WHERE network_env = ?
@@ -576,12 +576,21 @@ function queryBridgeSqliteSummary(clobDb, networkEnv) {
     }))
     .sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0));
 
+  const weiToAtomic6 = (rawWei) => {
+    try {
+      const w = BigInt(rawWei || 0);
+      return w > 0n ? w / 1_000_000_000_000n : 0n;
+    } catch (_) {
+      return 0n;
+    }
+  };
+
   const recentTransfers = allTransfers.slice(0, 30).map((t) => ({
     transferId: t.transfer_id,
     direction: t.direction,
     token: t.token,
     amount: formatAtomic6(t.amount_atomic),
-    fee: formatAtomic6(t.fee_atomic),
+    fee: formatAtomic6(weiToAtomic6(t.fee_wei)),
     sourceAddress: t.source_address || null,
     destAddress: t.dest_address || null,
     sourceTxHash: t.source_tx_hash || null,
@@ -1548,9 +1557,15 @@ function getOperatorDashboardHtml() {
                 const walletCell = isDep
                   ? (t.destAddress && sirExp ? safeLink(sirExp + '/account/' + encodeURIComponent(t.destAddress), shortAddr(t.destAddress)) : esc(shortAddr(t.destAddress || t.sourceAddress)))
                   : (t.destAddress && bscExp ? safeLink(bscExp + '/address/' + encodeURIComponent(t.destAddress), shortAddr(t.destAddress)) : esc(shortAddr(t.destAddress || t.sourceAddress)));
+                const isValidEvmHash = (h) => /^0x[0-9a-fA-F]{64}$/.test(String(h || '').trim());
+                const isValidSiriusHash = (h) => /^[0-9a-fA-F]{64}$/.test(String(h || '').trim());
                 const txLink = isDep
-                  ? (t.destTxHash && sirExp ? safeLink(sirExp + '/tx/' + encodeURIComponent(t.destTxHash), 'Sirius tx') : (t.sourceTxHash && bscExp ? safeLink(bscExp + '/tx/' + encodeURIComponent(t.sourceTxHash), 'BSC tx') : ''))
-                  : (t.destTxHash && bscExp ? safeLink(bscExp + '/tx/' + encodeURIComponent(t.destTxHash), 'BSC tx') : (t.sourceTxHash && sirExp ? safeLink(sirExp + '/tx/' + encodeURIComponent(t.sourceTxHash), 'Sirius tx') : ''));
+                  ? (isValidSiriusHash(t.destTxHash) && sirExp ? safeLink(sirExp + '/tx/' + encodeURIComponent(t.destTxHash), 'Sirius tx') : (isValidEvmHash(t.sourceTxHash) && bscExp ? safeLink(bscExp + '/tx/' + encodeURIComponent(t.sourceTxHash), 'BSC tx') : ''))
+                  : (isValidEvmHash(t.destTxHash) && bscExp
+                      ? safeLink(bscExp + '/tx/' + encodeURIComponent(t.destTxHash), 'BSC tx')
+                      : (String(t.destTxHash || '') === 'SELF_CLAIMED_ON_BSC'
+                          ? '<span class="sub">Self-claimed</span>'
+                          : (isValidSiriusHash(t.sourceTxHash) && sirExp ? safeLink(sirExp + '/tx/' + encodeURIComponent(t.sourceTxHash), 'Sirius tx') : '')));
                 return (
                   '<tr>' +
                   '<td class="sub">' + esc(fmtTime(t.createdAt)) + '</td>' +
@@ -1632,6 +1647,7 @@ function getOperatorDashboardHtml() {
 
 module.exports = {
   isOperatorShellRequestAllowed,
+  queryBridgeSqliteSummary,
   buildOperatorSummary,
   getOperatorDashboardHtml,
   resetOperatorSummaryCache,
