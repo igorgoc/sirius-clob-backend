@@ -97,23 +97,28 @@ async function fetchSiriusAccountMosaicBalances(address, mosaicIds, overrideResp
   try {
     let resp = overrideResponse;
     if (resp === null) {
-      // rc-16.4: Query ONLY height-ranked synced Sirius nodes (excluding stale/lagging nodes via selectBestSiriusNode)
-      // so a transient blip on the primary node NEVER falls through to a lagging peer and falsely zeroes out S4/S1 inventory!
-      // Still cross-check HTTP 404 across all synced nodes before concluding an account has zero on-chain history.
-      let urls = [];
-      if (typeof l1Client.selectBestSiriusNode === 'function') {
-        try {
-          const sel = await l1Client.selectBestSiriusNode();
-          if (sel && Array.isArray(sel.rankedUrls) && sel.rankedUrls.length > 0) {
-            urls = sel.rankedUrls;
-          }
-        } catch (_) {}
+      // rc-16.5 (RC164-M-02): Require affirmative height freshness from selectBestSiriusNode({ requireFresh: true }).
+      // NEVER fall back to unverified/lagging peers if height discovery fails — return null (indeterminate) fail-closed!
+      if (typeof l1Client.selectBestSiriusNode !== 'function') {
+        return null;
       }
-      if (urls.length === 0) {
-        urls = Array.isArray(l1Client.CANDIDATE_NODE_URLS) && l1Client.CANDIDATE_NODE_URLS.length > 0
-          ? l1Client.CANDIDATE_NODE_URLS
-          : [l1Client.getActiveNodeUrl()].filter(Boolean);
+      let sel = null;
+      try {
+        sel = await l1Client.selectBestSiriusNode({ requireFresh: true });
+      } catch (_) {
+        return null;
       }
+      const verified =
+        typeof l1Client.resolveVerifiedSiriusNodes === 'function'
+          ? l1Client.resolveVerifiedSiriusNodes(sel)
+          : {
+              ok: Boolean(sel && sel.verifiedFresh !== false && Number(sel.maxHeight) > 0 && Array.isArray(sel.rankedUrls) && sel.rankedUrls.length > 0),
+              urls: sel && Array.isArray(sel.verifiedUrls) ? sel.verifiedUrls : (sel && Array.isArray(sel.rankedUrls) ? sel.rankedUrls : []),
+            };
+      if (!verified.ok || verified.urls.length === 0) {
+        return null;
+      }
+      const urls = verified.urls;
       let notFoundCount = 0;
       let non404Errors = 0;
       let foundResp = null;
@@ -188,12 +193,30 @@ async function fetchSiriusMosaicSupplyAtomic(mosaicIdHex, overrideResponse = nul
   const cleanId = String(mosaicIdHex || '').replace(/^0x/i, '').trim().toUpperCase();
   if (!/^[0-9A-F]{16}$/.test(cleanId)) return null;
   try {
-    const resp =
-      overrideResponse !== null
-        ? overrideResponse
-        : await l1Client.withNodeFailover(async (_, nodeUrl) => {
-            return await l1Client.fetchJson(`${nodeUrl}/mosaic/${cleanId}`, 5000);
-          });
+    let resp = overrideResponse;
+    if (resp === null) {
+      // rc-16.5 (RC164-M-02): Require affirmative height freshness for total mosaic supply too!
+      // Fail closed (null) if node freshness cannot be verified instead of reading stale supply.
+      if (typeof l1Client.selectBestSiriusNode !== 'function') return null;
+      const sel = await l1Client.selectBestSiriusNode({ requireFresh: true });
+      const verified =
+        typeof l1Client.resolveVerifiedSiriusNodes === 'function'
+          ? l1Client.resolveVerifiedSiriusNodes(sel)
+          : {
+              ok: Boolean(sel && sel.verifiedFresh !== false && Number(sel.maxHeight) > 0 && Array.isArray(sel.rankedUrls) && sel.rankedUrls.length > 0),
+              urls: sel && Array.isArray(sel.verifiedUrls) ? sel.verifiedUrls : (sel && Array.isArray(sel.rankedUrls) ? sel.rankedUrls : []),
+            };
+      if (!verified.ok || verified.urls.length === 0) return null;
+      let foundResp = null;
+      for (const nodeUrl of verified.urls) {
+        try {
+          foundResp = await l1Client.fetchJson(`${nodeUrl}/mosaic/${cleanId}`, 5000);
+          break;
+        } catch (_) {}
+      }
+      if (!foundResp) return null;
+      resp = foundResp;
+    }
     const rawSupply = resp && resp.mosaic ? resp.mosaic.supply : undefined;
     if (rawSupply === undefined || rawSupply === null) return null;
     return u64DtoToBigInt(rawSupply);
@@ -667,6 +690,7 @@ async function defaultVerifySiriusBurnExists(siriusTxHash, cfg, expectedEvent = 
   }
   const explicitMainnetNode = cfg.isMainnet ? String(process.env.SIRIUS_MAINNET_NODE_URL || '').trim() : '';
   let nodes = [];
+  let freshnessFailureReason = 'SIRIUS_NODE_FRESHNESS_UNVERIFIED';
   if (typeof l1Client.selectBestSiriusNode === 'function') {
     try {
       const candidates = cfg.isMainnet
@@ -680,21 +704,31 @@ async function defaultVerifySiriusBurnExists(siriusTxHash, cfg, expectedEvent = 
         : (Array.isArray(l1Client.CANDIDATE_NODE_URLS) && l1Client.CANDIDATE_NODE_URLS.length > 0
             ? l1Client.CANDIDATE_NODE_URLS
             : ['https://api-2.testnet2.xpxsirius.io', 'https://api-1.testnet2.xpxsirius.io']);
-      const sel = await l1Client.selectBestSiriusNode({ candidateUrls: candidates });
-      if (sel && Array.isArray(sel.rankedUrls) && sel.rankedUrls.length > 0) {
-        nodes = sel.rankedUrls;
+      const sel = await l1Client.selectBestSiriusNode({ candidateUrls: candidates, requireFresh: true });
+      const verified =
+        typeof l1Client.resolveVerifiedSiriusNodes === 'function'
+          ? l1Client.resolveVerifiedSiriusNodes(sel)
+          : {
+              ok: Boolean(sel && sel.verifiedFresh !== false && Number(sel.maxHeight) > 0 && Array.isArray(sel.rankedUrls) && sel.rankedUrls.length > 0),
+              urls: sel && Array.isArray(sel.verifiedUrls) ? sel.verifiedUrls : (sel && Array.isArray(sel.rankedUrls) ? sel.rankedUrls : []),
+              reason: (sel && sel.freshnessReason) || 'SIRIUS_NODE_FRESHNESS_UNVERIFIED',
+            };
+      if (verified.ok && verified.urls.length > 0) {
+        nodes = verified.urls;
+      } else if (verified.reason) {
+        freshnessFailureReason = verified.reason;
       }
-    } catch (_) {}
-  }
-  if (nodes.length === 0) {
-    nodes = cfg.isMainnet
-      ? [process.env.SIRIUS_NODE_URL || 'https://arcturus.xpxsirius.io', 'https://aldebaran.xpxsirius.io']
-      : (Array.isArray(l1Client.CANDIDATE_NODE_URLS) && l1Client.CANDIDATE_NODE_URLS.length > 0
-          ? l1Client.CANDIDATE_NODE_URLS
-          : ['https://api-2.testnet2.xpxsirius.io', 'https://api-1.testnet2.xpxsirius.io']);
+    } catch (err) {
+      freshnessFailureReason = `HEIGHT_PROBE_ERROR:${err && err.message ? err.message : String(err)}`;
+    }
   }
   if (explicitMainnetNode) {
     nodes = Array.from(new Set([explicitMainnetNode, ...nodes]));
+  }
+  // rc-16.5 (RC164-M-02): If no verified-fresh Sirius nodes (and no explicit operator pin) are available,
+  // fail closed as INCONCLUSIVE (exists: null) so Watchtower holds its cursor instead of querying stale nodes!
+  if (nodes.length === 0) {
+    return { exists: null, reason: `SIRIUS_NODE_FRESHNESS_UNVERIFIED:${freshnessFailureReason}` };
   }
 
   let anyNodeReachable = false;
