@@ -7,40 +7,35 @@ compatibility_date = "2025-01-01"
 crons = ["*/10 * * * *"]
 
 [vars]
-# Switch to "mainnet" when launching Mainnet (see docs/MAINNET_SWITCHOVER_CHECKLIST.md)
-SIRIUS_NETWORK = "testnet2"
-WATCHTOWER_API_BASE_URL = "https://sirius-server.tail4843ae.ts.net"
+# Live Mainnet Private Solo config (flip WATCHTOWER_API_BASE_URL to "https://api.<domain>" in Stage 7 public cutover).
+# IMPORTANT: Do NOT add BSC_RPC_URLS here — keep BSC_RPC_URLS as an encrypted Cloudflare Secret
+# (via `npx wrangler secret put BSC_RPC_URLS`) so auto-deploys from GitHub main NEVER overwrite API-key RPC URLs!
+SIRIUS_NETWORK = "mainnet"
+WATCHTOWER_API_BASE_URL = ""
 
-# BSC Testnet defaults (override with Mainnet values in Cloudflare Dashboard when switching to Mainnet)
-# Note: Binance data-seed-prebsc-* endpoints reject eth_getLogs (-32005 limit exceeded); use publicnode + thirdweb.
-BSC_RPC_URLS = "https://bsc-testnet-rpc.publicnode.com,https://97.rpc.thirdweb.com,https://bsc-testnet.publicnode.com"
-BSC_VAULT_ADDRESS = "0x1602f94cB0e3A989F2C6e3bAd99c2C85b21860f3"
-BSC_TIMELOCK_ADDRESS = "0x8D06a6D31B625FD143deE45179e21B7E324EB9a0"
-BSC_USDT_ADDRESS = "0x337610d27c682E347C9cD60BD4b3b107C9d34dDd"
-# REQUIRED on Mainnet (rc-14 RC13-M-01): exact block number where SiriusBridgeVault was deployed
-# so a fresh KV namespace seeds cleanly from deployment block with zero implicit lookback fallback!
-BSC_VAULT_DEPLOY_BLOCK = ""
+# Live BSC Mainnet contracts (Chain ID 56, deploy block 141876129)
+BSC_VAULT_ADDRESS = "0xBE370b017659058f83b2Ccf36C7980e086AF65a6"
+BSC_TIMELOCK_ADDRESS = "0x9Fb4BabE1B3D03a556c425936046D3e485634f3c"
+BSC_USDT_ADDRESS = "0x55d398326f99059fF775485246999027B3197955"
+BSC_VAULT_DEPLOY_BLOCK = "141876129"
 
-# Sirius Testnet 2 defaults (override with Mainnet values when switching to Mainnet)
-SIRIUS_RPC_URLS = "https://api-2.testnet2.xpxsirius.io,https://api-1.testnet2.xpxsirius.io"
-SIRIUS_BRIDGE_ADDRESS = "VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV"
-SIRIUS_HOT_FLOAT_ADDRESS = "VCVBGX22LJSOBSXNYNCD5DTGEBSSGTNYWWA6N3HR"
-SIRIUS_COLD_ISSUER_ADDRESS = "VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV"
+# Live Sirius Mainnet (Network 184, prefix X; arcturus first)
+SIRIUS_RPC_URLS = "https://arcturus.xpxsirius.io,https://aldebaran.xpxsirius.io,https://betelgeuse.xpxsirius.io"
+SIRIUS_BRIDGE_ADDRESS = "XBXJ7IL2TWAHPTNSBUVO73QUY7T4KLRBKAB7CMRB"
+SIRIUS_HOT_FLOAT_ADDRESS = "XCOIZWU2JTFTSYA365IEKGNI5A24D22WYIKYCQPH"
+SIRIUS_COLD_ISSUER_ADDRESS = "XBXJ7IL2TWAHPTNSBUVO73QUY7T4KLRBKAB7CMRB"
 SIRIUS_INVENTORY_ADDRESSES = ""
-SIRIUS_BNB_MOSAIC_ID = "3CC1D3CE7447B6F9"
-SIRIUS_USDT_MOSAIC_ID = "4430AEFEF7E15D0C"
-# Optional pinned 64-hex public keys for zero-RPC forbidden-sender verification (recommended for Mainnet):
-SIRIUS_BRIDGE_PUBLIC_KEY = ""
+SIRIUS_BNB_MOSAIC_ID = "29359BDADDA3F2FD"
+SIRIUS_USDT_MOSAIC_ID = "1F860AF8E86E6BB0"
+SIRIUS_BRIDGE_PUBLIC_KEY = "3A18FA6248BFF8EEA19B454FD0690902EFF4CCD5A77291BF9A4D57042CAF789C"
 SIRIUS_HOT_FLOAT_PUBLIC_KEY = ""
-SIRIUS_COLD_ISSUER_PUBLIC_KEY = ""
+SIRIUS_COLD_ISSUER_PUBLIC_KEY = "3A18FA6248BFF8EEA19B454FD0690902EFF4CCD5A77291BF9A4D57042CAF789C"
 
-# Keep "false" on Testnet (faucet tokens aren't backed by BSC Vault); MUST be "true" on Mainnet!
-# On Mainnet, the Watchtower refuses to run and alerts loudly on every tick if ALERT_ON_RESERVE_DEFICIT != "true".
-ALERT_ON_RESERVE_DEFICIT = "false"
+# MUST be "true" on Mainnet (Watchtower refuses to run otherwise!)
+ALERT_ON_RESERVE_DEFICIT = "true"
 
-# Testnet shadow solvency check: exercises the real 1:1 deficit logic every 10 min during the soak
-# while subtracting documented legacy Testnet faucet-minted baselines (strictly ignored on Mainnet!).
-SHADOW_SOLVENCY_ENABLED = "true"
+# Shadow solvency is strictly ignored on Mainnet
+SHADOW_SOLVENCY_ENABLED = "false"
 SHADOW_SOLVENCY_EXCLUDE_BNB_ATOMIC = "0"
 SHADOW_SOLVENCY_EXCLUDE_USDT_ATOMIC = "0"
 ALERT_ON_SHADOW_DEFICIT = "false"
@@ -48,12 +43,13 @@ ALERT_ON_SHADOW_DEFICIT = "false"
 [observability]
 enabled = true
 
-# Persistent KV cursor for scan-gap detection & per-event alert deduplication (Hunt #6 M-2, Hunt #15 L-2):
+# Dedicated Mainnet KV cursor namespace (WATCHTOWER_KV_MAINNET — isolated from legacy Testnet KV!)
 [[kv_namespaces]]
 binding = "WATCHTOWER_KV"
-id = "6694b8d3fda14956b1fbddbfdf57d4f3"
+id = "ca1c784729394339a833144840f41266"
 
-# Secrets to add in Cloudflare Dashboard -> Worker -> Settings -> Variables and Secrets:
+# Encrypted Cloudflare Secrets (set via `npx wrangler secret put <NAME>`, NEVER committed in git):
+#   BSC_RPC_URLS               (2+ archive-capable BSC Mainnet HTTPS RPCs, e.g. NodeReal + Pocket + PublicNode)
 #   BRIDGE_TELEGRAM_BOT_TOKEN
 #   BRIDGE_TELEGRAM_CHAT_ID
-#   WATCHTOWER_HEARTBEAT_URL   (your healthchecks.io ping URL)
+#   WATCHTOWER_HEARTBEAT_URL   (dedicated healthchecks.io ping URL: Sirius External Watchtower)
