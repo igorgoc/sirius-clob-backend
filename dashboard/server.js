@@ -2300,8 +2300,10 @@ const server = http.createServer((req, res) => {
         const isMainnet = address.startsWith('X') || String(testnet2Config.NETWORK_ENV || '').toLowerCase() === 'mainnet';
         let balancesMap = new Map();
 
+        let freshnessMeta = { freshnessVerified: true, degraded: false };
         if (address.startsWith('X')) {
-          // rc-16.4: Height-aware Mainnet Catapult query (never pin stale betelgeuse ahead of synced arcturus/aldebaran!)
+          // rc-16.5 (RC164-M-02): Query ONLY affirmatively verified-fresh Sirius Mainnet nodes;
+          // return explicit HTTP 503 degraded state if height freshness cannot be verified or all verified nodes fail!
           const mainnetCandidates = Array.from(
             new Set([
               ...(String(testnet2Config.NETWORK_ENV || '').toLowerCase() === 'mainnet' && Array.isArray(l1Client.CANDIDATE_NODE_URLS)
@@ -2312,55 +2314,28 @@ const server = http.createServer((req, res) => {
               'https://betelgeuse.xpxsirius.io',
             ].filter(Boolean))
           );
-          let mainnetUrls = mainnetCandidates;
-          if (typeof l1Client.selectBestSiriusNode === 'function') {
-            try {
-              const sel = await l1Client.selectBestSiriusNode({
-                candidateUrls: String(testnet2Config.NETWORK_ENV || '').toLowerCase() === 'mainnet' ? null : mainnetCandidates,
-              });
-              if (sel && Array.isArray(sel.rankedUrls) && sel.rankedUrls.length > 0) {
-                mainnetUrls = sel.rankedUrls;
-              }
-            } catch (_) {}
+          const mainnetRes = await l1Client.fetchVerifiedMainnetAccountBalances(address, {
+            candidateUrls: String(testnet2Config.NETWORK_ENV || '').toLowerCase() === 'mainnet' ? null : mainnetCandidates,
+          });
+          if (!mainnetRes.ok) {
+            res.writeHead(503, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              ok: false,
+              degraded: true,
+              freshnessVerified: Boolean(mainnetRes.freshnessVerified),
+              reason: mainnetRes.reason,
+              error: `Sirius Mainnet balance unavailable (${mainnetRes.reason})`,
+              address,
+              network: 'mainnet',
+            }));
+            return;
           }
-          for (const mUrl of mainnetUrls) {
-            let controller = null;
-            let timer = null;
-            if (typeof AbortController !== 'undefined') {
-              controller = new AbortController();
-              timer = setTimeout(() => controller.abort(), 4000);
-            }
-            try {
-              const res = await fetch(`${mUrl}/account/${address}`, {
-                headers: { 'Content-Type': 'application/json' },
-                signal: controller ? controller.signal : undefined,
-              });
-              if (res.ok) {
-                const aData = await res.json();
-                for (const m of (aData.account?.mosaics || [])) {
-                  let mHex = '';
-                  if (Array.isArray(m.id)) {
-                    const low = (m.id[0] >>> 0).toString(16).padStart(8, '0');
-                    const high = (m.id[1] >>> 0).toString(16).padStart(8, '0');
-                    mHex = (high + low).toLowerCase();
-                  } else if (typeof m.id === 'string') {
-                    mHex = m.id.toLowerCase().replace(/^0x/, '');
-                  }
-                  let amt = 0n;
-                  if (Array.isArray(m.amount)) {
-                    amt = BigInt(m.amount[1] >>> 0) * 4294967296n + BigInt(m.amount[0] >>> 0);
-                  } else if (m.amount) {
-                    amt = BigInt(m.amount);
-                  }
-                  if (mHex) balancesMap.set(mHex, amt);
-                }
-                break;
-              }
-            } catch (_) {
-            } finally {
-              if (timer) clearTimeout(timer);
-            }
-          }
+          balancesMap = mainnetRes.balancesMap;
+          freshnessMeta = {
+            freshnessVerified: true,
+            degraded: false,
+            chainHeight: mainnetRes.chainHeight,
+          };
         } else {
           const t2Client = require('./testnet2_client');
           balancesMap = await t2Client.getAccountOnChainBalances(address);
@@ -2389,6 +2364,7 @@ const server = http.createServer((req, res) => {
           ok: true,
           address,
           network: isMainnet ? 'mainnet' : 'testnet2',
+          ...freshnessMeta,
           balances: {
             xpx: Number(xpxAtomic) / 1e6,
             usdt: Number(usdtAtomic) / 1e6,

@@ -116,8 +116,9 @@ const BSC_REORG_LOOKBACK = 5;
 const BSC_TX_WAIT_TIMEOUT_MS = Math.max(5_000, Number(process.env.BSC_TX_WAIT_TIMEOUT_MS) || 120_000);
 
 /**
- * rc-16.4: Bound tx.wait() so a stalled BSC RPC or dropped pending tx can NEVER hang
- * tickInFlight permanently until container restart.
+ * rc-16.5 (RC164-M-01): Bound tx.wait() so a stalled BSC RPC or dropped pending tx can NEVER hang
+ * tickInFlight permanently. Keep the timeout timer referenced (always cleared in `finally`) so
+ * standalone scripts and test runners reliably fire BSC_TX_WAIT_TIMEOUT instead of exiting 0 early.
  */
 async function waitForBscTxReceipt(tx, timeoutMs = BSC_TX_WAIT_TIMEOUT_MS) {
   let timer = null;
@@ -128,12 +129,21 @@ async function waitForBscTxReceipt(tx, timeoutMs = BSC_TX_WAIT_TIMEOUT_MS) {
         timer = setTimeout(() => {
           reject(new Error(`BSC_TX_WAIT_TIMEOUT after ${timeoutMs}ms (txHash=${tx && tx.hash ? tx.hash : 'unknown'})`));
         }, timeoutMs);
-        if (timer.unref) timer.unref();
       }),
     ]);
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+const pendingForwarderSweeps = new Map(); // `${siriusAddr}:${asset}` -> { txHash, submittedAt }
+
+function resetPendingForwarderSweepsForTests() {
+  pendingForwarderSweeps.clear();
+}
+
+function isValidBscTxHash(raw) {
+  return /^0x[0-9a-fA-F]{64}$/.test(String(raw || '').trim());
 }
 
 const ERC20_BALANCE_ABI = ['function balanceOf(address account) external view returns (uint256)'];
@@ -261,14 +271,46 @@ async function sweepWatchedForwarders({
     let bnbCheckOk = false;
     let usdtCheckOk = !usdt;
 
-    // 1. Check Native BNB balance on forwarder
+    // 1. Check Native BNB balance on forwarder (reconciling any previously timed-out sweep tx first!)
     try {
+      const bnbSweepKey = `${siriusAddr}:BNB`;
+      const pendingBnbSweep = pendingForwarderSweeps.get(bnbSweepKey);
+      let skipBnbSweep = false;
+      if (pendingBnbSweep && isValidBscTxHash(pendingBnbSweep.txHash) && typeof provider.getTransactionReceipt === 'function') {
+        const prevRec = await provider.getTransactionReceipt(pendingBnbSweep.txHash).catch(() => null);
+        if (prevRec && Number(prevRec.status) === 1) {
+          pendingForwarderSweeps.delete(bnbSweepKey);
+          swept += 1;
+          relayerMetrics.forwardersSwept += 1;
+          clobDb.markForwarderSwept(siriusAddr, customDb);
+          await bridgeQuorum
+            .verifyAndIndexBscVaultDeposit(
+              prevRec.hash || pendingBnbSweep.txHash,
+              cfg.isMainnet ? { overrideConfig: cfg, customDb } : { overrideProvider: provider, overrideConfig: cfg, customDb }
+            )
+            .catch(() => {});
+          skipBnbSweep = true;
+        } else if (prevRec && Number(prevRec.status) === 0) {
+          pendingForwarderSweeps.delete(bnbSweepKey);
+        } else if (typeof provider.getTransaction === 'function') {
+          const prevTx = await provider.getTransaction(pendingBnbSweep.txHash).catch(() => null);
+          if (prevTx) {
+            skipBnbSweep = true; // Still pending in BSC mempool — avoid redundant gas spend
+          } else {
+            pendingForwarderSweeps.delete(bnbSweepKey); // Dropped from mempool — safe to retry
+          }
+        }
+      }
       const bnbBal = BigInt(await provider.getBalance(fwdAddr));
       bnbCheckOk = true;
       consecutiveRpcFailures = 0;
-      if (bnbBal >= minBnbWei) {
+      if (!skipBnbSweep && bnbBal >= minBnbWei) {
         const tx = await factory.deployAndSweepBNB(siriusAddr);
+        if (tx && isValidBscTxHash(tx.hash)) {
+          pendingForwarderSweeps.set(bnbSweepKey, { txHash: tx.hash, submittedAt: Date.now() });
+        }
         const rec = await waitForBscTxReceipt(tx);
+        if (rec) pendingForwarderSweeps.delete(bnbSweepKey);
         if (rec && rec.status === 1) {
           swept += 1;
           relayerMetrics.forwardersSwept += 1;
@@ -291,15 +333,47 @@ async function sweepWatchedForwarders({
       relayerMetrics.lastError = `sweepBNB(${siriusAddr.slice(0, 8)}): ${err.message}`;
     }
 
-    // 2. Check BEP-20 USDT balance on forwarder
+    // 2. Check BEP-20 USDT balance on forwarder (reconciling any previously timed-out sweep tx first!)
     if (usdt) {
       try {
+        const usdtSweepKey = `${siriusAddr}:USDT`;
+        const pendingUsdtSweep = pendingForwarderSweeps.get(usdtSweepKey);
+        let skipUsdtSweep = false;
+        if (pendingUsdtSweep && isValidBscTxHash(pendingUsdtSweep.txHash) && typeof provider.getTransactionReceipt === 'function') {
+          const prevRec = await provider.getTransactionReceipt(pendingUsdtSweep.txHash).catch(() => null);
+          if (prevRec && Number(prevRec.status) === 1) {
+            pendingForwarderSweeps.delete(usdtSweepKey);
+            swept += 1;
+            relayerMetrics.forwardersSwept += 1;
+            clobDb.markForwarderSwept(siriusAddr, customDb);
+            await bridgeQuorum
+              .verifyAndIndexBscVaultDeposit(
+                prevRec.hash || pendingUsdtSweep.txHash,
+                cfg.isMainnet ? { overrideConfig: cfg, customDb } : { overrideProvider: provider, overrideConfig: cfg, customDb }
+              )
+              .catch(() => {});
+            skipUsdtSweep = true;
+          } else if (prevRec && Number(prevRec.status) === 0) {
+            pendingForwarderSweeps.delete(usdtSweepKey);
+          } else if (typeof provider.getTransaction === 'function') {
+            const prevTx = await provider.getTransaction(pendingUsdtSweep.txHash).catch(() => null);
+            if (prevTx) {
+              skipUsdtSweep = true; // Still pending in BSC mempool — avoid redundant gas spend
+            } else {
+              pendingForwarderSweeps.delete(usdtSweepKey);
+            }
+          }
+        }
         const usdtBal = BigInt(await usdt.balanceOf(fwdAddr));
         usdtCheckOk = true;
         consecutiveRpcFailures = 0;
-        if (usdtBal >= minUsdtWei) {
+        if (!skipUsdtSweep && usdtBal >= minUsdtWei) {
           const tx = await factory.deployAndSweepToken(siriusAddr, cfg.usdtContract);
+          if (tx && isValidBscTxHash(tx.hash)) {
+            pendingForwarderSweeps.set(usdtSweepKey, { txHash: tx.hash, submittedAt: Date.now() });
+          }
           const rec = await waitForBscTxReceipt(tx);
+          if (rec) pendingForwarderSweeps.delete(usdtSweepKey);
           if (rec && rec.status === 1) {
             swept += 1;
             relayerMetrics.forwardersSwept += 1;
@@ -1370,21 +1444,26 @@ async function relaySignedBscWithdrawals({
   overrideConfig = null,
   overrideProvider = null,
   overrideSigner = null,
+  overrideVault = null,
+  waitTimeoutMs = BSC_TX_WAIT_TIMEOUT_MS,
   customDb = null,
 } = {}) {
   const cfg = overrideConfig || bridgeQuorum.getActiveBridgeConfig();
   if (!cfg.contractsDeployed || bridgeQuorum.getBridgeCircuitBreakerStatus().tripped) {
-    return { checked: 0, relayed: 0, reconciled: 0, skipped: true };
+    return { checked: 0, relayed: 0, reconciled: 0, deferredPending: 0, skipped: true };
   }
 
-  const { signer, paused } = await resolveHealthyRelayerBscSigner(cfg, overrideProvider, overrideSigner);
-  if (!signer) {
-    return { checked: 0, relayed: 0, reconciled: 0, skipped: true, reason: 'no_relayer_signer' };
+  const { signer, provider: resolvedProvider, paused } = overrideVault
+    ? { signer: overrideSigner || { provider: overrideProvider }, provider: overrideProvider, paused: false }
+    : await resolveHealthyRelayerBscSigner(cfg, overrideProvider, overrideSigner);
+  if (!signer && !overrideVault) {
+    return { checked: 0, relayed: 0, reconciled: 0, deferredPending: 0, skipped: true, reason: 'no_relayer_signer' };
   }
   if (paused) {
-    return { checked: 0, relayed: 0, reconciled: 0, skipped: true, reason: 'vault_paused' };
+    return { checked: 0, relayed: 0, reconciled: 0, deferredPending: 0, skipped: true, reason: 'vault_paused' };
   }
-  const vault = new ethers.Contract(cfg.vaultAddress, bridgeQuorum.BRIDGE_ABI.vaultAbi, signer);
+  const vault = overrideVault || new ethers.Contract(cfg.vaultAddress, bridgeQuorum.BRIDGE_ABI.vaultAbi, signer);
+  const txProvider = overrideProvider || resolvedProvider || (signer && signer.provider) || null;
 
   const pending = clobDb.listBridgeTransfersByStatus(
     { direction: 'SIRIUS_TO_BSC', status: 'QUORUM_SIGNED', networkEnv: cfg.networkEnv, limit: 25 },
@@ -1393,6 +1472,7 @@ async function relaySignedBscWithdrawals({
 
   let relayed = 0;
   let reconciled = 0;
+  let deferredPending = 0;
 
   for (const row of pending) {
     const siriusHash = String(row.source_tx_hash || '').toUpperCase();
@@ -1410,7 +1490,9 @@ async function relaySignedBscWithdrawals({
       if (!proof || !proof.ok || !proof.value || !Array.isArray(proof.signatures)) continue;
 
       const v = proof.value;
-      // 1. Check on-chain replay flag first (handles user self-claim escape hatch cleanly!)
+      const existingDestTxHash = isValidBscTxHash(row.dest_tx_hash) ? String(row.dest_tx_hash).trim() : null;
+
+      // 1. Check on-chain replay flag first (handles user self-claim AND post-restart/delayed confirmation!)
       const alreadyOnChain = await vault.processedWithdrawals(v.siriusTxHash);
       if (alreadyOnChain) {
         clobDb.upsertBridgeTransfer(
@@ -1425,15 +1507,63 @@ async function relaySignedBscWithdrawals({
             netPayoutWei: row.net_payout_wei,
             sourceTxHash: siriusHash,
             destAddress: row.dest_address,
-            destTxHash: row.dest_tx_hash || 'SELF_CLAIMED_ON_BSC',
+            destTxHash: existingDestTxHash || 'SELF_CLAIMED_ON_BSC',
             status: 'COMPLETED',
           },
           customDb
         );
         completedThisTick = true;
         reconciled += 1;
-        relayerMetrics.selfClaimsReconciled += 1;
+        if (!existingDestTxHash) {
+          relayerMetrics.selfClaimsReconciled += 1;
+        }
         continue;
+      }
+
+      // 1b. rc-16.5 (RC164-R-01): Reconcile previously submitted BSC tx hash before ever re-broadcasting!
+      // Prevents redundant gas spend when an earlier tx timed out on receipt wait but is still pending
+      // in the BSC mempool (or already confirmed right after timeout/restart).
+      if (existingDestTxHash && txProvider && typeof txProvider.getTransactionReceipt === 'function') {
+        const prevRec = await txProvider.getTransactionReceipt(existingDestTxHash).catch(() => null);
+        if (prevRec && Number(prevRec.status) === 1) {
+          const finalHash = prevRec.hash || existingDestTxHash;
+          clobDb.upsertBridgeTransfer(
+            {
+              transferId: row.transfer_id,
+              direction: 'SIRIUS_TO_BSC',
+              networkEnv: cfg.networkEnv,
+              token: row.token,
+              amountAtomic: row.amount_atomic,
+              amountWei: row.amount_wei,
+              feeWei: row.fee_wei,
+              netPayoutWei: row.net_payout_wei,
+              sourceTxHash: siriusHash,
+              destAddress: row.dest_address,
+              destTxHash: finalHash,
+              status: 'COMPLETED',
+            },
+            customDb
+          );
+          completedThisTick = true;
+          reconciled += 1;
+          const netFloat = (Number(BigInt(row.net_payout_wei || '0') / bridgeQuorum.BSC_TO_SIRIUS_SCALE) / 1e6).toFixed(row.token === 'BNB' ? 4 : 2);
+          bridgeAlerts
+            .sendBridgeAlert(
+              `Withdrawal Paid on BSC (${cfg.networkEnv})`,
+              `${netFloat} ${row.token} -> ${bridgeAlerts.maskAddressForAlert(row.dest_address)}\nBSC Tx: ${finalHash} (reconciled delayed receipt)`,
+              { key: `wd:${siriusHash}`, cooldownMs: 300_000 }
+            )
+            .catch(() => {});
+          continue;
+        }
+        if (!prevRec && typeof txProvider.getTransaction === 'function') {
+          const prevTx = await txProvider.getTransaction(existingDestTxHash).catch(() => null);
+          if (prevTx) {
+            deferredPending += 1;
+            continue; // Still pending in mempool — wait instead of spending redundant gas
+          }
+        }
+        // Dropped from mempool or reverted on-chain (status === 0): safe to fall through and re-submit
       }
 
       // 2. Skip expired deadline (Worker 3 will re-sign on next cycle)
@@ -1443,7 +1573,7 @@ async function relaySignedBscWithdrawals({
       // 3. Verify vault address match
       if (String(proof.vaultAddress || '').toLowerCase() !== cfg.vaultAddress.toLowerCase()) continue;
 
-      // 4. Broadcast withdraw(...) on BSC
+      // 4. Broadcast withdraw(...) on BSC and IMMEDIATELY persist tx.hash before awaiting receipt
       const tx = await vault.withdraw(
         v.siriusTxHash,
         v.token,
@@ -1453,7 +1583,27 @@ async function relaySignedBscWithdrawals({
         v.deadline,
         proof.signatures
       );
-      const rec = await waitForBscTxReceipt(tx);
+      if (tx && isValidBscTxHash(tx.hash)) {
+        clobDb.upsertBridgeTransfer(
+          {
+            transferId: row.transfer_id,
+            direction: 'SIRIUS_TO_BSC',
+            networkEnv: cfg.networkEnv,
+            token: row.token,
+            amountAtomic: row.amount_atomic,
+            amountWei: row.amount_wei,
+            feeWei: row.fee_wei,
+            netPayoutWei: row.net_payout_wei,
+            sourceTxHash: siriusHash,
+            destAddress: row.dest_address,
+            destTxHash: tx.hash,
+            proofJson: row.proof_json,
+            status: 'QUORUM_SIGNED',
+          },
+          customDb
+        );
+      }
+      const rec = await waitForBscTxReceipt(tx, waitTimeoutMs);
       if (rec && rec.status === 1) {
         clobDb.upsertBridgeTransfer(
           {
@@ -1467,7 +1617,7 @@ async function relaySignedBscWithdrawals({
             netPayoutWei: row.net_payout_wei,
             sourceTxHash: siriusHash,
             destAddress: row.dest_address,
-            destTxHash: rec.hash,
+            destTxHash: rec.hash || (tx && tx.hash) || null,
             status: 'COMPLETED',
           },
           customDb
@@ -1505,7 +1655,7 @@ async function relaySignedBscWithdrawals({
     }
   }
 
-  return { checked: pending.length, relayed, reconciled, skipped: false };
+  return { checked: pending.length, relayed, reconciled, deferredPending, skipped: false };
 }
 
 /**
@@ -1579,6 +1729,7 @@ module.exports = {
   getConfiguredWelcomeXpxDripWhole,
   resolveWelcomeGasDripAtomic,
   waitForBscTxReceipt,
+  resetPendingForwarderSweepsForTests,
   defaultDeliverSiriusDeposit,
   findExistingSiriusDepositDelivery,
   sweepWatchedForwarders,

@@ -55,7 +55,16 @@ let activeNodeUrl = CANDIDATE_NODE_URLS[0] || config.NODE_URL;
 const NODE_HEIGHT_CACHE_TTL_MS = Math.max(5_000, Number(process.env.SIRIUS_NODE_HEIGHT_TTL_MS) || 30_000);
 const MAX_NODE_HEIGHT_LAG = Math.max(1, Number(process.env.SIRIUS_MAX_NODE_HEIGHT_LAG) || 10);
 const MAX_TIP_BLOCK_AGE_MS = Math.max(60_000, Number(process.env.SIRIUS_MAX_TIP_BLOCK_AGE_MS) || 10 * 60 * 1000);
-let cachedNodeHeights = { checkedAt: 0, rankedUrls: null, heightsByUrl: {}, maxHeight: 0 };
+let cachedNodeHeights = {
+  checkedAt: 0,
+  rankedUrls: null,
+  verifiedUrls: [],
+  staleUrls: [],
+  heightsByUrl: {},
+  maxHeight: 0,
+  verifiedFresh: false,
+  freshnessReason: null,
+};
 let lastKnownGoodSiriusHeight = 0;
 
 function parseSiriusU64(val) {
@@ -161,7 +170,48 @@ async function verifySiriusTipFreshness({
 }
 
 function resetNodeHeightCacheForTests() {
-  cachedNodeHeights = { checkedAt: 0, rankedUrls: null, heightsByUrl: {}, maxHeight: 0 };
+  cachedNodeHeights = {
+    checkedAt: 0,
+    rankedUrls: null,
+    verifiedUrls: [],
+    staleUrls: [],
+    heightsByUrl: {},
+    maxHeight: 0,
+    verifiedFresh: false,
+    freshnessReason: null,
+  };
+  lastKnownGoodSiriusHeight = 0;
+}
+
+/**
+ * rc-16.5 (RC164-M-02): Explicitly distinguish affirmatively verified-fresh Sirius nodes
+ * from unverified fallback lists (height discovery failure, single unprobed node, or
+ * all reachable nodes lagging behind previously observed network high-water height).
+ */
+function resolveVerifiedSiriusNodes(sel) {
+  if (!sel || typeof sel !== 'object') {
+    return { ok: false, urls: [], maxHeight: 0, reason: 'NO_SELECTION_RESULT' };
+  }
+  if (sel.verifiedFresh === false) {
+    return {
+      ok: false,
+      urls: [],
+      maxHeight: Number(sel.maxHeight) || 0,
+      reason: sel.freshnessReason || 'SIRIUS_NODE_FRESHNESS_UNVERIFIED',
+    };
+  }
+  const maxHeight = Number(sel.maxHeight) || 0;
+  const list = Array.isArray(sel.verifiedUrls) ? sel.verifiedUrls : sel.rankedUrls;
+  const urls = Array.isArray(list) ? list.filter(Boolean) : [];
+  if (!Number.isFinite(maxHeight) || maxHeight <= 0 || urls.length === 0) {
+    return {
+      ok: false,
+      urls: [],
+      maxHeight: Number.isFinite(maxHeight) ? maxHeight : 0,
+      reason: sel.freshnessReason || 'SIRIUS_HEIGHT_UNAVAILABLE',
+    };
+  }
+  return { ok: true, urls, maxHeight, reason: 'OK' };
 }
 
 /**
@@ -169,26 +219,64 @@ function resetNodeHeightCacheForTests() {
  * non-lagging nodes highest-height first. Any node lagging > MAX_NODE_HEIGHT_LAG
  * blocks behind the highest healthy peer is treated as stale and excluded unless
  * every node fails.
+ *
+ * rc-16.5 (RC164-M-02): Also returns explicit `verifiedFresh`, `verifiedUrls`, and
+ * `freshnessReason` so Mainnet accounting/monitoring can fail closed instead of
+ * treating unverified fallback candidates as fresh.
  */
-async function selectBestSiriusNode({ force = false, candidateUrls = null, fetchFn = null } = {}) {
+async function selectBestSiriusNode({
+  force = false,
+  candidateUrls = null,
+  fetchFn = null,
+  requireFresh = false,
+  minHeightFloor = null,
+} = {}) {
   const urls = Array.isArray(candidateUrls) && candidateUrls.length > 0
     ? Array.from(new Set(candidateUrls.filter(Boolean)))
     : CANDIDATE_NODE_URLS;
   if (urls.length === 0) {
-    return { bestUrl: activeNodeUrl, rankedUrls: [activeNodeUrl], staleUrls: [], heightsByUrl: {}, maxHeight: 0 };
+    return {
+      bestUrl: activeNodeUrl,
+      rankedUrls: activeNodeUrl ? [activeNodeUrl] : [],
+      verifiedUrls: [],
+      staleUrls: [],
+      heightsByUrl: {},
+      maxHeight: 0,
+      verifiedFresh: false,
+      freshnessReason: 'NO_CANDIDATE_NODES',
+    };
   }
-  if (urls.length === 1 && !force) {
-    return { bestUrl: urls[0], rankedUrls: [urls[0]], staleUrls: [], heightsByUrl: {}, maxHeight: 0 };
+  if (urls.length === 1 && !force && !requireFresh) {
+    return {
+      bestUrl: urls[0],
+      rankedUrls: [urls[0]],
+      verifiedUrls: [],
+      staleUrls: [],
+      heightsByUrl: {},
+      maxHeight: 0,
+      verifiedFresh: false,
+      freshnessReason: 'SINGLE_NODE_UNPROBED',
+    };
   }
 
   const now = Date.now();
-  if (!force && !candidateUrls && !fetchFn && cachedNodeHeights.rankedUrls && now - cachedNodeHeights.checkedAt < NODE_HEIGHT_CACHE_TTL_MS) {
+  if (
+    !force &&
+    !candidateUrls &&
+    !fetchFn &&
+    cachedNodeHeights.rankedUrls &&
+    now - cachedNodeHeights.checkedAt < NODE_HEIGHT_CACHE_TTL_MS &&
+    (!requireFresh || cachedNodeHeights.verifiedFresh)
+  ) {
     return {
       bestUrl: cachedNodeHeights.rankedUrls[0] || activeNodeUrl,
       rankedUrls: cachedNodeHeights.rankedUrls,
-      staleUrls: [],
+      verifiedUrls: cachedNodeHeights.verifiedUrls || [],
+      staleUrls: cachedNodeHeights.staleUrls || [],
       heightsByUrl: cachedNodeHeights.heightsByUrl,
       maxHeight: cachedNodeHeights.maxHeight,
+      verifiedFresh: Boolean(cachedNodeHeights.verifiedFresh),
+      freshnessReason: cachedNodeHeights.freshnessReason || (cachedNodeHeights.verifiedFresh ? 'OK' : 'UNVERIFIED'),
     };
   }
 
@@ -214,18 +302,61 @@ async function selectBestSiriusNode({ force = false, candidateUrls = null, fetch
   }
 
   if (healthy.length === 0) {
-    return { bestUrl: activeNodeUrl, rankedUrls: urls, staleUrls: [], heightsByUrl, maxHeight: 0 };
+    return {
+      bestUrl: activeNodeUrl,
+      rankedUrls: urls,
+      verifiedUrls: [],
+      staleUrls: [],
+      heightsByUrl,
+      maxHeight: 0,
+      verifiedFresh: false,
+      freshnessReason: 'HEIGHT_DISCOVERY_FAILED',
+    };
   }
 
   healthy.sort((a, b) => b.height - a.height);
   const maxHeight = healthy[0].height;
+  const effectiveFloor =
+    Number.isFinite(Number(minHeightFloor)) && Number(minHeightFloor) > 0
+      ? Number(minHeightFloor)
+      : (!candidateUrls && !fetchFn ? lastKnownGoodSiriusHeight : 0);
+
+  if (effectiveFloor > 0 && maxHeight < effectiveFloor - MAX_NODE_HEIGHT_LAG) {
+    const laggingUrls = healthy.map((n) => n.url);
+    return {
+      bestUrl: healthy[0].url,
+      rankedUrls: laggingUrls,
+      verifiedUrls: [],
+      staleUrls: laggingUrls,
+      heightsByUrl,
+      maxHeight,
+      verifiedFresh: false,
+      freshnessReason: `ALL_NODES_BELOW_HIGH_WATER(${maxHeight}<${effectiveFloor})`,
+    };
+  }
+
   const fresh = healthy.filter((n) => maxHeight - n.height <= MAX_NODE_HEIGHT_LAG);
   const stale = healthy.filter((n) => maxHeight - n.height > MAX_NODE_HEIGHT_LAG);
   const rankedUrls = (fresh.length > 0 ? fresh : healthy).map((n) => n.url);
+  const verifiedUrls = fresh.map((n) => n.url);
+  const verifiedFresh = verifiedUrls.length > 0 && maxHeight > 0;
+  const freshnessReason = verifiedFresh ? 'OK' : 'NO_FRESH_NODES';
   const bestUrl = rankedUrls[0];
 
   if (!candidateUrls && !fetchFn) {
-    cachedNodeHeights = { checkedAt: now, rankedUrls, heightsByUrl, maxHeight };
+    if (maxHeight > lastKnownGoodSiriusHeight) {
+      lastKnownGoodSiriusHeight = maxHeight;
+    }
+    cachedNodeHeights = {
+      checkedAt: now,
+      rankedUrls,
+      verifiedUrls,
+      staleUrls: stale.map((s) => s.url),
+      heightsByUrl,
+      maxHeight,
+      verifiedFresh,
+      freshnessReason,
+    };
     if (bestUrl && bestUrl !== activeNodeUrl) {
       const prevH = heightsByUrl[activeNodeUrl] || 0;
       console.log(
@@ -240,7 +371,133 @@ async function selectBestSiriusNode({ force = false, candidateUrls = null, fetch
     }
   }
 
-  return { bestUrl, rankedUrls, staleUrls: stale.map((s) => s.url), heightsByUrl, maxHeight };
+  return {
+    bestUrl,
+    rankedUrls,
+    verifiedUrls,
+    staleUrls: stale.map((s) => s.url),
+    heightsByUrl,
+    maxHeight,
+    verifiedFresh,
+    freshnessReason,
+  };
+}
+
+/**
+ * rc-16.5 (RC164-M-02): Query Mainnet Catapult account mosaics ONLY from affirmatively
+ * verified-fresh Sirius nodes. Returns an explicit degraded state instead of silent 0
+ * balances if height discovery fails, nodes are lagging, or every verified peer errors.
+ */
+async function fetchVerifiedMainnetAccountBalances(
+  address,
+  { candidateUrls = null, selectFn = null, fetchFn = null, timeoutMs = 4000 } = {}
+) {
+  const cleanAddr = String(address || '').replace(/[- ]/g, '').trim().toUpperCase();
+  const selector = selectFn || selectBestSiriusNode;
+  let sel = null;
+  try {
+    sel = await selector({ candidateUrls, requireFresh: true });
+  } catch (err) {
+    return {
+      ok: false,
+      degraded: true,
+      freshnessVerified: false,
+      reason: `HEIGHT_PROBE_ERROR:${err && err.message ? err.message : String(err)}`,
+      balancesMap: null,
+      nodeUrl: null,
+      chainHeight: 0,
+    };
+  }
+  const verified = resolveVerifiedSiriusNodes(sel);
+  if (!verified.ok) {
+    return {
+      ok: false,
+      degraded: true,
+      freshnessVerified: false,
+      reason: verified.reason,
+      balancesMap: null,
+      nodeUrl: null,
+      chainHeight: verified.maxHeight,
+    };
+  }
+
+  const doFetch = fetchFn || fetch;
+  let notFoundCount = 0;
+  let errorCount = 0;
+  for (const mUrl of verified.urls) {
+    let controller = null;
+    let timer = null;
+    if (!fetchFn && typeof AbortController !== 'undefined') {
+      controller = new AbortController();
+      timer = setTimeout(() => controller.abort(), timeoutMs);
+    }
+    try {
+      const res = await doFetch(`${mUrl}/account/${cleanAddr}`, {
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller ? controller.signal : undefined,
+      });
+      if (res && res.ok) {
+        const aData = await res.json();
+        const balancesMap = new Map();
+        for (const m of (aData && aData.account && Array.isArray(aData.account.mosaics) ? aData.account.mosaics : [])) {
+          let mHex = '';
+          if (Array.isArray(m.id)) {
+            const low = (m.id[0] >>> 0).toString(16).padStart(8, '0');
+            const high = (m.id[1] >>> 0).toString(16).padStart(8, '0');
+            mHex = (high + low).toLowerCase();
+          } else if (typeof m.id === 'string') {
+            mHex = m.id.toLowerCase().replace(/^0x/, '');
+          }
+          let amt = 0n;
+          if (Array.isArray(m.amount)) {
+            amt = BigInt(m.amount[1] >>> 0) * 4294967296n + BigInt(m.amount[0] >>> 0);
+          } else if (m.amount) {
+            amt = BigInt(m.amount);
+          }
+          if (mHex) balancesMap.set(mHex, amt);
+        }
+        return {
+          ok: true,
+          degraded: false,
+          freshnessVerified: true,
+          reason: 'OK',
+          balancesMap,
+          nodeUrl: mUrl,
+          chainHeight: verified.maxHeight,
+        };
+      }
+      if (res && res.status === 404) {
+        notFoundCount += 1;
+      } else {
+        errorCount += 1;
+      }
+    } catch (_) {
+      errorCount += 1;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  if (notFoundCount > 0 && errorCount === 0) {
+    return {
+      ok: true,
+      degraded: false,
+      freshnessVerified: true,
+      reason: 'ACCOUNT_NOT_FOUND_ZERO',
+      balancesMap: new Map(),
+      nodeUrl: verified.urls[0],
+      chainHeight: verified.maxHeight,
+    };
+  }
+  return {
+    ok: false,
+    degraded: true,
+    freshnessVerified: true,
+    reason: 'VERIFIED_NODES_QUERY_FAILED',
+    balancesMap: null,
+    nodeUrl: null,
+    chainHeight: verified.maxHeight,
+  };
 }
 
 const httpClientsByUrl = new Map();
@@ -777,6 +1034,8 @@ module.exports = {
   withNodeFailover,
   getActiveNodeUrl,
   selectBestSiriusNode,
+  resolveVerifiedSiriusNodes,
+  fetchVerifiedMainnetAccountBalances,
   verifySiriusTipFreshness,
   checkSiriusTxStatus,
   resetNodeHeightCacheForTests,

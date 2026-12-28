@@ -2383,9 +2383,13 @@ async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } 
       let fromHeightParam = '';
       if (typeof l1Client.selectBestSiriusNode === 'function') {
         try {
-          const sel = await l1Client.selectBestSiriusNode();
-          if (sel && Number.isFinite(sel.maxHeight) && sel.maxHeight > lookbackBlocks) {
-            fromHeightParam = `&fromHeight=${Math.floor(sel.maxHeight - lookbackBlocks)}`;
+          const sel = await l1Client.selectBestSiriusNode({ requireFresh: true });
+          const verified =
+            typeof l1Client.resolveVerifiedSiriusNodes === 'function'
+              ? l1Client.resolveVerifiedSiriusNodes(sel)
+              : { ok: Boolean(sel && sel.verifiedFresh !== false && Number(sel.maxHeight) > 0), maxHeight: Number(sel && sel.maxHeight) || 0 };
+          if (verified.ok && Number.isFinite(verified.maxHeight) && verified.maxHeight > lookbackBlocks) {
+            fromHeightParam = `&fromHeight=${Math.floor(verified.maxHeight - lookbackBlocks)}`;
           }
         } catch (_) {}
       }
@@ -2737,20 +2741,29 @@ function getUniqueBroadcastNodes(maxNodes = 3) {
 }
 
 /**
- * rc-16.4: Height-aware broadcast & WS node selector.
- * Excludes lagging/stale Sirius peers so neither WebSocket block feeds nor parallel transaction
- * broadcasts can pin to or report false success from a severely lagging node!
+ * rc-16.5 (RC164-M-02): Height-aware broadcast & WS node selector with affirmative freshness check.
+ * Excludes lagging/stale Sirius peers and, when `requireVerified: true`, returns [] on height-discovery
+ * failure so Mainnet broadcasts and WebSocket feeds enter an explicit degraded state instead of
+ * blindly targeting unverified/stale nodes.
  */
-async function getFreshBroadcastNodes(maxNodes = 3) {
+async function getFreshBroadcastNodes(maxNodes = 3, { requireVerified = false } = {}) {
   if (typeof l1Client.selectBestSiriusNode === 'function') {
     try {
-      const sel = await l1Client.selectBestSiriusNode();
-      if (sel && Array.isArray(sel.rankedUrls) && sel.rankedUrls.length > 0) {
-        const fresh = dedupeNodesByHost(sel.rankedUrls, maxNodes);
+      const sel = await l1Client.selectBestSiriusNode({ requireFresh: true });
+      const verified =
+        typeof l1Client.resolveVerifiedSiriusNodes === 'function'
+          ? l1Client.resolveVerifiedSiriusNodes(sel)
+          : {
+              ok: Boolean(sel && sel.verifiedFresh !== false && Number(sel.maxHeight) > 0 && Array.isArray(sel.rankedUrls) && sel.rankedUrls.length > 0),
+              urls: sel && Array.isArray(sel.verifiedUrls) ? sel.verifiedUrls : (sel && Array.isArray(sel.rankedUrls) ? sel.rankedUrls : []),
+            };
+      if (verified.ok && verified.urls.length > 0) {
+        const fresh = dedupeNodesByHost(verified.urls, maxNodes);
         if (fresh.length > 0) return fresh;
       }
     } catch (_) {}
   }
+  if (requireVerified) return [];
   return getUniqueBroadcastNodes(maxNodes);
 }
 
@@ -2779,7 +2792,11 @@ async function announceSignedL1Payload({ payload, hash = null, pair = null }) {
   }
 
   const startMs = Date.now();
-  const targetNodes = await getFreshBroadcastNodes(3);
+  const requireVerifiedBroadcast = Number(config.NETWORK_TYPE) === 184;
+  const targetNodes = await getFreshBroadcastNodes(3, { requireVerified: requireVerifiedBroadcast });
+  if (targetNodes.length === 0) {
+    throw new Error('Sirius Mainnet node freshness unverified — refusing to broadcast transaction to unverified/lagging nodes');
+  }
   const bodyJson = JSON.stringify({ payload: cleanPayload });
 
   const announceOne = async (nodeUrl) => {
@@ -3300,18 +3317,38 @@ function startSiriusL1WsListener() {
   Promise.resolve()
     .then(async () => {
       let nodes = [];
+      let freshnessOk = false;
       if (typeof l1Client.selectBestSiriusNode === 'function') {
         try {
-          const sel = await l1Client.selectBestSiriusNode();
-          if (sel && Number.isFinite(sel.maxHeight) && sel.maxHeight > 0) {
-            lastKnownTipHeight = sel.maxHeight;
-          }
-          if (sel && Array.isArray(sel.rankedUrls) && sel.rankedUrls.length > 0) {
-            nodes = dedupeNodesByHost(sel.rankedUrls, 3);
+          const sel = await l1Client.selectBestSiriusNode({ requireFresh: true });
+          const verified =
+            typeof l1Client.resolveVerifiedSiriusNodes === 'function'
+              ? l1Client.resolveVerifiedSiriusNodes(sel)
+              : {
+                  ok: Boolean(sel && sel.verifiedFresh !== false && Number(sel.maxHeight) > 0 && Array.isArray(sel.rankedUrls) && sel.rankedUrls.length > 0),
+                  urls: sel && Array.isArray(sel.verifiedUrls) ? sel.verifiedUrls : (sel && Array.isArray(sel.rankedUrls) ? sel.rankedUrls : []),
+                  maxHeight: Number(sel && sel.maxHeight) || 0,
+                };
+          if (verified.ok && verified.urls.length > 0) {
+            freshnessOk = true;
+            lastKnownTipHeight = verified.maxHeight;
+            nodes = dedupeNodesByHost(verified.urls, 3);
           }
         } catch (_) {}
       }
-      if (nodes.length === 0) nodes = getUniqueBroadcastNodes(3);
+      if (!freshnessOk || nodes.length === 0) {
+        if (siriusWsDisposed || gen !== siriusWsConnectGen) return;
+        metrics.wsConnected = false;
+        metrics.wsDegraded = true;
+        metrics.wsNodeUrl = null;
+        if (siriusWsReconnectTimer) clearTimeout(siriusWsReconnectTimer);
+        siriusWsReconnectTimer = setTimeout(() => {
+          startSiriusL1WsListener();
+        }, 4000);
+        if (siriusWsReconnectTimer.unref) siriusWsReconnectTimer.unref();
+        return;
+      }
+      metrics.wsDegraded = false;
       if (siriusWsDisposed || gen !== siriusWsConnectGen || nodes.length === 0) return;
       if (siriusWs && (siriusWs.readyState === WebSocket.OPEN || siriusWs.readyState === WebSocket.CONNECTING)) {
         return;
