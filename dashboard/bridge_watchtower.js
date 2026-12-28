@@ -97,11 +97,23 @@ async function fetchSiriusAccountMosaicBalances(address, mosaicIds, overrideResp
   try {
     let resp = overrideResponse;
     if (resp === null) {
-      // Cross-check HTTP 404 across ALL candidate Sirius nodes so a single stale/lagging node
-      // returning 404 on /account/{hotFloat} can NEVER falsely zero out bridge inventory!
-      const urls = Array.isArray(l1Client.CANDIDATE_NODE_URLS) && l1Client.CANDIDATE_NODE_URLS.length > 0
-        ? l1Client.CANDIDATE_NODE_URLS
-        : [l1Client.getActiveNodeUrl()].filter(Boolean);
+      // rc-16.4: Query ONLY height-ranked synced Sirius nodes (excluding stale/lagging nodes via selectBestSiriusNode)
+      // so a transient blip on the primary node NEVER falls through to a lagging peer and falsely zeroes out S4/S1 inventory!
+      // Still cross-check HTTP 404 across all synced nodes before concluding an account has zero on-chain history.
+      let urls = [];
+      if (typeof l1Client.selectBestSiriusNode === 'function') {
+        try {
+          const sel = await l1Client.selectBestSiriusNode();
+          if (sel && Array.isArray(sel.rankedUrls) && sel.rankedUrls.length > 0) {
+            urls = sel.rankedUrls;
+          }
+        } catch (_) {}
+      }
+      if (urls.length === 0) {
+        urls = Array.isArray(l1Client.CANDIDATE_NODE_URLS) && l1Client.CANDIDATE_NODE_URLS.length > 0
+          ? l1Client.CANDIDATE_NODE_URLS
+          : [l1Client.getActiveNodeUrl()].filter(Boolean);
+      }
       let notFoundCount = 0;
       let non404Errors = 0;
       let foundResp = null;
@@ -653,9 +665,37 @@ async function defaultVerifySiriusBurnExists(siriusTxHash, cfg, expectedEvent = 
   if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
     return { exists: false, reason: 'INVALID_HASH' };
   }
-  const nodes = cfg.isMainnet
-    ? [process.env.SIRIUS_MAINNET_NODE_URL || 'https://arcturus.xpxsirius.io', 'https://aldebaran.xpxsirius.io']
-    : (config.FAILOVER_NODES || ['https://api-2.testnet2.xpxsirius.io', 'https://api-1.testnet2.xpxsirius.io']);
+  const explicitMainnetNode = cfg.isMainnet ? String(process.env.SIRIUS_MAINNET_NODE_URL || '').trim() : '';
+  let nodes = [];
+  if (typeof l1Client.selectBestSiriusNode === 'function') {
+    try {
+      const candidates = cfg.isMainnet
+        ? Array.from(new Set([
+            process.env.SIRIUS_NODE_URL,
+            ...(Array.isArray(l1Client.CANDIDATE_NODE_URLS) ? l1Client.CANDIDATE_NODE_URLS : []),
+            'https://arcturus.xpxsirius.io',
+            'https://aldebaran.xpxsirius.io',
+            'https://betelgeuse.xpxsirius.io',
+          ].filter(Boolean)))
+        : (Array.isArray(l1Client.CANDIDATE_NODE_URLS) && l1Client.CANDIDATE_NODE_URLS.length > 0
+            ? l1Client.CANDIDATE_NODE_URLS
+            : ['https://api-2.testnet2.xpxsirius.io', 'https://api-1.testnet2.xpxsirius.io']);
+      const sel = await l1Client.selectBestSiriusNode({ candidateUrls: candidates });
+      if (sel && Array.isArray(sel.rankedUrls) && sel.rankedUrls.length > 0) {
+        nodes = sel.rankedUrls;
+      }
+    } catch (_) {}
+  }
+  if (nodes.length === 0) {
+    nodes = cfg.isMainnet
+      ? [process.env.SIRIUS_NODE_URL || 'https://arcturus.xpxsirius.io', 'https://aldebaran.xpxsirius.io']
+      : (Array.isArray(l1Client.CANDIDATE_NODE_URLS) && l1Client.CANDIDATE_NODE_URLS.length > 0
+          ? l1Client.CANDIDATE_NODE_URLS
+          : ['https://api-2.testnet2.xpxsirius.io', 'https://api-1.testnet2.xpxsirius.io']);
+  }
+  if (explicitMainnetNode) {
+    nodes = Array.from(new Set([explicitMainnetNode, ...nodes]));
+  }
 
   let anyNodeReachable = false;
   let allReturned404 = true;

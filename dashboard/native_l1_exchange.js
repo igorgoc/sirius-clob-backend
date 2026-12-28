@@ -2377,10 +2377,22 @@ async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } 
 
   const p = (async () => {
     try {
+      // rc-16.4: Bound historical scan with fromHeight (default 100k blocks ~= 17d on Mainnet)
+      // so Sirius Mainnet type[]=16989 returns in <1s instead of scanning 760k+ blocks and timing out!
+      const lookbackBlocks = Math.max(1000, Number(process.env.L1_TRADES_LOOKBACK_BLOCKS) || 100_000);
+      let fromHeightParam = '';
+      if (typeof l1Client.selectBestSiriusNode === 'function') {
+        try {
+          const sel = await l1Client.selectBestSiriusNode();
+          if (sel && Number.isFinite(sel.maxHeight) && sel.maxHeight > lookbackBlocks) {
+            fromHeightParam = `&fromHeight=${Math.floor(sel.maxHeight - lookbackBlocks)}`;
+          }
+        } catch (_) {}
+      }
       const resp = await l1Client.withNodeFailover(async (_, nodeUrl) => {
         return await l1Client.fetchJson(
-          `${nodeUrl}/transactions/confirmed?type[]=16989&embedded=true&pageSize=50&order=desc`,
-          6000
+          `${nodeUrl}/transactions/confirmed?type[]=16989&embedded=true&pageSize=50&order=desc${fromHeightParam}`,
+          8000
         );
       });
 
@@ -2702,11 +2714,10 @@ async function buildCancelPlan({ accountId, pair, side }) {
   };
 }
 
-function getUniqueBroadcastNodes(maxNodes = 3) {
-  const raw = [l1Client.getActiveNodeUrl(), config.NODE_URL, ...(config.FALLBACK_NODE_URLS || [])].filter(Boolean);
+function dedupeNodesByHost(rawUrls, maxNodes = 3) {
   // Deduplicate by hostname so we broadcast to truly distinct Sirius nodes in parallel
   const byHost = new Map();
-  for (const url of raw) {
+  for (const url of rawUrls || []) {
     try {
       const parsed = new URL(url);
       const host = parsed.hostname.toLowerCase();
@@ -2718,6 +2729,29 @@ function getUniqueBroadcastNodes(maxNodes = 3) {
     } catch (_) {}
   }
   return Array.from(byHost.values()).slice(0, maxNodes);
+}
+
+function getUniqueBroadcastNodes(maxNodes = 3) {
+  const raw = [l1Client.getActiveNodeUrl(), config.NODE_URL, ...(config.FALLBACK_NODE_URLS || [])].filter(Boolean);
+  return dedupeNodesByHost(raw, maxNodes);
+}
+
+/**
+ * rc-16.4: Height-aware broadcast & WS node selector.
+ * Excludes lagging/stale Sirius peers so neither WebSocket block feeds nor parallel transaction
+ * broadcasts can pin to or report false success from a severely lagging node!
+ */
+async function getFreshBroadcastNodes(maxNodes = 3) {
+  if (typeof l1Client.selectBestSiriusNode === 'function') {
+    try {
+      const sel = await l1Client.selectBestSiriusNode();
+      if (sel && Array.isArray(sel.rankedUrls) && sel.rankedUrls.length > 0) {
+        const fresh = dedupeNodesByHost(sel.rankedUrls, maxNodes);
+        if (fresh.length > 0) return fresh;
+      }
+    } catch (_) {}
+  }
+  return getUniqueBroadcastNodes(maxNodes);
 }
 
 /**
@@ -2745,7 +2779,7 @@ async function announceSignedL1Payload({ payload, hash = null, pair = null }) {
   }
 
   const startMs = Date.now();
-  const targetNodes = getUniqueBroadcastNodes(3);
+  const targetNodes = await getFreshBroadcastNodes(3);
   const bodyJson = JSON.stringify({ payload: cleanPayload });
 
   const announceOne = async (nodeUrl) => {
@@ -3248,80 +3282,113 @@ function buildSiriusWsUrl(httpUrl) {
     .replace(/^http:/i, 'ws:') + '/ws';
 }
 
+let siriusWsConnectGen = 0;
+
 /**
  * Connect directly to Sirius L1 Node WebSocket (/ws) and subscribe to `block` events
  * for near-zero-latency confirmed orderbook & trade updates (replaces 6s blind polling!).
+ * rc-16.4: Height-aware node selection + runtime lag guard prevents pinning WS to a syncing peer!
  */
 function startSiriusL1WsListener() {
   if (siriusWsDisposed) return;
   if (siriusWs && (siriusWs.readyState === WebSocket.OPEN || siriusWs.readyState === WebSocket.CONNECTING)) {
     return;
   }
-  const nodes = getUniqueBroadcastNodes(3);
-  if (nodes.length === 0) return;
+  const gen = ++siriusWsConnectGen;
+  let lastKnownTipHeight = 0;
 
-  const chosenHttp = nodes[siriusWsNodeIdx % nodes.length];
-  siriusWsNodeIdx += 1;
-  const wsUrl = buildSiriusWsUrl(chosenHttp);
-
-  try {
-    const ws = new WebSocket(wsUrl, { handshakeTimeout: 5000 });
-    siriusWs = ws;
-
-    ws.on('open', () => {
-      if (siriusWs !== ws) return;
-      metrics.wsConnected = true;
-      metrics.wsNodeUrl = wsUrl;
-    });
-
-    ws.on('message', (raw) => {
-      if (siriusWs !== ws) return;
-      try {
-        const msg = JSON.parse(raw.toString('utf8'));
-        if (msg && msg.uid) {
-          ws.send(JSON.stringify({ uid: msg.uid, subscribe: 'block' }));
-          return;
-        }
-        if (msg && msg.block) {
-          const blkHeight = Number(u64DtoToBigInt(msg.block.height));
-          const blkTs = msg.block.timestamp ? Number(u64DtoToBigInt(msg.block.timestamp)) : 0;
-          const nowMs = Date.now();
-          metrics.wsBlockEventsCount += 1;
-          metrics.lastWsBlockHeight = blkHeight;
-          metrics.lastWsBlockReceivedAt = nowMs;
-          if (blkTs > 0) {
-            recordWsBlockTiming(blkHeight, blkTs, nowMs);
+  Promise.resolve()
+    .then(async () => {
+      let nodes = [];
+      if (typeof l1Client.selectBestSiriusNode === 'function') {
+        try {
+          const sel = await l1Client.selectBestSiriusNode();
+          if (sel && Number.isFinite(sel.maxHeight) && sel.maxHeight > 0) {
+            lastKnownTipHeight = sel.maxHeight;
           }
+          if (sel && Array.isArray(sel.rankedUrls) && sel.rankedUrls.length > 0) {
+            nodes = dedupeNodesByHost(sel.rankedUrls, 3);
+          }
+        } catch (_) {}
+      }
+      if (nodes.length === 0) nodes = getUniqueBroadcastNodes(3);
+      if (siriusWsDisposed || gen !== siriusWsConnectGen || nodes.length === 0) return;
+      if (siriusWs && (siriusWs.readyState === WebSocket.OPEN || siriusWs.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
 
-          // Immediately reconcile pending mempool txs & push fresh confirmed depth (coalesced, race-free!)
-          runCoalescedWsBlockRefresh();
-        }
-      } catch (_) {}
-    });
+      const chosenHttp = nodes[siriusWsNodeIdx % nodes.length];
+      siriusWsNodeIdx += 1;
+      const wsUrl = buildSiriusWsUrl(chosenHttp);
 
-    const scheduleReconnect = () => {
-      if (siriusWs !== ws) return;
-      metrics.wsConnected = false;
-      siriusWs = null;
-      try { ws.removeAllListeners(); } catch (_) {}
-      if (siriusWsDisposed) return;
-      if (siriusWsReconnectTimer) clearTimeout(siriusWsReconnectTimer);
-      siriusWsReconnectTimer = setTimeout(() => {
-        startSiriusL1WsListener();
-      }, 4000);
-      if (siriusWsReconnectTimer.unref) siriusWsReconnectTimer.unref();
-    };
+      const ws = new WebSocket(wsUrl, { handshakeTimeout: 5000 });
+      siriusWs = ws;
 
-    ws.on('close', scheduleReconnect);
-    ws.on('error', () => {
-      scheduleReconnect();
-      try { ws.terminate(); } catch (_) {}
-    });
-  } catch (_) {}
+      const scheduleReconnect = () => {
+        if (siriusWs !== ws) return;
+        metrics.wsConnected = false;
+        siriusWs = null;
+        try { ws.removeAllListeners(); } catch (_) {}
+        if (siriusWsDisposed) return;
+        if (siriusWsReconnectTimer) clearTimeout(siriusWsReconnectTimer);
+        siriusWsReconnectTimer = setTimeout(() => {
+          startSiriusL1WsListener();
+        }, 4000);
+        if (siriusWsReconnectTimer.unref) siriusWsReconnectTimer.unref();
+      };
+
+      ws.on('open', () => {
+        if (siriusWs !== ws) return;
+        metrics.wsConnected = true;
+        metrics.wsNodeUrl = wsUrl;
+      });
+
+      ws.on('message', (raw) => {
+        if (siriusWs !== ws) return;
+        try {
+          const msg = JSON.parse(raw.toString('utf8'));
+          if (msg && msg.uid) {
+            ws.send(JSON.stringify({ uid: msg.uid, subscribe: 'block' }));
+            return;
+          }
+          if (msg && msg.block) {
+            const blkHeight = Number(u64DtoToBigInt(msg.block.height));
+            if (lastKnownTipHeight > 0 && blkHeight > 0 && lastKnownTipHeight - blkHeight > 50) {
+              console.warn(
+                `[Native L1 WS] Disconnecting lagging WS ${wsUrl} (block=${blkHeight}, knownTip=${lastKnownTipHeight}); reconnecting to synced tip.`
+              );
+              scheduleReconnect();
+              try { ws.terminate(); } catch (_) {}
+              return;
+            }
+            if (blkHeight > lastKnownTipHeight) lastKnownTipHeight = blkHeight;
+            const blkTs = msg.block.timestamp ? Number(u64DtoToBigInt(msg.block.timestamp)) : 0;
+            const nowMs = Date.now();
+            metrics.wsBlockEventsCount += 1;
+            metrics.lastWsBlockHeight = blkHeight;
+            metrics.lastWsBlockReceivedAt = nowMs;
+            if (blkTs > 0) {
+              recordWsBlockTiming(blkHeight, blkTs, nowMs);
+            }
+
+            // Immediately reconcile pending mempool txs & push fresh confirmed depth (coalesced, race-free!)
+            runCoalescedWsBlockRefresh();
+          }
+        } catch (_) {}
+      });
+
+      ws.on('close', scheduleReconnect);
+      ws.on('error', () => {
+        scheduleReconnect();
+        try { ws.terminate(); } catch (_) {}
+      });
+    })
+    .catch(() => {});
 }
 
 function stopSiriusL1WsListener() {
   siriusWsDisposed = true;
+  siriusWsConnectGen += 1;
   metrics.wsConnected = false;
   if (siriusWsReconnectTimer) {
     clearTimeout(siriusWsReconnectTimer);
@@ -3485,6 +3552,7 @@ module.exports = {
   buildReplacePlan,
   buildCancelPlan,
   announceSignedL1Payload,
+  getFreshBroadcastNodes,
   computeBlockTimingEstimate,
   recordWsBlockTiming,
   getL1ChainTiming,

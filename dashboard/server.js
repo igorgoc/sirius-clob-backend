@@ -2301,12 +2301,28 @@ const server = http.createServer((req, res) => {
         let balancesMap = new Map();
 
         if (address.startsWith('X')) {
-          // Direct Mainnet Catapult query
-          const mainnetUrls = [
-            'https://betelgeuse.xpxsirius.io',
-            'https://arcturus.xpxsirius.io',
-            'https://aldebaran.xpxsirius.io',
-          ];
+          // rc-16.4: Height-aware Mainnet Catapult query (never pin stale betelgeuse ahead of synced arcturus/aldebaran!)
+          const mainnetCandidates = Array.from(
+            new Set([
+              ...(String(testnet2Config.NETWORK_ENV || '').toLowerCase() === 'mainnet' && Array.isArray(l1Client.CANDIDATE_NODE_URLS)
+                ? l1Client.CANDIDATE_NODE_URLS
+                : []),
+              'https://arcturus.xpxsirius.io',
+              'https://aldebaran.xpxsirius.io',
+              'https://betelgeuse.xpxsirius.io',
+            ].filter(Boolean))
+          );
+          let mainnetUrls = mainnetCandidates;
+          if (typeof l1Client.selectBestSiriusNode === 'function') {
+            try {
+              const sel = await l1Client.selectBestSiriusNode({
+                candidateUrls: String(testnet2Config.NETWORK_ENV || '').toLowerCase() === 'mainnet' ? null : mainnetCandidates,
+              });
+              if (sel && Array.isArray(sel.rankedUrls) && sel.rankedUrls.length > 0) {
+                mainnetUrls = sel.rankedUrls;
+              }
+            } catch (_) {}
+          }
           for (const mUrl of mainnetUrls) {
             let controller = null;
             let timer = null;
