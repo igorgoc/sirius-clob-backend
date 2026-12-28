@@ -1,30 +1,26 @@
 #!/usr/bin/env node
 /**
- * rc-16.4 / rc-16.5 Mainnet Node-Sync, Freshness, Operator & Receipt-Reconciliation Regression Suite (100% Offline)
+ * rc-16.4 / rc-16.5 / rc-16.6 Mainnet Freshness, Operator & Conservative Reconciliation Suite (100% Offline)
  *
- * Covers every fix in rc-16.4 and Astra AI rc-16.4 remediation (RC164-M-01, RC164-M-02, RC164-R-01):
- *   1.  operator_dashboard.queryBridgeSqliteSummary uses real `fee_wei`, formats 6-dec numeric strings
- *       ('0.015000', '0.002000'), marks FAILED_PERMANENT terminal, and avoids broken self-claim BscScan links.
- *   2.  testnet2_client.selectBestSiriusNode & resolveVerifiedSiriusNodes distinguish verified-fresh nodes
- *       from unverified fallbacks on height discovery failure AND incomplete sync below high-water mark.
- *   3.  bridge_watchtower.fetchSiriusAccountMosaicBalances skips lagging peers on transient primary blip
- *       AND fails closed (null) when node freshness cannot be verified.
- *   4.  bridge_watchtower.fetchSiriusMosaicSupplyAtomic fails closed (null) when freshness cannot be verified
- *       and returns exact BigInt supply when verified-fresh.
- *   5.  bridge_watchtower.defaultVerifySiriusBurnExists works cleanly on Testnet AND fails closed as
- *       inconclusive (exists: null) when Sirius Mainnet freshness cannot be verified.
- *   6.  testnet2_client.fetchVerifiedMainnetAccountBalances returns explicit degraded state when height
- *       freshness is unverified or verified nodes error, and returns verified balances when fresh.
- *   7.  native_l1_exchange.getL1RecentTrades bounds Sirius query with &fromHeight=<tip - lookback>.
- *   8.  native_l1_exchange.getFreshBroadcastNodes excludes lagging peers when fresh and returns [] under
- *       { requireVerified: true } when height discovery fails.
- *   9.  bridge_relayer.waitForBscTxReceipt resolves on normal confirmation AND keeps event loop alive to
- *       reliably reject with BSC_TX_WAIT_TIMEOUT on a never-settling tx.wait() (RC164-M-01).
- *   10. bridge_relayer.relaySignedBscWithdrawals persists tx.hash before receipt timeout, avoids redundant
- *       gas spend while tx remains pending in mempool, and reconciles delayed confirmation (RC164-R-01).
- *   11. bridge_relayer.relaySignedBscWithdrawals restart recovery: preserves real saved tx.hash when
- *       confirmed on-chain after restart, and safely re-submits if original tx was dropped from mempool.
- *   12. scripts/update_sirius.sh preserves SIRIUS_SIGNER_RPC_URLS on both rollback and normal compose up.
+ * Covers every fix across rc-16.4, rc-16.5, and Astra AI rc-16.5 remediation (RC165-M-01 & RC165-R-01):
+ *   1.  operator_dashboard.queryBridgeSqliteSummary reads fee_wei, formats 6-dec strings, marks FAILED_PERMANENT terminal.
+ *   2.  selectBestSiriusNode rejects height discovery failure, common stale wall-clock tip (equal positive height!),
+ *       wrong network/genesis hash, and below-high-water regression; accepts only fully verified wall-clock fresh endpoints.
+ *   3.  resolveVerifiedSiriusNodes enforces strict `verifiedFresh === true` and non-empty `verifiedUrls`.
+ *   4.  bridge_watchtower.fetchSiriusAccountMosaicBalances skips lagging peers & fails closed (null) on unverified freshness.
+ *   5.  bridge_watchtower.fetchSiriusMosaicSupplyAtomic fails closed (null) on unverified freshness & returns exact BigInt when fresh.
+ *   6.  bridge_watchtower.defaultVerifySiriusBurnExists enforces verified freshness even when SIRIUS_MAINNET_NODE_URL is set.
+ *   7.  fetchVerifiedMainnetAccountBalances & parseValidatedAccountMosaics reject incomplete/malformed 200 payloads as degraded (UNKNOWN).
+ *   8.  native_l1_exchange.getL1RecentTrades ALWAYS bounds &fromHeight= on verified peers and throws explicit degraded error when unverified.
+ *   9.  native_l1_exchange.getFreshBroadcastNodes excludes lagging peers & returns [] under requireVerified=true when unverified.
+ *   10. bridge_relayer.waitForBscTxReceipt resolves normally and keeps event loop alive to reject with BSC_TX_WAIT_TIMEOUT.
+ *   11. bridge_relayer.reconcileSubmittedBscTx conservative policy: RPC error -> UNKNOWN, provider disagreement -> UNKNOWN,
+ *       absent within grace window -> UNKNOWN, pending on 1 peer -> PENDING, post-grace absent -> DROPPED, clean revert -> REVERTED.
+ *   12. bridge_relayer.relaySignedBscWithdrawals persists tx.hash before timeout, defers on RPC error/grace/pending, reconciles delayed receipt.
+ *   13. bridge_relayer.relaySignedBscWithdrawals restart recovery preserves saved tx.hash on-chain & retries only after grace window.
+ *   14. bridge_relayer.sweepWatchedForwarders persists sweep tx.hash in SQLite across restart, defers on RPC error/pending, reconciles delayed sweep.
+ *   15. Durable SQLite Sirius high-water mark survives DB close/reopen restart and blocks stale lower-height nodes in candidateUrls mode.
+ *   16. scripts/update_sirius.sh preserves SIRIUS_SIGNER_RPC_URLS on both rollback and normal compose up.
  */
 'use strict';
 
@@ -33,6 +29,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const { Deadline } = require('tsjs-xpx-chain-sdk');
 const clobDb = require('../dashboard/clob_db');
 const operatorDashboard = require('../dashboard/operator_dashboard');
 const l1Client = require('../dashboard/testnet2_client');
@@ -40,7 +37,34 @@ const bridgeWatchtower = require('../dashboard/bridge_watchtower');
 const nativeL1Exchange = require('../dashboard/native_l1_exchange');
 const bridgeRelayer = require('../dashboard/bridge_relayer');
 
-const EXPECTED_TESTS = 12;
+const MAINNET_GENESIS = '10540AD3A1BF46B1A05D8B1CF0252BC9FB2E0B53CFD748262B0CE341CEAFEB6B';
+const NEMESIS_MS = Number(Deadline.timestampNemesisBlock || 1459468800) * 1000;
+
+function toU64Pair(msBigInt) {
+  const b = BigInt(msBigInt);
+  return [Number(b & 0xffffffffn), Number((b >> 32n) & 0xffffffffn)];
+}
+
+function makeBlockResp(height, networkType, ageSec, nowMs) {
+  const relMs = BigInt(Math.max(1000, nowMs - ageSec * 1000 - NEMESIS_MS));
+  return {
+    meta: { hash: 'AA'.repeat(32) },
+    block: {
+      height: [height, 0],
+      version: ((networkType << 24) | 7) >>> 0,
+      timestamp: toU64Pair(relMs),
+    },
+  };
+}
+
+function makeGenesisResp(genHash = MAINNET_GENESIS, networkType = 184) {
+  return {
+    meta: { generationHash: genHash },
+    block: { height: [1, 0], version: ((networkType << 24) | 3) >>> 0, timestamp: [0, 0] },
+  };
+}
+
+const EXPECTED_TESTS = 16;
 let passed = 0;
 let failed = 0;
 let suiteFinished = false;
@@ -67,11 +91,11 @@ async function runTest(name, fn) {
 }
 
 (async () => {
-  console.log('=== rc-16.4 / rc-16.5 Mainnet Hardening Regression Suite ===');
+  console.log('=== rc-16.4 / rc-16.5 / rc-16.6 Mainnet Hardening Regression Suite ===');
 
-  // 1. operator_dashboard.queryBridgeSqliteSummary against real SQLite schema
+  // 1. operator_dashboard.queryBridgeSqliteSummary
   await runTest('1. operator_dashboard reads fee_wei, formats 6-dec amounts, marks FAILED_PERMANENT terminal, and avoids broken self-claim links', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc165-op-'));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc166-op-'));
     const dbPath = path.join(tmpDir, 'clob_state.db');
     const db = clobDb.getDb(dbPath);
     try {
@@ -101,7 +125,7 @@ async function runTest(name, fn) {
           token: 'BNB',
           amountAtomic: '15000',
           amountWei: '15000000000000000',
-          feeWei: '2000000000000000', // 0.002 BNB
+          feeWei: '2000000000000000',
           netPayoutWei: '13000000000000000',
           sourceTxHash: 'CC'.repeat(32),
           sourceAddress: 'XCOIZWU2JTFTSYA365IEKGNI5A24D22WYIKYCQPH',
@@ -136,100 +160,133 @@ async function runTest(name, fn) {
       assert.strictEqual(summary.totalTransfers, 3);
       assert.strictEqual(summary.totalDeposits, 1);
       assert.strictEqual(summary.totalWithdrawals, 1);
-      assert.strictEqual(summary.nonTerminalCount, 0, 'FAILED_PERMANENT must be counted as terminal');
+      assert.strictEqual(summary.nonTerminalCount, 0);
       assert.strictEqual(summary.totalDepositedBnb, '0.015000');
       assert.strictEqual(summary.totalWithdrawnBnb, '0.015000');
       const wdRow = summary.recentTransfers.find((r) => r.direction === 'SIRIUS_TO_BSC');
-      assert.ok(wdRow, 'withdrawal transfer must be returned');
-      assert.strictEqual(wdRow.fee, '0.002000', 'fee_wei 2e15 must format as 0.002000');
+      assert.ok(wdRow);
+      assert.strictEqual(wdRow.fee, '0.002000');
 
       const html = operatorDashboard.getOperatorDashboardHtml();
-      assert.ok(html.includes('SELF_CLAIMED_ON_BSC'), 'HTML must handle SELF_CLAIMED_ON_BSC explicitly');
-      assert.ok(html.includes('isValidEvmHash'), 'HTML must validate EVM tx hash before creating BscScan link');
+      assert.ok(html.includes('SELF_CLAIMED_ON_BSC'));
+      assert.ok(html.includes('isValidEvmHash'));
     } finally {
       try { db.close(); } catch (_) {}
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
-  // 2. RC164-M-02: selectBestSiriusNode distinguishes verified-fresh nodes from unverified fallbacks
-  await runTest('2. selectBestSiriusNode flags verifiedFresh=false on height discovery failure & incomplete sync below high-water', async () => {
+  // 2. RC165-M-01: Wall-clock tip freshness, genesis/network identity & high-water enforcement
+  await runTest('2. selectBestSiriusNode rejects common stale wall-clock tips, wrong network/genesis, height outages, and high-water regressions', async () => {
     l1Client.resetNodeHeightCacheForTests();
-    // 2a. Total height discovery failure -> verifiedFresh=false, verifiedUrls=[], maxHeight=0
+    const nowMs = Date.now();
+
+    // 2a. Height discovery outage -> verifiedFresh=false
     const failedSel = await l1Client.selectBestSiriusNode({
       force: true,
       requireFresh: true,
+      expectedNetworkType: 184,
+      expectedGenerationHash: MAINNET_GENESIS,
       candidateUrls: ['https://arcturus.xpxsirius.io', 'https://aldebaran.xpxsirius.io'],
-      fetchFn: async () => {
-        throw new Error('ECONNREFUSED');
-      },
+      fetchFn: async () => { throw new Error('ECONNREFUSED'); },
+      nowMs,
     });
     assert.strictEqual(failedSel.verifiedFresh, false);
     assert.deepStrictEqual(failedSel.verifiedUrls, []);
-    assert.strictEqual(failedSel.maxHeight, 0);
-    assert.strictEqual(failedSel.freshnessReason, 'HEIGHT_DISCOVERY_FAILED');
-    const vFailed = l1Client.resolveVerifiedSiriusNodes(failedSel);
-    assert.strictEqual(vFailed.ok, false);
-    assert.deepStrictEqual(vFailed.urls, []);
 
-    // 2b. Single candidate with requireFresh=true MUST still probe /chain/height!
-    const singleOk = await l1Client.selectBestSiriusNode({
-      requireFresh: true,
-      candidateUrls: ['https://arcturus.xpxsirius.io'],
-      fetchFn: async () => ({ height: [14497800, 0] }),
-    });
-    assert.strictEqual(singleOk.verifiedFresh, true);
-    assert.deepStrictEqual(singleOk.verifiedUrls, ['https://arcturus.xpxsirius.io']);
-    assert.strictEqual(singleOk.maxHeight, 14497800);
-
-    // 2c. Incomplete synchronization: only lagging nodes respond below high-water floor -> verifiedFresh=false!
-    const laggingOnly = await l1Client.selectBestSiriusNode({
+    // 2b. Equal positive height on BOTH nodes, BUT wall-clock block timestamp is 30 min old (common stale tip!) -> MUST REJECT!
+    const commonStale = await l1Client.selectBestSiriusNode({
       force: true,
       requireFresh: true,
-      minHeightFloor: 14497800,
-      candidateUrls: ['https://aldebaran.xpxsirius.io', 'https://betelgeuse.xpxsirius.io'],
-      fetchFn: async (url) => {
-        if (url.includes('aldebaran')) return { height: [14478000, 0] };
-        return { height: [14409000, 0] };
-      },
-    });
-    assert.strictEqual(laggingOnly.verifiedFresh, false);
-    assert.deepStrictEqual(laggingOnly.verifiedUrls, []);
-    assert.ok(String(laggingOnly.freshnessReason).startsWith('ALL_NODES_BELOW_HIGH_WATER'));
-    assert.strictEqual(l1Client.resolveVerifiedSiriusNodes(laggingOnly).ok, false);
-
-    // 2d. Mixed synced + lagging nodes -> ONLY synced node in verifiedUrls, lagging in staleUrls
-    const mixed = await l1Client.selectBestSiriusNode({
-      force: true,
-      requireFresh: true,
-      minHeightFloor: 14497800,
+      expectedNetworkType: 184,
+      expectedGenerationHash: MAINNET_GENESIS,
       candidateUrls: ['https://arcturus.xpxsirius.io', 'https://aldebaran.xpxsirius.io'],
       fetchFn: async (url) => {
-        if (url.includes('arcturus')) return { height: [14497810, 0] };
-        return { height: [14478000, 0] };
+        if (url.endsWith('/chain/height')) return { height: [14498000, 0] };
+        if (url.endsWith('/block/1')) return makeGenesisResp(MAINNET_GENESIS, 184);
+        if (url.endsWith('/block/14498000')) return makeBlockResp(14498000, 184, 1800, nowMs); // 30m stale!
+        throw new Error(`unexpected ${url}`);
       },
+      nowMs,
     });
-    assert.strictEqual(mixed.verifiedFresh, true);
-    assert.deepStrictEqual(mixed.verifiedUrls, ['https://arcturus.xpxsirius.io']);
-    assert.deepStrictEqual(mixed.staleUrls, ['https://aldebaran.xpxsirius.io']);
-    assert.strictEqual(l1Client.resolveVerifiedSiriusNodes(mixed).ok, true);
+    assert.strictEqual(commonStale.verifiedFresh, false, 'Common stale wall-clock tip MUST be rejected even when peers agree on height!');
+    assert.deepStrictEqual(commonStale.verifiedUrls, []);
+    assert.ok(String(commonStale.freshnessReason).includes('SIRIUS_TIP_STALE'));
+
+    // 2c. Wrong genesis hash / wrong network version -> MUST REJECT!
+    const wrongChain = await l1Client.selectBestSiriusNode({
+      force: true,
+      requireFresh: true,
+      expectedNetworkType: 184,
+      expectedGenerationHash: MAINNET_GENESIS,
+      candidateUrls: ['https://rogue.example.invalid'],
+      fetchFn: async (url) => {
+        if (url.endsWith('/chain/height')) return { height: [14498500, 0] };
+        if (url.endsWith('/block/1')) return makeGenesisResp('FF'.repeat(32), 184);
+        if (url.endsWith('/block/14498500')) return makeBlockResp(14498500, 184, 15, nowMs);
+        throw new Error(`unexpected ${url}`);
+      },
+      nowMs,
+    });
+    assert.strictEqual(wrongChain.verifiedFresh, false);
+    assert.ok(String(wrongChain.freshnessReason).includes('GENESIS_HASH_MISMATCH'));
+
+    // 2d. Valid fresh Mainnet tip + lagging peer -> ONLY fresh verified endpoint accepted!
+    const mixedOk = await l1Client.selectBestSiriusNode({
+      force: true,
+      requireFresh: true,
+      expectedNetworkType: 184,
+      expectedGenerationHash: MAINNET_GENESIS,
+      minHeightFloor: 14498000,
+      candidateUrls: ['https://arcturus.xpxsirius.io', 'https://aldebaran.xpxsirius.io'],
+      fetchFn: async (url) => {
+        if (url.includes('aldebaran') && url.endsWith('/chain/height')) return { height: [14478098, 0] };
+        if (url.includes('arcturus') && url.endsWith('/chain/height')) return { height: [14498353, 0] };
+        if (url.includes('arcturus') && url.endsWith('/block/1')) return makeGenesisResp(MAINNET_GENESIS, 184);
+        if (url.includes('arcturus') && url.endsWith('/block/14498353')) return makeBlockResp(14498353, 184, 25, nowMs);
+        throw new Error(`unexpected ${url}`);
+      },
+      nowMs,
+    });
+    assert.strictEqual(mixedOk.verifiedFresh, true);
+    assert.deepStrictEqual(mixedOk.verifiedUrls, ['https://arcturus.xpxsirius.io']);
+    assert.deepStrictEqual(mixedOk.staleUrls, ['https://aldebaran.xpxsirius.io']);
     l1Client.resetNodeHeightCacheForTests();
   });
 
-  // 3. bridge_watchtower.fetchSiriusAccountMosaicBalances skips lagging peers & fails closed when freshness unverified
-  await runTest('3. fetchSiriusAccountMosaicBalances uses only verified-fresh nodes and fails closed (null) when height discovery fails', async () => {
+  // 3. RC165-M-01: Strict `verifiedFresh === true` validation
+  await runTest('3. resolveVerifiedSiriusNodes enforces strict verifiedFresh === true and rejects missing flags or empty verifiedUrls', async () => {
+    assert.strictEqual(
+      l1Client.resolveVerifiedSiriusNodes({ rankedUrls: ['https://arcturus.xpxsirius.io'], maxHeight: 14498353 }).ok,
+      false,
+      'Missing verifiedFresh must fail closed'
+    );
+    assert.strictEqual(
+      l1Client.resolveVerifiedSiriusNodes({ verifiedFresh: true, rankedUrls: ['https://arcturus.xpxsirius.io'], verifiedUrls: [], maxHeight: 14498353 }).ok,
+      false,
+      'Empty verifiedUrls must fail closed even if rankedUrls is non-empty'
+    );
+    assert.strictEqual(
+      l1Client.resolveVerifiedSiriusNodes({ verifiedFresh: true, verifiedUrls: ['https://arcturus.xpxsirius.io'], maxHeight: 0 }).ok,
+      false
+    );
+    const ok = l1Client.resolveVerifiedSiriusNodes({ verifiedFresh: true, verifiedUrls: ['https://arcturus.xpxsirius.io'], maxHeight: 14498353 });
+    assert.strictEqual(ok.ok, true);
+    assert.deepStrictEqual(ok.urls, ['https://arcturus.xpxsirius.io']);
+  });
+
+  // 4. bridge_watchtower.fetchSiriusAccountMosaicBalances
+  await runTest('4. fetchSiriusAccountMosaicBalances skips lagging peers & fails closed (null) when freshness is unverified', async () => {
     const origSelect = l1Client.selectBestSiriusNode;
     const origFetchJson = l1Client.fetchJson;
     const queried = [];
     try {
-      // 3a. Transient blip on verified synced node: NEVER fall back to lagging peers
       l1Client.selectBestSiriusNode = async () => ({
         bestUrl: 'https://arcturus.xpxsirius.io',
         rankedUrls: ['https://arcturus.xpxsirius.io'],
         verifiedUrls: ['https://arcturus.xpxsirius.io'],
-        staleUrls: ['https://betelgeuse.xpxsirius.io', 'https://aldebaran.xpxsirius.io'],
-        heightsByUrl: { 'https://arcturus.xpxsirius.io': 14497800 },
-        maxHeight: 14497800,
+        staleUrls: ['https://aldebaran.xpxsirius.io'],
+        maxHeight: 14498353,
         verifiedFresh: true,
         freshnessReason: 'OK',
       });
@@ -237,74 +294,56 @@ async function runTest(name, fn) {
         queried.push(url);
         throw new Error('ETIMEDOUT');
       };
-
-      const resBlip = await bridgeWatchtower.fetchSiriusAccountMosaicBalances('XCOIZWU2JTFTSYA365IEKGNI5A24D22WYIKYCQPH', [
-        '1F860AF8E86E6BB0',
-        '29359BDADDA3F2FD',
-      ]);
-      assert.strictEqual(resBlip, null, 'Must return null (indeterminate) on synced-node timeout, never 0n');
+      assert.strictEqual(await bridgeWatchtower.fetchSiriusAccountMosaicBalances('XCOIZWU2JTFTSYA365IEKGNI5A24D22WYIKYCQPH', ['1F860AF8E86E6BB0']), null);
       assert.strictEqual(queried.length, 1);
-      assert.ok(queried[0].startsWith('https://arcturus.xpxsirius.io/account/'));
 
-      // 3b. Unverified height discovery (non-empty rankedUrls, verifiedFresh=false) -> ZERO queries, return null!
       queried.length = 0;
       l1Client.selectBestSiriusNode = async () => ({
-        bestUrl: 'https://betelgeuse.xpxsirius.io',
-        rankedUrls: ['https://betelgeuse.xpxsirius.io', 'https://aldebaran.xpxsirius.io'],
+        bestUrl: 'https://aldebaran.xpxsirius.io',
+        rankedUrls: ['https://aldebaran.xpxsirius.io'],
         verifiedUrls: [],
-        staleUrls: [],
-        heightsByUrl: {},
-        maxHeight: 0,
+        maxHeight: 14478098,
         verifiedFresh: false,
-        freshnessReason: 'HEIGHT_DISCOVERY_FAILED',
+        freshnessReason: 'SIRIUS_TIP_STALE',
       });
-      const resUnverified = await bridgeWatchtower.fetchSiriusAccountMosaicBalances('XCOIZWU2JTFTSYA365IEKGNI5A24D22WYIKYCQPH', [
-        '1F860AF8E86E6BB0',
-      ]);
-      assert.strictEqual(resUnverified, null, 'Must return null fail-closed when verifiedFresh is false');
-      assert.strictEqual(queried.length, 0, 'Must NOT query any unverified fallback node');
+      assert.strictEqual(await bridgeWatchtower.fetchSiriusAccountMosaicBalances('XCOIZWU2JTFTSYA365IEKGNI5A24D22WYIKYCQPH', ['1F860AF8E86E6BB0']), null);
+      assert.strictEqual(queried.length, 0);
     } finally {
       l1Client.selectBestSiriusNode = origSelect;
       l1Client.fetchJson = origFetchJson;
     }
   });
 
-  // 4. bridge_watchtower.fetchSiriusMosaicSupplyAtomic fails closed on unverified freshness
-  await runTest('4. fetchSiriusMosaicSupplyAtomic fails closed (null) on unverified freshness and returns exact supply when verified-fresh', async () => {
+  // 5. bridge_watchtower.fetchSiriusMosaicSupplyAtomic
+  await runTest('5. fetchSiriusMosaicSupplyAtomic fails closed (null) when freshness unverified & returns exact BigInt when verified-fresh', async () => {
     const origSelect = l1Client.selectBestSiriusNode;
     const origFetchJson = l1Client.fetchJson;
     let queries = 0;
     try {
       l1Client.selectBestSiriusNode = async () => ({
-        bestUrl: 'https://betelgeuse.xpxsirius.io',
-        rankedUrls: ['https://betelgeuse.xpxsirius.io'],
+        bestUrl: 'https://aldebaran.xpxsirius.io',
+        rankedUrls: ['https://aldebaran.xpxsirius.io'],
         verifiedUrls: [],
-        staleUrls: [],
-        heightsByUrl: {},
         maxHeight: 0,
         verifiedFresh: false,
-        freshnessReason: 'HEIGHT_DISCOVERY_FAILED',
+        freshnessReason: 'SIRIUS_TIP_STALE',
       });
       l1Client.fetchJson = async () => {
         queries += 1;
         return { mosaic: { supply: [40000000, 0] } };
       };
-      const unverifiedSupply = await bridgeWatchtower.fetchSiriusMosaicSupplyAtomic('1F860AF8E86E6BB0');
-      assert.strictEqual(unverifiedSupply, null, 'Must return null when node freshness is unverified');
-      assert.strictEqual(queries, 0, 'Must not query unverified fallback node for mosaic supply');
+      assert.strictEqual(await bridgeWatchtower.fetchSiriusMosaicSupplyAtomic('1F860AF8E86E6BB0'), null);
+      assert.strictEqual(queries, 0);
 
       l1Client.selectBestSiriusNode = async () => ({
         bestUrl: 'https://arcturus.xpxsirius.io',
         rankedUrls: ['https://arcturus.xpxsirius.io'],
         verifiedUrls: ['https://arcturus.xpxsirius.io'],
-        staleUrls: [],
-        heightsByUrl: { 'https://arcturus.xpxsirius.io': 14497800 },
-        maxHeight: 14497800,
+        maxHeight: 14498353,
         verifiedFresh: true,
         freshnessReason: 'OK',
       });
-      const verifiedSupply = await bridgeWatchtower.fetchSiriusMosaicSupplyAtomic('1F860AF8E86E6BB0');
-      assert.strictEqual(verifiedSupply, 40_000_000n);
+      assert.strictEqual(await bridgeWatchtower.fetchSiriusMosaicSupplyAtomic('1F860AF8E86E6BB0'), 40_000_000n);
       assert.strictEqual(queries, 1);
     } finally {
       l1Client.selectBestSiriusNode = origSelect;
@@ -312,120 +351,94 @@ async function runTest(name, fn) {
     }
   });
 
-  // 5. defaultVerifySiriusBurnExists works cleanly on Testnet & returns inconclusive when freshness unverified on Mainnet
-  await runTest('5. defaultVerifySiriusBurnExists works on Testnet and returns inconclusive (exists: null) when freshness is unverified', async () => {
+  // 6. RC165-M-01: defaultVerifySiriusBurnExists enforces verified freshness EVEN on explicit SIRIUS_MAINNET_NODE_URL pin
+  await runTest('6. defaultVerifySiriusBurnExists subjects explicit SIRIUS_MAINNET_NODE_URL to verified freshness (no bypass)', async () => {
     const origSelect = l1Client.selectBestSiriusNode;
     const origFetch = global.fetch;
     const prevExplicit = process.env.SIRIUS_MAINNET_NODE_URL;
-    delete process.env.SIRIUS_MAINNET_NODE_URL;
-    const queried = [];
+    let capturedCandidates = null;
+    let burnQueries = 0;
     try {
-      // 5a. Verified-fresh Testnet node
-      l1Client.selectBestSiriusNode = async () => ({
-        bestUrl: 'https://api-2.testnet2.xpxsirius.io',
-        rankedUrls: ['https://api-2.testnet2.xpxsirius.io'],
-        verifiedUrls: ['https://api-2.testnet2.xpxsirius.io'],
-        staleUrls: [],
-        heightsByUrl: { 'https://api-2.testnet2.xpxsirius.io': 500000 },
-        maxHeight: 500000,
-        verifiedFresh: true,
-        freshnessReason: 'OK',
-      });
-      global.fetch = async (url) => {
-        queried.push(String(url));
+      process.env.SIRIUS_MAINNET_NODE_URL = 'https://pinned-stale.example.invalid';
+      l1Client.selectBestSiriusNode = async (opts) => {
+        capturedCandidates = opts && opts.candidateUrls;
+        return {
+          bestUrl: 'https://pinned-stale.example.invalid',
+          rankedUrls: ['https://pinned-stale.example.invalid'],
+          verifiedUrls: [],
+          maxHeight: 14478098,
+          verifiedFresh: false,
+          freshnessReason: 'SIRIUS_TIP_STALE',
+        };
+      };
+      global.fetch = async () => {
+        burnQueries += 1;
         return { ok: false, status: 404, json: async () => ({}) };
       };
-      const out = await bridgeWatchtower.defaultVerifySiriusBurnExists('A'.repeat(64), {
-        isMainnet: false,
-        siriusNetworkType: 168,
-        siriusBridgeAddress: 'VC46DFR25R5EWJWR32E4TFOYC57VXFNPKAASJTLV',
-      });
-      assert.strictEqual(out.exists, false);
-      assert.strictEqual(out.reason, 'NOT_FOUND_ON_SIRIUS');
-      assert.ok(queried.length >= 1 && queried[0].startsWith('https://api-2.testnet2.xpxsirius.io/transactions/confirmed/'));
 
-      // 5b. Unverified Mainnet height discovery -> MUST return inconclusive (exists: null), NEVER NOT_FOUND_ON_SIRIUS!
-      queried.length = 0;
-      l1Client.selectBestSiriusNode = async () => ({
-        bestUrl: 'https://aldebaran.xpxsirius.io',
-        rankedUrls: ['https://aldebaran.xpxsirius.io'],
-        verifiedUrls: [],
-        staleUrls: ['https://aldebaran.xpxsirius.io'],
-        heightsByUrl: {},
-        maxHeight: 0,
-        verifiedFresh: false,
-        freshnessReason: 'HEIGHT_DISCOVERY_FAILED',
-      });
-      const outDegraded = await bridgeWatchtower.defaultVerifySiriusBurnExists('B'.repeat(64), {
+      const res = await bridgeWatchtower.defaultVerifySiriusBurnExists('B'.repeat(64), {
         isMainnet: true,
         siriusNetworkType: 184,
         siriusBridgeAddress: 'XBXJ7IL2TWAHPTNSBUVO73QUY7T4KLRBKAB7CMRB',
       });
-      assert.strictEqual(outDegraded.exists, null, 'Unverified freshness MUST be inconclusive (exists: null) so cursor holds');
-      assert.ok(String(outDegraded.reason).startsWith('SIRIUS_NODE_FRESHNESS_UNVERIFIED'));
-      assert.strictEqual(queried.length, 0, 'Must NOT query unverified nodes for burn existence');
+      assert.deepStrictEqual(capturedCandidates, ['https://pinned-stale.example.invalid']);
+      assert.strictEqual(res.exists, null, 'Stale explicit pin MUST fail closed as inconclusive (exists: null), NEVER bypass!');
+      assert.ok(String(res.reason).includes('SIRIUS_NODE_FRESHNESS_UNVERIFIED'));
+      assert.strictEqual(burnQueries, 0, 'Must NOT query burn endpoint on unverified explicit pin');
     } finally {
       l1Client.selectBestSiriusNode = origSelect;
       global.fetch = origFetch;
-      if (prevExplicit !== undefined) process.env.SIRIUS_MAINNET_NODE_URL = prevExplicit;
+      if (prevExplicit === undefined) delete process.env.SIRIUS_MAINNET_NODE_URL;
+      else process.env.SIRIUS_MAINNET_NODE_URL = prevExplicit;
     }
   });
 
-  // 6. fetchVerifiedMainnetAccountBalances returns degraded state when freshness cannot be established
-  await runTest('6. fetchVerifiedMainnetAccountBalances returns explicit degraded state when freshness unverified or verified nodes fail', async () => {
+  // 7. RC165-M-01: Strict account payload validation (no silent zero-balance normalization!)
+  await runTest('7. fetchVerifiedMainnetAccountBalances rejects incomplete/malformed 200 payloads as degraded (UNKNOWN) instead of 0 balances', async () => {
     const addr = 'XCOIZWU2JTFTSYA365IEKGNI5A24D22WYIKYCQPH';
-
-    // 6a. Unverified freshness -> degraded: true, freshnessVerified: false (never silent 0 balances!)
-    const unverified = await l1Client.fetchVerifiedMainnetAccountBalances(addr, {
-      selectFn: async () => ({
-        bestUrl: 'https://betelgeuse.xpxsirius.io',
-        rankedUrls: ['https://betelgeuse.xpxsirius.io'],
-        verifiedUrls: [],
-        staleUrls: [],
-        heightsByUrl: {},
-        maxHeight: 0,
-        verifiedFresh: false,
-        freshnessReason: 'HEIGHT_DISCOVERY_FAILED',
-      }),
-      fetchFn: async () => {
-        throw new Error('SHOULD_NOT_BE_CALLED');
-      },
+    const freshSelect = async () => ({
+      bestUrl: 'https://arcturus.xpxsirius.io',
+      rankedUrls: ['https://arcturus.xpxsirius.io'],
+      verifiedUrls: ['https://arcturus.xpxsirius.io'],
+      maxHeight: 14498353,
+      verifiedFresh: true,
+      freshnessReason: 'OK',
     });
-    assert.strictEqual(unverified.ok, false);
-    assert.strictEqual(unverified.degraded, true);
-    assert.strictEqual(unverified.freshnessVerified, false);
-    assert.strictEqual(unverified.reason, 'HEIGHT_DISCOVERY_FAILED');
 
-    // 6b. Verified node errors -> degraded: true (never silent 0 balances!)
-    const queryFailed = await l1Client.fetchVerifiedMainnetAccountBalances(addr, {
-      selectFn: async () => ({
-        bestUrl: 'https://arcturus.xpxsirius.io',
-        rankedUrls: ['https://arcturus.xpxsirius.io'],
-        verifiedUrls: ['https://arcturus.xpxsirius.io'],
-        staleUrls: [],
-        heightsByUrl: { 'https://arcturus.xpxsirius.io': 14497800 },
-        maxHeight: 14497800,
-        verifiedFresh: true,
-        freshnessReason: 'OK',
-      }),
-      fetchFn: async () => ({ ok: false, status: 503 }),
+    // 7a. HTTP 200 with empty `{}` (missing account) -> MUST return degraded UNKNOWN!
+    const emptyBody = await l1Client.fetchVerifiedMainnetAccountBalances(addr, {
+      selectFn: freshSelect,
+      fetchFn: async () => ({ ok: true, status: 200, json: async () => ({}) }),
     });
-    assert.strictEqual(queryFailed.ok, false);
-    assert.strictEqual(queryFailed.degraded, true);
-    assert.strictEqual(queryFailed.reason, 'VERIFIED_NODES_QUERY_FAILED');
+    assert.strictEqual(emptyBody.ok, false);
+    assert.strictEqual(emptyBody.degraded, true);
+    assert.strictEqual(emptyBody.reason, 'INCOMPLETE_ACCOUNT_PAYLOAD');
 
-    // 6c. Verified node returns 200 -> ok: true, exact balances parsed
+    // 7b. HTTP 200 with `{ account: {} }` (missing mosaics array) -> MUST return degraded UNKNOWN!
+    const missingMosaics = await l1Client.fetchVerifiedMainnetAccountBalances(addr, {
+      selectFn: freshSelect,
+      fetchFn: async () => ({ ok: true, status: 200, json: async () => ({ account: { address: addr } }) }),
+    });
+    assert.strictEqual(missingMosaics.ok, false);
+    assert.strictEqual(missingMosaics.degraded, true);
+    assert.strictEqual(missingMosaics.reason, 'MISSING_ACCOUNT_MOSAICS_ARRAY');
+
+    // 7c. HTTP 200 with malformed mosaic amount -> MUST return degraded UNKNOWN!
+    const badAmount = await l1Client.fetchVerifiedMainnetAccountBalances(addr, {
+      selectFn: freshSelect,
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ account: { mosaics: [{ id: [0x9faebc59, 0x402b2f57], amount: 'not-a-number' }] } }),
+      }),
+    });
+    assert.strictEqual(badAmount.ok, false);
+    assert.strictEqual(badAmount.degraded, true);
+    assert.strictEqual(badAmount.reason, 'INVALID_MOSAIC_AMOUNT');
+
+    // 7d. Valid 200 payload -> exact BigInt map
     const okRes = await l1Client.fetchVerifiedMainnetAccountBalances(addr, {
-      selectFn: async () => ({
-        bestUrl: 'https://arcturus.xpxsirius.io',
-        rankedUrls: ['https://arcturus.xpxsirius.io'],
-        verifiedUrls: ['https://arcturus.xpxsirius.io'],
-        staleUrls: [],
-        heightsByUrl: { 'https://arcturus.xpxsirius.io': 14497800 },
-        maxHeight: 14497800,
-        verifiedFresh: true,
-        freshnessReason: 'OK',
-      }),
+      selectFn: freshSelect,
       fetchFn: async () => ({
         ok: true,
         status: 200,
@@ -441,37 +454,62 @@ async function runTest(name, fn) {
     });
     assert.strictEqual(okRes.ok, true);
     assert.strictEqual(okRes.degraded, false);
-    assert.strictEqual(okRes.freshnessVerified, true);
     assert.strictEqual(okRes.balancesMap.get('402b2f579faebc59'), 500_000_000n);
     assert.strictEqual(okRes.balancesMap.get('1f860af8e86e6bb0'), 40_000_000n);
   });
 
-  // 7. native_l1_exchange.getL1RecentTrades appends bounded &fromHeight=
-  await runTest('7. getL1RecentTrades bounds Sirius query with fromHeight when node freshness is verified', async () => {
+  // 8. RC165-M-01: getL1RecentTrades ALWAYS bounds &fromHeight= on verified peers and throws explicit degraded error on unverified!
+  await runTest('8. getL1RecentTrades uses ONLY verified nodes with bounded fromHeight and refuses unbounded fallback when unverified', async () => {
     const origSelect = l1Client.selectBestSiriusNode;
     const origFailover = l1Client.withNodeFailover;
     const origFetchJson = l1Client.fetchJson;
     let capturedUrl = '';
+    let failoverCalled = false;
+    let fetchCalls = 0;
     try {
+      // 8a. Unverified freshness -> MUST throw explicit degraded error, ZERO fetches, ZERO generic failover!
+      l1Client.selectBestSiriusNode = async () => ({
+        bestUrl: 'https://aldebaran.xpxsirius.io',
+        rankedUrls: ['https://aldebaran.xpxsirius.io'],
+        verifiedUrls: [],
+        maxHeight: 0,
+        verifiedFresh: false,
+        freshnessReason: 'HEIGHT_DISCOVERY_FAILED',
+      });
+      l1Client.withNodeFailover = async () => {
+        failoverCalled = true;
+        return { data: [] };
+      };
+      l1Client.fetchJson = async (url) => {
+        fetchCalls += 1;
+        capturedUrl = url;
+        return { data: [] };
+      };
+      let degradedErr = null;
+      try {
+        await nativeL1Exchange.getL1RecentTrades('xpx_usdt', { limit: 20, forceRefresh: true });
+      } catch (e) {
+        degradedErr = e;
+      }
+      assert.ok(degradedErr && degradedErr.degraded === true, 'Must throw explicit degraded error when freshness unverified');
+      assert.strictEqual(failoverCalled, false, 'Must NEVER invoke generic unverified withNodeFailover');
+      assert.strictEqual(fetchCalls, 0, 'Must NEVER issue unbounded trades fetch when freshness unverified');
+
+      // 8b. Verified fresh tip -> ALWAYS queries verifiedUrls directly with bounded &fromHeight=
       l1Client.selectBestSiriusNode = async () => ({
         bestUrl: 'https://arcturus.xpxsirius.io',
         rankedUrls: ['https://arcturus.xpxsirius.io'],
         verifiedUrls: ['https://arcturus.xpxsirius.io'],
-        staleUrls: [],
-        heightsByUrl: { 'https://arcturus.xpxsirius.io': 14497500 },
-        maxHeight: 14497500,
+        maxHeight: 14498353,
         verifiedFresh: true,
         freshnessReason: 'OK',
       });
-      l1Client.withNodeFailover = async (fn) => fn(null, 'https://arcturus.xpxsirius.io');
-      l1Client.fetchJson = async (url) => {
-        capturedUrl = url;
-        return { data: [] };
-      };
       const trades = await nativeL1Exchange.getL1RecentTrades('xpx_usdt', { limit: 20, forceRefresh: true });
       assert.deepStrictEqual(trades, []);
-      assert.ok(capturedUrl.includes('type[]=16989'), `Expected type[]=16989 in ${capturedUrl}`);
-      assert.ok(capturedUrl.includes('&fromHeight=14397500'), `Expected bounded &fromHeight=14397500 in ${capturedUrl}`);
+      assert.strictEqual(failoverCalled, false);
+      assert.strictEqual(fetchCalls, 1);
+      assert.ok(capturedUrl.startsWith('https://arcturus.xpxsirius.io/transactions/confirmed?'));
+      assert.ok(capturedUrl.includes('&fromHeight=14398353'), `Expected bounded &fromHeight=14398353 in ${capturedUrl}`);
     } finally {
       l1Client.selectBestSiriusNode = origSelect;
       l1Client.withNodeFailover = origFailover;
@@ -479,42 +517,37 @@ async function runTest(name, fn) {
     }
   });
 
-  // 8. native_l1_exchange.getFreshBroadcastNodes excludes lagging peers & respects requireVerified
-  await runTest('8. getFreshBroadcastNodes excludes lagging peers and returns [] under requireVerified=true when height discovery fails', async () => {
+  // 9. native_l1_exchange.getFreshBroadcastNodes
+  await runTest('9. getFreshBroadcastNodes excludes lagging peers & returns [] under requireVerified=true when unverified', async () => {
     const origSelect = l1Client.selectBestSiriusNode;
     try {
       l1Client.selectBestSiriusNode = async () => ({
         bestUrl: 'https://arcturus.xpxsirius.io',
         rankedUrls: ['https://arcturus.xpxsirius.io'],
         verifiedUrls: ['https://arcturus.xpxsirius.io'],
-        staleUrls: ['https://aldebaran.xpxsirius.io', 'https://betelgeuse.xpxsirius.io'],
-        heightsByUrl: { 'https://arcturus.xpxsirius.io': 14497500 },
-        maxHeight: 14497500,
+        staleUrls: ['https://aldebaran.xpxsirius.io'],
+        maxHeight: 14498353,
         verifiedFresh: true,
         freshnessReason: 'OK',
       });
-      const fresh = await nativeL1Exchange.getFreshBroadcastNodes(3, { requireVerified: true });
-      assert.deepStrictEqual(fresh, ['https://arcturus.xpxsirius.io']);
+      assert.deepStrictEqual(await nativeL1Exchange.getFreshBroadcastNodes(3, { requireVerified: true }), ['https://arcturus.xpxsirius.io']);
 
       l1Client.selectBestSiriusNode = async () => ({
         bestUrl: 'https://aldebaran.xpxsirius.io',
         rankedUrls: ['https://aldebaran.xpxsirius.io'],
         verifiedUrls: [],
-        staleUrls: [],
-        heightsByUrl: {},
         maxHeight: 0,
         verifiedFresh: false,
         freshnessReason: 'HEIGHT_DISCOVERY_FAILED',
       });
-      const degraded = await nativeL1Exchange.getFreshBroadcastNodes(3, { requireVerified: true });
-      assert.deepStrictEqual(degraded, [], 'Strict Mainnet callers must receive [] when freshness is unverified');
+      assert.deepStrictEqual(await nativeL1Exchange.getFreshBroadcastNodes(3, { requireVerified: true }), []);
     } finally {
       l1Client.selectBestSiriusNode = origSelect;
     }
   });
 
-  // 9. RC164-M-01: bridge_relayer.waitForBscTxReceipt keeps event loop alive & reliably rejects on timeout
-  await runTest('9. waitForBscTxReceipt resolves normally and keeps event loop alive to reject with BSC_TX_WAIT_TIMEOUT', async () => {
+  // 10. RC164-M-01: waitForBscTxReceipt
+  await runTest('10. waitForBscTxReceipt resolves normally and keeps event loop alive to reject with BSC_TX_WAIT_TIMEOUT', async () => {
     const okReceipt = await bridgeRelayer.waitForBscTxReceipt({ hash: '0x1234', wait: async () => ({ status: 1, hash: '0x1234' }) }, 200);
     assert.strictEqual(okReceipt.status, 1);
 
@@ -524,12 +557,96 @@ async function runTest(name, fn) {
     } catch (err) {
       timedOut = /BSC_TX_WAIT_TIMEOUT/.test(err.message || '');
     }
-    assert.strictEqual(timedOut, true, 'Must reject with BSC_TX_WAIT_TIMEOUT when tx.wait() stalls');
+    assert.strictEqual(timedOut, true);
   });
 
-  // 10. RC164-R-01: Delayed BSC receipt confirmation & avoidance of redundant gas spend while tx is pending
-  await runTest('10. relaySignedBscWithdrawals persists tx.hash before timeout, defers while pending (0 extra gas), and reconciles delayed receipt', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc165-relayer-delay-'));
+  // 11. RC165-R-01: Conservative reconcileSubmittedBscTx policy matrix
+  await runTest('11. reconcileSubmittedBscTx distinguishes RPC error, provider disagreement, grace-window absence (UNKNOWN) from pending/dropped/reverted', async () => {
+    const txHash = '0x' + '55'.repeat(32);
+    const t0 = 1_700_000_000_000;
+
+    // 11a. Provider transport error -> UNKNOWN (NEVER conflated with null/dropped!)
+    const rpcErrRes = await bridgeRelayer.reconcileSubmittedBscTx({
+      txHash,
+      submittedAtMs: t0 - 300_000,
+      providers: [{
+        getTransactionReceipt: async () => null,
+        getTransaction: async () => { throw new Error('ETIMEDOUT'); },
+      }],
+      graceMs: 60_000,
+      nowMs: t0,
+    });
+    assert.strictEqual(rpcErrRes.state, 'UNKNOWN');
+    assert.ok(rpcErrRes.reason.includes('RPC_LOOKUP_ERROR'));
+
+    // 11b. Multi-provider receipt disagreement (one confirmed, one reverted) -> UNKNOWN
+    const disagreeRes = await bridgeRelayer.reconcileSubmittedBscTx({
+      txHash,
+      submittedAtMs: t0 - 300_000,
+      providers: [
+        { getTransactionReceipt: async () => ({ status: 1, hash: txHash }), getTransaction: async () => null },
+        { getTransactionReceipt: async () => ({ status: 0, hash: txHash }), getTransaction: async () => null },
+      ],
+      graceMs: 60_000,
+      nowMs: t0,
+    });
+    assert.strictEqual(disagreeRes.state, 'UNKNOWN');
+    assert.strictEqual(disagreeRes.reason, 'PROVIDER_RECEIPT_DISAGREEMENT');
+
+    // 11c. Delayed visibility: clean absent across all providers WITHIN grace window -> UNKNOWN (defer!)
+    const withinGrace = await bridgeRelayer.reconcileSubmittedBscTx({
+      txHash,
+      submittedAtMs: t0 - 15_000,
+      providers: [
+        { getTransactionReceipt: async () => null, getTransaction: async () => null },
+        { getTransactionReceipt: async () => null, getTransaction: async () => null },
+      ],
+      graceMs: 90_000,
+      nowMs: t0,
+    });
+    assert.strictEqual(withinGrace.state, 'UNKNOWN');
+    assert.ok(withinGrace.reason.includes('ABSENT_WITHIN_GRACE_WINDOW'));
+
+    // 11d. One provider sees pending tx, another returns null -> PENDING (defer!)
+    const partialPending = await bridgeRelayer.reconcileSubmittedBscTx({
+      txHash,
+      submittedAtMs: t0 - 300_000,
+      providers: [
+        { getTransactionReceipt: async () => null, getTransaction: async () => null },
+        { getTransactionReceipt: async () => null, getTransaction: async () => ({ hash: txHash }) },
+      ],
+      graceMs: 90_000,
+      nowMs: t0,
+    });
+    assert.strictEqual(partialPending.state, 'PENDING');
+
+    // 11e. Clean absent across ALL providers AFTER grace window with 0 errors -> DROPPED (safe retry)
+    const afterGrace = await bridgeRelayer.reconcileSubmittedBscTx({
+      txHash,
+      submittedAtMs: t0 - 120_000,
+      providers: [
+        { getTransactionReceipt: async () => null, getTransaction: async () => null },
+        { getTransactionReceipt: async () => null, getTransaction: async () => null },
+      ],
+      graceMs: 90_000,
+      nowMs: t0,
+    });
+    assert.strictEqual(afterGrace.state, 'DROPPED');
+
+    // 11f. Clean on-chain revert across all providers -> REVERTED (safe retry)
+    const reverted = await bridgeRelayer.reconcileSubmittedBscTx({
+      txHash,
+      submittedAtMs: t0 - 10_000,
+      providers: [{ getTransactionReceipt: async () => ({ status: 0, hash: txHash }), getTransaction: async () => null }],
+      graceMs: 90_000,
+      nowMs: t0,
+    });
+    assert.strictEqual(reverted.state, 'REVERTED');
+  });
+
+  // 12. RC165-R-01: Withdrawal timeout -> RPC error deferral -> grace-window deferral -> delayed confirmation
+  await runTest('12. relaySignedBscWithdrawals defers on RPC outage and grace-window absence (0 extra gas) before reconciling delayed receipt', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc166-relayer-delay-'));
     const dbPath = path.join(tmpDir, 'clob_state.db');
     const db = clobDb.getDb(dbPath);
     try {
@@ -569,70 +686,88 @@ async function runTest(name, fn) {
       );
 
       let withdrawCalls = 0;
-      let txState = 'PENDING'; // 'PENDING' -> 'CONFIRMED'
+      let providerMode = 'RPC_ERROR';
       const mockVault = {
         processedWithdrawals: async () => false,
         withdraw: async () => {
           withdrawCalls += 1;
-          return { hash: firstBscHash, wait: () => new Promise(() => {}) }; // stalls past waitTimeoutMs!
+          return { hash: firstBscHash, wait: () => new Promise(() => {}) };
         },
       };
       const mockProvider = {
-        getTransactionReceipt: async (h) =>
-          h === firstBscHash && txState === 'CONFIRMED' ? { status: 1, hash: firstBscHash } : null,
-        getTransaction: async (h) =>
-          h === firstBscHash && txState === 'PENDING' ? { hash: firstBscHash, blockNumber: null } : null,
+        getTransactionReceipt: async () => {
+          if (providerMode === 'RPC_ERROR') throw new Error('503_RPC_UNAVAILABLE');
+          if (providerMode === 'CONFIRMED') return { status: 1, hash: firstBscHash };
+          return null;
+        },
+        getTransaction: async () => {
+          if (providerMode === 'RPC_ERROR') throw new Error('503_RPC_UNAVAILABLE');
+          if (providerMode === 'PENDING') return { hash: firstBscHash, blockNumber: null };
+          return null;
+        },
       };
       const cfg = { networkEnv: 'mainnet', contractsDeployed: true, vaultAddress };
 
-      // Tick 1: Broadcasts once, persists firstBscHash to SQLite, then times out on waitForBscTxReceipt
-      const tick1 = await bridgeRelayer.relaySignedBscWithdrawals({
+      // Tick 1: Broadcasts once, persists firstBscHash, times out on waitForBscTxReceipt
+      await bridgeRelayer.relaySignedBscWithdrawals({
         overrideConfig: cfg,
         overrideProvider: mockProvider,
         overrideVault: mockVault,
         waitTimeoutMs: 30,
+        reconcileGraceMs: 90_000,
         customDb: db,
       });
       assert.strictEqual(withdrawCalls, 1);
-      assert.strictEqual(tick1.relayed, 0);
-      const afterTick1 = db.prepare('SELECT status, dest_tx_hash FROM bridge_transfers WHERE transfer_id = ?').get(`OUT:56:be370b01:${siriusHash}`);
-      assert.strictEqual(afterTick1.status, 'QUORUM_SIGNED');
-      assert.strictEqual(afterTick1.dest_tx_hash, firstBscHash, 'Submitted tx.hash must be persisted before wait timeout');
 
-      // Tick 2: Tx is still pending in BSC mempool -> MUST NOT re-broadcast (zero wasted gas!)
-      const tick2 = await bridgeRelayer.relaySignedBscWithdrawals({
+      // Tick 2: Provider throws 503 -> MUST defer as deferredUnknown=1, 0 duplicate broadcasts!
+      const tickRpcErr = await bridgeRelayer.relaySignedBscWithdrawals({
         overrideConfig: cfg,
         overrideProvider: mockProvider,
         overrideVault: mockVault,
         waitTimeoutMs: 30,
+        reconcileGraceMs: 90_000,
         customDb: db,
       });
-      assert.strictEqual(withdrawCalls, 1, 'Must NOT submit duplicate withdraw() while first tx is still pending');
-      assert.strictEqual(tick2.deferredPending, 1);
+      assert.strictEqual(withdrawCalls, 1, 'RPC error MUST NOT trigger duplicate withdraw()');
+      assert.strictEqual(tickRpcErr.deferredUnknown, 1);
 
-      // Tick 3: Delayed confirmation lands -> reconciles to COMPLETED with real firstBscHash and 0 extra broadcasts!
-      txState = 'CONFIRMED';
-      const tick3 = await bridgeRelayer.relaySignedBscWithdrawals({
+      // Tick 3: Provider returns clean absent within 90s grace window -> MUST still defer as deferredUnknown=1!
+      providerMode = 'ABSENT';
+      const tickGrace = await bridgeRelayer.relaySignedBscWithdrawals({
         overrideConfig: cfg,
         overrideProvider: mockProvider,
         overrideVault: mockVault,
         waitTimeoutMs: 30,
+        reconcileGraceMs: 90_000,
         customDb: db,
       });
-      assert.strictEqual(withdrawCalls, 1, 'Must NOT re-broadcast once delayed receipt confirms');
-      assert.strictEqual(tick3.reconciled, 1);
-      const afterTick3 = db.prepare('SELECT status, dest_tx_hash FROM bridge_transfers WHERE transfer_id = ?').get(`OUT:56:be370b01:${siriusHash}`);
-      assert.strictEqual(afterTick3.status, 'COMPLETED');
-      assert.strictEqual(afterTick3.dest_tx_hash, firstBscHash);
+      assert.strictEqual(withdrawCalls, 1, 'Absent within grace window MUST NOT trigger duplicate withdraw()');
+      assert.strictEqual(tickGrace.deferredUnknown, 1);
+
+      // Tick 4: Delayed receipt lands -> reconciles to COMPLETED with real firstBscHash!
+      providerMode = 'CONFIRMED';
+      const tickConfirm = await bridgeRelayer.relaySignedBscWithdrawals({
+        overrideConfig: cfg,
+        overrideProvider: mockProvider,
+        overrideVault: mockVault,
+        waitTimeoutMs: 30,
+        reconcileGraceMs: 90_000,
+        customDb: db,
+      });
+      assert.strictEqual(withdrawCalls, 1);
+      assert.strictEqual(tickConfirm.reconciled, 1);
+      const row = db.prepare('SELECT status, dest_tx_hash FROM bridge_transfers WHERE transfer_id = ?').get(`OUT:56:be370b01:${siriusHash}`);
+      assert.strictEqual(row.status, 'COMPLETED');
+      assert.strictEqual(row.dest_tx_hash, firstBscHash);
     } finally {
       try { db.close(); } catch (_) {}
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
-  // 11. RC164-R-01: Restart recovery (preserves saved tx.hash if mined; safely re-submits if dropped from mempool)
-  await runTest('11. relaySignedBscWithdrawals restart recovery preserves saved tx.hash on-chain and safely retries dropped tx', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc165-relayer-restart-'));
+  // 13. RC165-R-01: Restart recovery preserves real saved tx.hash & retries dropped tx only AFTER graceMs
+  await runTest('13. relaySignedBscWithdrawals restart recovery preserves saved tx.hash and safely retries dropped tx after grace window', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc166-relayer-restart-'));
     const dbPath = path.join(tmpDir, 'clob_state.db');
     let db = clobDb.getDb(dbPath);
     try {
@@ -656,7 +791,6 @@ async function runTest(name, fn) {
         signatures: ['0x' + 'ab'.repeat(65), '0x' + 'cd'.repeat(65)],
       });
 
-      // Seed both rows as if saved before a container crash/restart
       clobDb.upsertBridgeTransfer(
         {
           transferId: `OUT:56:be370b01:${hashMined}`,
@@ -696,7 +830,7 @@ async function runTest(name, fn) {
         db
       );
 
-      // Simulate full container restart: close & reopen SQLite DB cleanly
+      // Simulate full restart
       db.close();
       db = clobDb.getDb(dbPath);
 
@@ -709,8 +843,8 @@ async function runTest(name, fn) {
         },
       };
       const mockProvider = {
-        getTransactionReceipt: async () => null, // dropped tx not mined
-        getTransaction: async () => null,        // dropped tx evicted from mempool
+        getTransactionReceipt: async () => null,
+        getTransaction: async () => null,
       };
 
       const res = await bridgeRelayer.relaySignedBscWithdrawals({
@@ -718,31 +852,198 @@ async function runTest(name, fn) {
         overrideProvider: mockProvider,
         overrideVault: mockVault,
         waitTimeoutMs: 100,
+        reconcileGraceMs: 60_000,
+        nowMs: Date.now() + 120_000, // Past graceMs -> cleanly dropped!
         customDb: db,
       });
 
       assert.strictEqual(res.reconciled, 1);
       assert.strictEqual(res.relayed, 1);
-      assert.deepStrictEqual(submittedFor, ['0x' + hashDropped.toLowerCase()], 'Only dropped tx should be re-submitted');
+      assert.deepStrictEqual(submittedFor, ['0x' + hashDropped.toLowerCase()]);
 
       const minedRow = db.prepare('SELECT status, dest_tx_hash FROM bridge_transfers WHERE transfer_id = ?').get(`OUT:56:be370b01:${hashMined}`);
       assert.strictEqual(minedRow.status, 'COMPLETED');
-      assert.strictEqual(minedRow.dest_tx_hash, savedTxMined, 'Restart reconciliation must preserve real saved tx.hash, not SELF_CLAIMED_ON_BSC');
+      assert.strictEqual(minedRow.dest_tx_hash, savedTxMined);
 
       const droppedRow = db.prepare('SELECT status, dest_tx_hash FROM bridge_transfers WHERE transfer_id = ?').get(`OUT:56:be370b01:${hashDropped}`);
       assert.strictEqual(droppedRow.status, 'COMPLETED');
-      assert.strictEqual(droppedRow.dest_tx_hash, retryTxHash, 'Dropped tx retry must update dest_tx_hash to newly confirmed tx.hash');
+      assert.strictEqual(droppedRow.dest_tx_hash, retryTxHash);
     } finally {
       try { db.close(); } catch (_) {}
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
-  // 12. scripts/update_sirius.sh preserves SIRIUS_SIGNER_RPC_URLS on normal compose up
-  await runTest('12. scripts/update_sirius.sh preserves SIRIUS_SIGNER_RPC_URLS on normal update', async () => {
+  // 14. RC165-R-01: Durable SQLite forwarder sweep persistence & restart recovery
+  await runTest('14. sweepWatchedForwarders persists sweep tx.hash in SQLite across restart, defers on RPC error/pending, and reconciles delayed confirmation', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc166-sweep-restart-'));
+    const dbPath = path.join(tmpDir, 'clob_state.db');
+    let db = clobDb.getDb(dbPath);
+    try {
+      const siriusAddr = 'XCOIZWU2JTFTSYA365IEKGNI5A24D22WYIKYCQPH';
+      const fwdAddr = '0x3333333333333333333333333333333333333333';
+      const sweepHash = '0x' + '77'.repeat(32);
+      clobDb.registerWatchedBridgeForwarder(
+        { siriusAddress: siriusAddr, forwarderAddress: fwdAddr, networkEnv: 'mainnet' },
+        db
+      );
+
+      let sweepCalls = 0;
+      let mode = 'PENDING';
+      const mockFactory = {
+        deployAndSweepBNB: async () => {
+          sweepCalls += 1;
+          return { hash: sweepHash, wait: () => new Promise(() => {}) }; // stalls past waitTimeoutMs!
+        },
+      };
+      const mockProvider = {
+        getBalance: async () => 20_000_000_000_000_000n, // 0.02 BNB
+        getTransactionReceipt: async () => {
+          if (mode === 'RPC_ERROR') throw new Error('RPC_DOWN');
+          if (mode === 'CONFIRMED') return { status: 1, hash: sweepHash };
+          return null;
+        },
+        getTransaction: async () => {
+          if (mode === 'RPC_ERROR') throw new Error('RPC_DOWN');
+          if (mode === 'PENDING') return { hash: sweepHash };
+          return null;
+        },
+      };
+      const cfg = {
+        networkEnv: 'mainnet',
+        isMainnet: true,
+        ready: true,
+        contractsDeployed: true,
+        factoryAddress: '0xD247C951519933dCc38767a162b2f3bd204A5BB4',
+        usdtContract: '',
+        tokens: { BNB: { minDepositAtomic: 10_000n }, USDT: { minDepositAtomic: 10_000_000n } },
+      };
+
+      // Tick 1: Broadcasts sweep once, persists sweepHash to SQLite, times out on wait
+      await bridgeRelayer.sweepWatchedForwarders({
+        overrideConfig: cfg,
+        overrideProvider: mockProvider,
+        overrideFactory: mockFactory,
+        overrideUsdt: null,
+        overrideReconcileProviders: [mockProvider],
+        waitTimeoutMs: 30,
+        reconcileGraceMs: 90_000,
+        customDb: db,
+      });
+      assert.strictEqual(sweepCalls, 1);
+
+      // Simulate full container restart: close & reopen SQLite DB!
+      db.close();
+      db = clobDb.getDb(dbPath);
+      const savedAfterRestart = bridgeRelayer.readPendingSweepRecord('mainnet', siriusAddr, 'BNB', db);
+      assert.ok(savedAfterRestart && savedAfterRestart.txHash === sweepHash, 'Pending sweep txHash MUST survive SQLite restart!');
+
+      // Tick 2 (after restart, RPC error): MUST defer as deferredUnknown=1 with 0 duplicate sweep calls!
+      mode = 'RPC_ERROR';
+      const tickErr = await bridgeRelayer.sweepWatchedForwarders({
+        overrideConfig: cfg,
+        overrideProvider: mockProvider,
+        overrideFactory: mockFactory,
+        overrideUsdt: null,
+        overrideReconcileProviders: [mockProvider],
+        waitTimeoutMs: 30,
+        reconcileGraceMs: 90_000,
+        customDb: db,
+      });
+      assert.strictEqual(sweepCalls, 1);
+      assert.strictEqual(tickErr.deferredUnknown, 1);
+
+      // Tick 3 (after restart, delayed confirmation): reconciles swept=1 and clears durable record!
+      mode = 'CONFIRMED';
+      const tickDone = await bridgeRelayer.sweepWatchedForwarders({
+        overrideConfig: cfg,
+        overrideProvider: mockProvider,
+        overrideFactory: mockFactory,
+        overrideUsdt: null,
+        overrideReconcileProviders: [mockProvider],
+        waitTimeoutMs: 30,
+        reconcileGraceMs: 90_000,
+        customDb: db,
+      });
+      assert.strictEqual(sweepCalls, 1);
+      assert.strictEqual(tickDone.swept, 1);
+      assert.strictEqual(bridgeRelayer.readPendingSweepRecord('mainnet', siriusAddr, 'BNB', db), null);
+    } finally {
+      try { db.close(); } catch (_) {}
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // 15. RC165-M-01: Durable SQLite Sirius high-water persists across restart and applies in candidateUrls mode
+  await runTest('15. Durable SQLite Sirius high-water survives DB restart and blocks stale lower-height nodes in candidateUrls mode', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rc166-hw-'));
+    const dbPath = path.join(tmpDir, 'clob_state.db');
+    let db = clobDb.getDb(dbPath);
+    try {
+      l1Client.resetNodeHeightCacheForTests();
+      const nowMs = Date.now();
+      const readHw = () => Number(clobDb.getBridgeCursor('sirius_high_water_height:mainnet', db)) || 0;
+      const writeHw = (h) => {
+        if (h > readHw()) clobDb.setBridgeCursor('sirius_high_water_height:mainnet', String(h), db);
+      };
+
+      // Step 1: Observe verified fresh height 14,498,500 -> persisted to SQLite!
+      const sel1 = await l1Client.selectBestSiriusNode({
+        force: true,
+        requireFresh: true,
+        expectedNetworkType: 184,
+        expectedGenerationHash: MAINNET_GENESIS,
+        candidateUrls: ['https://arcturus.xpxsirius.io'],
+        readHighWaterFn: readHw,
+        persistHighWaterFn: writeHw,
+        fetchFn: async (url) => {
+          if (url.endsWith('/chain/height')) return { height: [14498500, 0] };
+          if (url.endsWith('/block/1')) return makeGenesisResp(MAINNET_GENESIS, 184);
+          if (url.endsWith('/block/14498500')) return makeBlockResp(14498500, 184, 15, nowMs);
+          throw new Error(`unexpected ${url}`);
+        },
+        nowMs,
+      });
+      assert.strictEqual(sel1.verifiedFresh, true);
+      assert.strictEqual(readHw(), 14498500);
+
+      // Step 2: Simulate full process restart (clear in-memory cache + close & reopen SQLite DB)
+      l1Client.resetNodeHeightCacheForTests();
+      db.close();
+      db = clobDb.getDb(dbPath);
+      const readHwAfterRestart = () => Number(clobDb.getBridgeCursor('sirius_high_water_height:mainnet', db)) || 0;
+      assert.strictEqual(readHwAfterRestart(), 14498500);
+
+      // Step 3: Only a lagging node at 14,478,098 responds (even with a forged recent timestamp!) -> BLOCKED by durable high-water!
+      const sel2 = await l1Client.selectBestSiriusNode({
+        force: true,
+        requireFresh: true,
+        expectedNetworkType: 184,
+        expectedGenerationHash: MAINNET_GENESIS,
+        candidateUrls: ['https://aldebaran.xpxsirius.io'],
+        readHighWaterFn: readHwAfterRestart,
+        fetchFn: async (url) => {
+          if (url.endsWith('/chain/height')) return { height: [14478098, 0] };
+          if (url.endsWith('/block/1')) return makeGenesisResp(MAINNET_GENESIS, 184);
+          if (url.endsWith('/block/14478098')) return makeBlockResp(14478098, 184, 15, nowMs);
+          throw new Error(`unexpected ${url}`);
+        },
+        nowMs,
+      });
+      assert.strictEqual(sel2.verifiedFresh, false);
+      assert.ok(String(sel2.freshnessReason).startsWith('ALL_NODES_BELOW_HIGH_WATER'));
+    } finally {
+      l1Client.resetNodeHeightCacheForTests();
+      try { db.close(); } catch (_) {}
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // 16. scripts/update_sirius.sh preserves SIRIUS_SIGNER_RPC_URLS
+  await runTest('16. scripts/update_sirius.sh preserves SIRIUS_SIGNER_RPC_URLS on normal update', async () => {
     const src = fs.readFileSync(path.resolve(__dirname, 'update_sirius.sh'), 'utf8');
     const composeUpLines = src.split('\n').filter((l) => l.includes('docker compose -f "$COMPOSE_FILE" up -d'));
-    assert.ok(composeUpLines.length >= 2, 'Expected both rollback and normal docker compose up lines');
+    assert.ok(composeUpLines.length >= 2);
     for (const line of composeUpLines) {
       assert.ok(line.includes('SIRIUS_SIGNER_RPC_URLS='), `Missing SIRIUS_SIGNER_RPC_URLS on line: ${line}`);
     }

@@ -1460,7 +1460,31 @@ function createTempDb() {
 
     const honestHash = 'B1'.repeat(32);
     const selfHash = 'B2'.repeat(32);
+    const nemesisMs = Number(sdk.Deadline.timestampNemesisBlock || 1459468800) * 1000;
+    const freshRelBig = BigInt(Math.max(1000, Date.now() - nemesisMs - 15_000));
+    const freshRelU64 = [Number(freshRelBig & 0xffffffffn), Number((freshRelBig >> 32n) & 0xffffffffn)];
     const srv = http.createServer((req, res) => {
+      if (req.url === '/chain/height') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ height: [1000, 0] }));
+        return;
+      }
+      if (req.url === '/block/1') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          meta: { generationHash: '56D112C98F7A7E34D1AEDC4BD01BC06CA2276DD546A93E36690B785E82439CA9' },
+          block: { height: [1, 0], version: ((168 << 24) | 3) >>> 0, timestamp: [0, 0] },
+        }));
+        return;
+      }
+      if (req.url === '/block/1000') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          meta: { hash: 'AA'.repeat(32) },
+          block: { height: [1000, 0], version: ((168 << 24) | 3) >>> 0, timestamp: freshRelU64 },
+        }));
+        return;
+      }
       if (req.url === `/transactions/confirmed/${honestHash}`) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(mkTx(honestHash, honestAcc.publicKey, 100_000, recipient))); // 0.10 BNB
@@ -1476,11 +1500,15 @@ function createTempDb() {
     await new Promise((r) => srv.listen(0, '127.0.0.1', r));
     const prevNodes = process.env.SIRIUS_MAINNET_NODE_URL;
     process.env.SIRIUS_MAINNET_NODE_URL = `http://127.0.0.1:${srv.address().port}`;
+    const l1ClientLocal = require('../dashboard/testnet2_client');
+    l1ClientLocal.resetNodeHeightCacheForTests();
+    const t27Db = createTempDb();
     const testCfg = {
-      isMainnet: true, // forces use of SIRIUS_MAINNET_NODE_URL
+      isMainnet: true, // forces use of SIRIUS_MAINNET_NODE_URL inside verified freshness selection!
       siriusNetworkType: 168,
       siriusBridgeAddress: bridgeAddr,
       tokens: { BNB: { bscTokenAddress: ethers.ZeroAddress, siriusMosaicId: bnbMosaic } },
+      customDb: t27Db,
     };
     try {
       // Exact match -> exists: true
@@ -1520,6 +1548,8 @@ function createTempDb() {
     } finally {
       if (prevNodes === undefined) delete process.env.SIRIUS_MAINNET_NODE_URL;
       else process.env.SIRIUS_MAINNET_NODE_URL = prevNodes;
+      l1ClientLocal.resetNodeHeightCacheForTests();
+      try { t27Db.close(); } catch (_) {}
       await new Promise((r) => srv.close(r));
     }
   });
