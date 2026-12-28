@@ -2377,28 +2377,51 @@ async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } 
 
   const p = (async () => {
     try {
-      // rc-16.4: Bound historical scan with fromHeight (default 100k blocks ~= 17d on Mainnet)
-      // so Sirius Mainnet type[]=16989 returns in <1s instead of scanning 760k+ blocks and timing out!
+      // rc-16.6 (RC165-M-01): Require strict verified-fresh Sirius endpoints and ALWAYS attach a bounded
+      // `&fromHeight=` lower bound — NEVER fall back to generic unverified failover or unbounded scans!
       const lookbackBlocks = Math.max(1000, Number(process.env.L1_TRADES_LOOKBACK_BLOCKS) || 100_000);
-      let fromHeightParam = '';
-      if (typeof l1Client.selectBestSiriusNode === 'function') {
-        try {
-          const sel = await l1Client.selectBestSiriusNode({ requireFresh: true });
-          const verified =
-            typeof l1Client.resolveVerifiedSiriusNodes === 'function'
-              ? l1Client.resolveVerifiedSiriusNodes(sel)
-              : { ok: Boolean(sel && sel.verifiedFresh !== false && Number(sel.maxHeight) > 0), maxHeight: Number(sel && sel.maxHeight) || 0 };
-          if (verified.ok && Number.isFinite(verified.maxHeight) && verified.maxHeight > lookbackBlocks) {
-            fromHeightParam = `&fromHeight=${Math.floor(verified.maxHeight - lookbackBlocks)}`;
-          }
-        } catch (_) {}
+      if (typeof l1Client.selectBestSiriusNode !== 'function' || typeof l1Client.resolveVerifiedSiriusNodes !== 'function') {
+        const err = new Error('Sirius node freshness selector unavailable for L1 trades');
+        err.degraded = true;
+        err.reason = 'SELECTOR_UNAVAILABLE';
+        throw err;
       }
-      const resp = await l1Client.withNodeFailover(async (_, nodeUrl) => {
-        return await l1Client.fetchJson(
-          `${nodeUrl}/transactions/confirmed?type[]=16989&embedded=true&pageSize=50&order=desc${fromHeightParam}`,
-          8000
+      const sel = await l1Client.selectBestSiriusNode({ requireFresh: true });
+      const verified = l1Client.resolveVerifiedSiriusNodes(sel);
+      if (!verified.ok || verified.urls.length === 0 || !Number.isFinite(verified.maxHeight) || verified.maxHeight <= 0) {
+        metrics.tradesDegraded = true;
+        metrics.tradesDegradedReason = verified.reason || 'SIRIUS_NODE_FRESHNESS_UNVERIFIED';
+        const err = new Error(`Sirius node freshness unverified for bounded L1 trades (${metrics.tradesDegradedReason})`);
+        err.degraded = true;
+        err.reason = metrics.tradesDegradedReason;
+        throw err;
+      }
+      const fromHeight = Math.max(1, Math.floor(verified.maxHeight - lookbackBlocks));
+      let resp = null;
+      let lastErr = null;
+      for (const nodeUrl of verified.urls) {
+        try {
+          resp = await l1Client.fetchJson(
+            `${nodeUrl}/transactions/confirmed?type[]=16989&embedded=true&pageSize=50&order=desc&fromHeight=${fromHeight}`,
+            8000
+          );
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!resp) {
+        metrics.tradesDegraded = true;
+        metrics.tradesDegradedReason = 'VERIFIED_NODES_TRADES_QUERY_FAILED';
+        const err = new Error(
+          `All verified Sirius nodes failed bounded L1 trades query: ${lastErr && lastErr.message ? lastErr.message : 'unknown'}`
         );
-      });
+        err.degraded = true;
+        err.reason = 'VERIFIED_NODES_TRADES_QUERY_FAILED';
+        throw err;
+      }
+      metrics.tradesDegraded = false;
+      metrics.tradesDegradedReason = null;
 
       const txRows = Array.isArray(resp && resp.data) ? resp.data : [];
       const parsed = [];
@@ -2474,6 +2497,11 @@ async function getL1RecentTrades(rawPair, { limit = 100, forceRefresh = false } 
       const newer = tradesCache.get(pairCfg.market);
       return (newer && newer.trades) || parsed;
     } catch (err) {
+      // rc-16.6 (RC165-M-01): Preserve explicit degraded errors when freshness cannot be verified
+      // instead of silently swallowing them as an empty [] trade list!
+      if (err && err.degraded) {
+        throw err;
+      }
       const latestCached = tradesCache.get(pairCfg.market);
       return (latestCached && latestCached.trades) || [];
     } finally {
@@ -2747,16 +2775,10 @@ function getUniqueBroadcastNodes(maxNodes = 3) {
  * blindly targeting unverified/stale nodes.
  */
 async function getFreshBroadcastNodes(maxNodes = 3, { requireVerified = false } = {}) {
-  if (typeof l1Client.selectBestSiriusNode === 'function') {
+  if (typeof l1Client.selectBestSiriusNode === 'function' && typeof l1Client.resolveVerifiedSiriusNodes === 'function') {
     try {
       const sel = await l1Client.selectBestSiriusNode({ requireFresh: true });
-      const verified =
-        typeof l1Client.resolveVerifiedSiriusNodes === 'function'
-          ? l1Client.resolveVerifiedSiriusNodes(sel)
-          : {
-              ok: Boolean(sel && sel.verifiedFresh !== false && Number(sel.maxHeight) > 0 && Array.isArray(sel.rankedUrls) && sel.rankedUrls.length > 0),
-              urls: sel && Array.isArray(sel.verifiedUrls) ? sel.verifiedUrls : (sel && Array.isArray(sel.rankedUrls) ? sel.rankedUrls : []),
-            };
+      const verified = l1Client.resolveVerifiedSiriusNodes(sel);
       if (verified.ok && verified.urls.length > 0) {
         const fresh = dedupeNodesByHost(verified.urls, maxNodes);
         if (fresh.length > 0) return fresh;
@@ -3318,17 +3340,10 @@ function startSiriusL1WsListener() {
     .then(async () => {
       let nodes = [];
       let freshnessOk = false;
-      if (typeof l1Client.selectBestSiriusNode === 'function') {
+      if (typeof l1Client.selectBestSiriusNode === 'function' && typeof l1Client.resolveVerifiedSiriusNodes === 'function') {
         try {
           const sel = await l1Client.selectBestSiriusNode({ requireFresh: true });
-          const verified =
-            typeof l1Client.resolveVerifiedSiriusNodes === 'function'
-              ? l1Client.resolveVerifiedSiriusNodes(sel)
-              : {
-                  ok: Boolean(sel && sel.verifiedFresh !== false && Number(sel.maxHeight) > 0 && Array.isArray(sel.rankedUrls) && sel.rankedUrls.length > 0),
-                  urls: sel && Array.isArray(sel.verifiedUrls) ? sel.verifiedUrls : (sel && Array.isArray(sel.rankedUrls) ? sel.rankedUrls : []),
-                  maxHeight: Number(sel && sel.maxHeight) || 0,
-                };
+          const verified = l1Client.resolveVerifiedSiriusNodes(sel);
           if (verified.ok && verified.urls.length > 0) {
             freshnessOk = true;
             lastKnownTipHeight = verified.maxHeight;

@@ -2565,8 +2565,13 @@ const server = http.createServer((req, res) => {
         res.end(JSON.stringify({ ok: true, mode: 'native_l1_exchange', pair: nativeL1Exchange.sanitizePair(pair), count: trades.length, trades }));
       })
       .catch((err) => {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: err.message }));
+        const isDeg = Boolean(err && err.degraded);
+        res.writeHead(isDeg ? 503 : 500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: false,
+          ...(isDeg ? { degraded: true, freshnessVerified: false, reason: err.reason || 'DEGRADED' } : {}),
+          error: err.message,
+        }));
       });
     return;
   }
