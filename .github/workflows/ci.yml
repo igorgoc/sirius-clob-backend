@@ -19,9 +19,13 @@ jobs:
           node-version: '20'
           cache: 'npm'
       - run: npm ci
-      - run: npm test
-      - run: node cloudflare-watchtower/test.mjs
-      - run: node --test sdk/test_sdk.js
+      - name: Run hermetic offline backend, watchtower & SDK test suites (non-loopback network blocked)
+        env:
+          NODE_OPTIONS: --require ./scripts/offline_test_guard.js
+        run: |
+          npm test
+          node cloudflare-watchtower/test.mjs
+          node --test sdk/test_sdk.js
 
   bridge-contracts:
     runs-on: ubuntu-latest

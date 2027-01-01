@@ -64,7 +64,7 @@ function makeGenesisResp(genHash = MAINNET_GENESIS, networkType = 184) {
   };
 }
 
-const EXPECTED_TESTS = 18;
+const EXPECTED_TESTS = 21;
 let passed = 0;
 let failed = 0;
 let suiteFinished = false;
@@ -1228,6 +1228,227 @@ async function runTest(name, fn) {
     } finally {
       try { db.close(); } catch (_) {}
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Test 19: Stage 7.6 (Astra rc-16.7 follow-up #1) — Verified-Only High-Water Persistence
+  // ---------------------------------------------------------------------------
+  await runTest('19. selectBestSiriusNode derives persisted high-water strictly from max(verifiedEndpointHeights)', async () => {
+    l1Client.resetNodeHeightCacheForTests();
+    const nowMs = Date.now();
+    const persisted = [];
+
+    // Rogue node claims huge height 99_999_999 with bogus genesis hash; honest node is verified fresh at 14_517_800
+    const sel = await l1Client.selectBestSiriusNode({
+      force: true,
+      requireFresh: true,
+      expectedNetworkType: 184,
+      expectedGenerationHash: MAINNET_GENESIS,
+      nowMs,
+      candidateUrls: ['https://rogue-high.example', 'https://honest-tip.example'],
+      readHighWaterFn: () => ({ ok: true, height: 14_517_000 }),
+      persistHighWaterFn: (h) => {
+        persisted.push(h);
+        return { ok: true };
+      },
+      fetchFn: async (url) => {
+        if (url === 'https://rogue-high.example/chain/height') return { height: [99_999_999, 0] };
+        if (url === 'https://rogue-high.example/block/1') return makeGenesisResp('00'.repeat(32), 184);
+        if (url === 'https://honest-tip.example/chain/height') return { height: [14_517_800, 0] };
+        if (url === 'https://honest-tip.example/block/1') return makeGenesisResp(MAINNET_GENESIS, 184);
+        if (url === 'https://honest-tip.example/block/14517800') return makeBlockResp(14_517_800, 184, 15, nowMs);
+        throw new Error(`Unexpected URL ${url}`);
+      },
+    });
+    assert.strictEqual(sel.verifiedFresh, true, 'Honest node must still pass freshness despite unverified rogue height claim');
+    assert.deepStrictEqual(sel.verifiedUrls, ['https://honest-tip.example']);
+    assert.strictEqual(sel.maxHeight, 14_517_800, 'maxHeight must reflect verifiedMaxHeight, not rogue raw height');
+    assert.deepStrictEqual(persisted, [14_517_800], 'Persisted high-water MUST equal max(verifiedEndpointHeights), NEVER 99_999_999');
+
+    // Rogue high endpoint + honest endpoint BELOW high-water floor -> MUST fail closed and NOT persist
+    const persisted2 = [];
+    const selBelow = await l1Client.selectBestSiriusNode({
+      force: true,
+      requireFresh: true,
+      expectedNetworkType: 184,
+      expectedGenerationHash: MAINNET_GENESIS,
+      nowMs,
+      candidateUrls: ['https://rogue-high.example', 'https://old-verified.example'],
+      readHighWaterFn: () => ({ ok: true, height: 14_517_800 }),
+      persistHighWaterFn: (h) => {
+        persisted2.push(h);
+        return { ok: true };
+      },
+      fetchFn: async (url) => {
+        if (url === 'https://rogue-high.example/chain/height') return { height: [99_999_999, 0] };
+        if (url === 'https://rogue-high.example/block/1') return makeGenesisResp('00'.repeat(32), 184);
+        if (url === 'https://old-verified.example/chain/height') return { height: [14_510_000, 0] };
+        if (url === 'https://old-verified.example/block/1') return makeGenesisResp(MAINNET_GENESIS, 184);
+        if (url === 'https://old-verified.example/block/14510000') return makeBlockResp(14_510_000, 184, 15, nowMs);
+        throw new Error(`Unexpected URL ${url}`);
+      },
+    });
+    assert.strictEqual(selBelow.verifiedFresh, false);
+    assert.ok(String(selBelow.freshnessReason).includes('ALL_NODES_BELOW_HIGH_WATER'));
+    assert.deepStrictEqual(persisted2, [], 'Must never persist when verifiedMaxHeight is below durable high-water floor');
+  });
+
+  // ---------------------------------------------------------------------------
+  // Test 20: Stage 7.6 — Plain-English Watchtower Telemetry Alert + 1-Hour Backoff + RECOVERED
+  // ---------------------------------------------------------------------------
+  await runTest('20. bridge_watchtower sends plain-English hourly telemetry halt alert and RECOVERED message on recovery', async () => {
+    const bridgeAlerts = require('../dashboard/bridge_alerts');
+    const bridgeQuorum = require('../dashboard/bsc_bridge_quorum');
+    const origSendAlert = bridgeAlerts.sendBridgeAlert;
+    const origSelectBest = l1Client.selectBestSiriusNode;
+    const origResolveVerified = l1Client.resolveVerifiedSiriusNodes;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius_stage76_wt_'));
+    const db = clobDb.getDb(path.join(tmpDir, 'wt.db'));
+    const captured = [];
+    try {
+      bridgeWatchtower.resetMissingTelemetryStreakForTests();
+      bridgeAlerts.sendBridgeAlert = async (title, body, opts) => {
+        captured.push({ title, body, opts });
+        return { sent: true };
+      };
+      l1Client.selectBestSiriusNode = async () => ({
+        bestUrl: 'https://arcturus.xpxsirius.io',
+        rankedUrls: ['https://arcturus.xpxsirius.io'],
+        verifiedUrls: [],
+        staleUrls: ['https://arcturus.xpxsirius.io'],
+        heightsByUrl: { 'https://arcturus.xpxsirius.io': 14_504_131 },
+        maxHeight: 14_504_131,
+        verifiedFresh: false,
+        freshnessReason: 'https://arcturus.xpxsirius.io:SIRIUS_TIP_STALE(ageSec=900,maxSec=600)',
+      });
+      l1Client.resolveVerifiedSiriusNodes = () => ({
+        ok: false,
+        urls: [],
+        maxHeight: 14_504_131,
+        reason: 'https://arcturus.xpxsirius.io:SIRIUS_TIP_STALE(ageSec=900,maxSec=600)',
+      });
+
+      const mockCfg = {
+        networkEnv: 'mainnet',
+        isMainnet: true,
+        contractsDeployed: true,
+        bscChainId: 56,
+        bscNetworkName: 'BSC Mainnet',
+        bscExplorerBase: 'https://bscscan.com',
+        siriusExplorerBase: 'https://explorer.xpxsirius.io/#',
+        vaultAddress: '0xBE370b017659058f83b2Ccf36C7980e086AF65a6',
+        factoryAddress: '0xD247C951519933dCc38767a162b2f3bd204A5BB4',
+        siriusBridgeAddress: 'XBXJ7IL2TWAHPTNSBUVO73QUY7T4KLRBKAB7CMRB',
+        siriusHotFloatAddress: 'XCOIZWU2JTFTSYA365IEKGNI5A24D22WYIKYCQPH',
+        bscRpcUrls: ['https://bsc.mock'],
+        tokens: {
+          USDT: { bscTokenAddress: '0x55d398326f99059fF775485246999027B3197955', siriusMosaicId: '1F860AF8E86E6BB0', maxDailyWithdrawAtomic: 40_000_000n, siriusHotFloatLimitAtomic: 60_000_000n },
+          BNB: { bscTokenAddress: '0x0000000000000000000000000000000000000000', siriusMosaicId: '29359BDADDA3F2FD', maxDailyWithdrawAtomic: 100_000n, siriusHotFloatLimitAtomic: 150_000n },
+        },
+      };
+      const mockVaultProvider = {
+        call: async () => {
+          const { ethers } = require('ethers');
+          return ethers.AbiCoder.defaultAbiCoder().encode(
+            ['uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'bool'],
+            [0n, 0n, 0n, 0n, 40_000_000_000_000_000_000n, false]
+          );
+        },
+      };
+
+      // Trigger 3 consecutive missing-telemetry ticks -> trips halt alert with 1-hour cooldown & plain-English body
+      for (let i = 0; i < 3; i += 1) {
+        await bridgeWatchtower.runReservesAudit({
+          overrideConfig: mockCfg,
+          overrideBscProvider: mockVaultProvider,
+          autoPauseOnDeficit: true,
+          customDb: db,
+        });
+      }
+      assert.strictEqual(captured.length, 1, 'Expected exactly 1 telemetry halt alert at streak=3');
+      assert.strictEqual(captured[0].title, 'WATCHTOWER TELEMETRY HALT (mainnet)');
+      assert.strictEqual(captured[0].opts.cooldownMs, 3_600_000, 'Telemetry halt reminders must back off to 1 hour');
+      assert.ok(captured[0].body.includes('SIRIUS_TIP_STALE'), 'Plain-English alert must include real Sirius freshness cause');
+      assert.ok(captured[0].body.includes('On-chain BSC Vault: ACTIVE'), 'Plain-English alert must clarify BSC Vault status');
+      assert.ok(captured[0].body.includes('lyrasithara'), 'Plain-English alert must list all 4 Sirius API nodes');
+
+      // Recovery tick with healthy reserves -> sends WATCHTOWER TELEMETRY RECOVERED
+      await bridgeWatchtower.runReservesAudit({
+        overrideConfig: mockCfg,
+        overrideBscProvider: mockVaultProvider,
+        overrideSiriusSupply: { USDT: 0n, BNB: 0n },
+        overrideSiriusInventory: { USDT: 0n, BNB: 0n },
+        autoPauseOnDeficit: true,
+        customDb: db,
+      });
+      assert.strictEqual(captured.length, 2, 'Expected RECOVERED alert once fresh telemetry returns');
+      assert.strictEqual(captured[1].title, 'WATCHTOWER TELEMETRY RECOVERED (mainnet)');
+      assert.ok(captured[1].body.includes('confirmedSolvent=true'));
+      bridgeQuorum.setBridgeCircuitBreaker(false, null, { networkEnv: 'mainnet', customDb: db });
+    } finally {
+      bridgeWatchtower.resetMissingTelemetryStreakForTests();
+      bridgeAlerts.sendBridgeAlert = origSendAlert;
+      l1Client.selectBestSiriusNode = origSelectBest;
+      l1Client.resolveVerifiedSiriusNodes = origResolveVerified;
+      try { db.close(); } catch (_) {}
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Test 21: Stage 7.6 — Proactive Relayer Low-Gas Alert & 4-Node lyrasithara Defaults
+  // ---------------------------------------------------------------------------
+  await runTest('21. checkRelayerLowGasBalance alerts below threshold & lyrasithara.xpxsirius.io wired in all Mainnet defaults', async () => {
+    bridgeRelayer.resetPendingForwarderSweepsForTests();
+    const alerts = [];
+    const mockCfg = { networkEnv: 'mainnet', bscNetworkName: 'BSC Mainnet', bscChainId: 56, bscRpcUrls: [] };
+
+    const lowRes = await bridgeRelayer.checkRelayerLowGasBalance({
+      overrideConfig: mockCfg,
+      overrideSigner: { address: '0xC022a434dE59508Ed8c970b511956CCF22cCa599' },
+      overrideBalanceWei: 3_000_000_000_000_000n, // 0.003 BNB < 0.005 BNB threshold
+      thresholdBnb: 0.005,
+      forceCheck: true,
+      alertFn: async (title, body, opts) => {
+        alerts.push({ title, body, opts });
+      },
+    });
+    assert.strictEqual(lowRes.ok, true);
+    assert.strictEqual(lowRes.low, true);
+    assert.strictEqual(alerts.length, 1);
+    assert.ok(alerts[0].title.includes('BSC RELAYER LOW GAS'));
+    assert.strictEqual(alerts[0].opts.cooldownMs, 3_600_000);
+    assert.ok(alerts[0].body.includes('0.003000 BNB'));
+
+    const okRes = await bridgeRelayer.checkRelayerLowGasBalance({
+      overrideConfig: mockCfg,
+      overrideSigner: { address: '0xC022a434dE59508Ed8c970b511956CCF22cCa599' },
+      overrideBalanceWei: 14_600_000_000_000_000n, // 0.0146 BNB >= 0.005 BNB
+      thresholdBnb: 0.005,
+      forceCheck: true,
+      alertFn: async (title, body, opts) => {
+        alerts.push({ title, body, opts });
+      },
+    });
+    assert.strictEqual(okRes.ok, true);
+    assert.strictEqual(okRes.low, false);
+    assert.strictEqual(alerts.length, 1, 'Healthy relayer balance must NOT fire low-gas alert');
+
+    // Static check: lyrasithara.xpxsirius.io present across all Mainnet defaults
+    const root = path.resolve(__dirname, '..');
+    const mustContainLyrasithara = [
+      'cloudflare-watchtower/wrangler.toml',
+      'docker-compose.prod.yml',
+      'dashboard/testnet2_config.js',
+      'dashboard/bsc_evm_signer_daemon.js',
+      'dashboard/server.js',
+      'dashboard/bridge_watchtower.js',
+      'env.template',
+    ];
+    for (const rel of mustContainLyrasithara) {
+      const content = fs.readFileSync(path.join(root, rel), 'utf8');
+      assert.ok(content.includes('https://lyrasithara.xpxsirius.io'), `${rel} must include https://lyrasithara.xpxsirius.io`);
     }
   });
 

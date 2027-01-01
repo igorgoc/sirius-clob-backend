@@ -117,6 +117,21 @@ const BSC_TX_WAIT_TIMEOUT_MS = Math.max(5_000, Number(process.env.BSC_TX_WAIT_TI
 // rc-16.6 (RC165-R-01): Minimum visibility grace window before treating clean absent lookups across
 // all queried BSC RPCs as definitively dropped from mempool (prevents premature re-submission!).
 const BSC_TX_RECONCILE_GRACE_MS = Math.max(5_000, Number(process.env.BSC_TX_RECONCILE_GRACE_MS) || 90_000);
+// Stage 7.6: Proactive low-gas threshold for BSC Relayer (B6) derived from measured Mainnet costs
+// (~0.000103 BNB first CREATE2 deploy+sweep, ~0.000074 BNB repeat sweep, ~0.000009 BNB withdraw).
+// Note: A fixed BNB threshold is an early-warning floor, not a guarantee under extreme BSC gas spikes.
+const DEFAULT_RELAYER_LOW_GAS_BNB = 0.005;
+const RELAYER_LOW_GAS_CHECK_INTERVAL_MS = 15 * 60 * 1000;
+const RELAYER_LOW_GAS_ALERT_COOLDOWN_MS = 60 * 60 * 1000;
+let lastLowGasCheckAt = 0;
+
+function getConfiguredRelayerLowGasBnb() {
+  const raw = process.env.BSC_RELAYER_LOW_GAS_BNB;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_RELAYER_LOW_GAS_BNB;
+  const n = Number(String(raw).trim());
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_RELAYER_LOW_GAS_BNB;
+  return n;
+}
 
 /**
  * rc-16.5 (RC164-M-01): Bound tx.wait() so a stalled BSC RPC or dropped pending tx can NEVER hang
@@ -261,7 +276,7 @@ function clearPendingSweepRecord(networkEnv, siriusAddr, asset, customDb = null)
 }
 
 function resetPendingForwarderSweepsForTests() {
-  // No-op: sweep submission identities are now durably persisted in SQLite bridge_cursors.
+  lastLowGasCheckAt = 0;
 }
 
 /**
@@ -2047,6 +2062,87 @@ async function relaySignedBscWithdrawals({
 }
 
 /**
+ * Stage 7.6: Proactive BSC Relayer (B6) low-gas balance check & hourly Telegram alert.
+ * Threshold defaults to 0.005 BNB (configurable via BSC_RELAYER_LOW_GAS_BNB), derived from measured
+ * BSC Mainnet costs (~0.000103 BNB first deploy+sweep, ~0.000074 BNB repeat sweep, ~0.000009 BNB withdraw).
+ */
+async function checkRelayerLowGasBalance({
+  overrideConfig = null,
+  overrideProvider = null,
+  overrideSigner = null,
+  overrideBalanceWei = null,
+  thresholdBnb = null,
+  nowMs = Date.now(),
+  forceCheck = false,
+  alertFn = null,
+} = {}) {
+  const cfg = overrideConfig || bridgeQuorum.getActiveBridgeConfig();
+  if (!forceCheck && nowMs - lastLowGasCheckAt < RELAYER_LOW_GAS_CHECK_INTERVAL_MS) {
+    return { ok: true, skipped: true, reason: 'throttled' };
+  }
+  const effThresholdBnb =
+    thresholdBnb !== null && thresholdBnb !== undefined && Number.isFinite(Number(thresholdBnb))
+      ? Math.max(0, Number(thresholdBnb))
+      : getConfiguredRelayerLowGasBnb();
+  if (effThresholdBnb <= 0) {
+    return { ok: true, skipped: true, reason: 'disabled' };
+  }
+  let balanceWei = overrideBalanceWei !== null && overrideBalanceWei !== undefined ? BigInt(overrideBalanceWei) : null;
+  let relayerAddress = overrideSigner && overrideSigner.address ? String(overrideSigner.address) : null;
+  if (balanceWei === null) {
+    const rawPk = bridgeQuorum.readSecretEnv('BSC_BRIDGE_RELAYER_PK');
+    if (!relayerAddress && rawPk) {
+      try {
+        relayerAddress = new ethers.Wallet(rawPk.startsWith('0x') ? rawPk : `0x${rawPk}`).address;
+      } catch (_) {}
+    }
+    if (!relayerAddress) {
+      return { ok: true, skipped: true, reason: 'no_relayer_address' };
+    }
+    const providers = overrideProvider
+      ? [overrideProvider]
+      : (cfg.bscRpcUrls || []).map((u) => new ethers.JsonRpcProvider(u, cfg.bscChainId, { staticNetwork: true }));
+    for (const p of providers) {
+      try {
+        balanceWei = BigInt(await p.getBalance(relayerAddress));
+        break;
+      } catch (_) {}
+    }
+  }
+  if (balanceWei === null) {
+    return { ok: false, skipped: false, reason: 'rpc_unavailable' };
+  }
+  lastLowGasCheckAt = nowMs;
+  const thresholdWei = ethers.parseEther(effThresholdBnb.toFixed(6));
+  const balanceBnb = Number(ethers.formatEther(balanceWei));
+  const isLow = balanceWei < thresholdWei;
+  if (isLow) {
+    const sendAlert = typeof alertFn === 'function' ? alertFn : bridgeAlerts.sendBridgeAlert;
+    const maskedAddr = relayerAddress ? bridgeAlerts.maskAddressForAlert(relayerAddress) : 'relayer';
+    const title = `WARNING: BSC RELAYER LOW GAS (${cfg.networkEnv})`;
+    const body =
+      `BSC Relayer wallet (${maskedAddr}) BNB gas balance is low: ${balanceBnb.toFixed(6)} BNB (threshold: ${effThresholdBnb.toFixed(4)} BNB).\n` +
+      `Measured Mainnet gas: ~0.000103 BNB (first forwarder deploy+sweep), ~0.000074 BNB (repeat sweep), ~0.000009 BNB (withdraw).\n` +
+      `ACTION: Top up the BSC Relayer gas wallet with ~0.015 BNB on ${cfg.bscNetworkName || 'BSC'} so deposits & withdrawals do not stall.`;
+    await Promise.resolve(
+      sendAlert(title, body, {
+        key: `relayer_low_gas:${cfg.networkEnv}`,
+        cooldownMs: RELAYER_LOW_GAS_ALERT_COOLDOWN_MS,
+      })
+    ).catch(() => {});
+  }
+  return {
+    ok: true,
+    skipped: false,
+    low: isLow,
+    balanceWei: balanceWei.toString(),
+    balanceBnb: Number(balanceBnb.toFixed(6)),
+    thresholdBnb: effThresholdBnb,
+    relayerAddress,
+  };
+}
+
+/**
  * Execute one full non-overlapping relayer cycle across all 4 workers.
  */
 async function runRelayerTick(opts = {}) {
@@ -2067,6 +2163,7 @@ async function runRelayerTick(opts = {}) {
     const w2 = await safeRun('scanAndSettleBscDeposits', () => scanAndSettleBscDeposits(opts));
     const w3 = await safeRun('scanSiriusBurnWithdrawals', () => scanSiriusBurnWithdrawals(opts));
     const w4 = await safeRun('relaySignedBscWithdrawals', () => relaySignedBscWithdrawals(opts));
+    await safeRun('checkRelayerLowGasBalance', () => checkRelayerLowGasBalance(opts));
 
     relayerMetrics.lastTickAt = Date.now();
     relayerMetrics.lastTickDurationMs = Date.now() - t0;
@@ -2123,6 +2220,8 @@ module.exports = {
   writePendingSweepRecord,
   clearPendingSweepRecord,
   resetPendingForwarderSweepsForTests,
+  getConfiguredRelayerLowGasBnb,
+  checkRelayerLowGasBalance,
   defaultDeliverSiriusDeposit,
   findExistingSiriusDepositDelivery,
   sweepWatchedForwarders,

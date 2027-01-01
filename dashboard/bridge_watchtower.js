@@ -17,12 +17,44 @@ const bridgeAlerts = require('./bridge_alerts');
 
 const WATCHTOWER_INTERVAL_MS = Math.max(5_000, Number(process.env.BRIDGE_WATCHTOWER_INTERVAL_MS) || 60_000);
 const MAINNET_MISSING_TELEMETRY_PAUSE_STREAK = 3;
+const TELEMETRY_HALT_ALERT_COOLDOWN_MS = 3_600_000; // 1 hour anti-spam backoff while latched on missing telemetry
+const DEFICIT_ALERT_COOLDOWN_MS = 120_000; // 2 min high-urgency cadence for genuine reserve deficit
 const GOV_POLL_LOOKBACK_BLOCKS = 2400; // Hunt #11 M-4: Covers ~30m on fast BSC blocks with safety margin for 10m cron
 const GOV_POLL_MAX_RANGE = 2400;
 const GOV_POLL_CHUNK_SIZE = 500;
 let watchtowerTimer = null;
 let lastReport = null;
 let consecutiveMissingStreak = 0;
+let telemetryHaltNotified = false;
+let lastSiriusSelectionTelemetry = null;
+
+function formatTelemetryHaltAlert({ networkEnv, streak, threshold, assets, pausedOnBsc, siriusTelemetry }) {
+  const missingAssets = Object.entries(assets || {})
+    .filter(([, a]) => a && a.solvent === null)
+    .map(([sym]) => sym);
+  const causeDetail =
+    siriusTelemetry && siriusTelemetry.freshnessReason && siriusTelemetry.freshnessReason !== 'OK'
+      ? `Sirius API freshness check failed (${siriusTelemetry.freshnessReason})`
+      : 'Could not read fresh Sirius wrapped token supply/inventory or BSC Vault state';
+  const nodeHeights =
+    siriusTelemetry && siriusTelemetry.heightsByUrl && Object.keys(siriusTelemetry.heightsByUrl).length > 0
+      ? Object.entries(siriusTelemetry.heightsByUrl)
+          .map(([u, h]) => `${u.replace(/^https?:\/\//, '')}=${h}`)
+          .join(', ')
+      : null;
+  const vaultLine = pausedOnBsc
+    ? 'On-chain BSC Vault: PAUSED'
+    : 'On-chain BSC Vault: ACTIVE (funds untouched; no deficit observed)';
+  return [
+    `What happened: ${causeDetail}${missingAssets.length ? ` [affected: ${missingAssets.join(', ')}]` : ''} (${streak}/${threshold} consecutive checks).`,
+    nodeHeights ? `Observed Sirius node heights: ${nodeHeights}.` : null,
+    `Safety status: Local bridge signing is safely PAUSED (fail-closed circuit breaker). ${vaultLine}.`,
+    `Next step: Check Sirius API nodes (arcturus, lyrasithara, betelgeuse, aldebaran). Once synced, confirm /api/bridge/reserves is green and clear the local breaker in /operator.`,
+    `(Hourly reminder while halted; a RECOVERED message will be sent automatically once live telemetry returns.)`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
 
 const VAULT_GOV_IFACE = new ethers.Interface([
   'event Paused(address account)',
@@ -108,6 +140,11 @@ async function fetchSiriusAccountMosaicBalances(address, mosaicIds, overrideResp
         return null;
       }
       const verified = l1Client.resolveVerifiedSiriusNodes(sel);
+      lastSiriusSelectionTelemetry = {
+        ok: verified.ok,
+        freshnessReason: verified.ok ? 'OK' : verified.reason,
+        heightsByUrl: sel && sel.heightsByUrl ? { ...sel.heightsByUrl } : {},
+      };
       if (!verified.ok || verified.urls.length === 0) {
         return null;
       }
@@ -192,6 +229,11 @@ async function fetchSiriusMosaicSupplyAtomic(mosaicIdHex, overrideResponse = nul
       if (typeof l1Client.selectBestSiriusNode !== 'function' || typeof l1Client.resolveVerifiedSiriusNodes !== 'function') return null;
       const sel = await l1Client.selectBestSiriusNode({ requireFresh: true });
       const verified = l1Client.resolveVerifiedSiriusNodes(sel);
+      lastSiriusSelectionTelemetry = {
+        ok: verified.ok,
+        freshnessReason: verified.ok ? 'OK' : verified.reason,
+        heightsByUrl: sel && sel.heightsByUrl ? { ...sel.heightsByUrl } : {},
+      };
       if (!verified.ok || verified.urls.length === 0) return null;
       let foundResp = null;
       for (const nodeUrl of verified.urls) {
@@ -420,14 +462,37 @@ async function runReservesAudit({
   const missingTelemetryTripReached =
     cfg.isMainnet && anyDataMissing && consecutiveMissingStreak >= MAINNET_MISSING_TELEMETRY_PAUSE_STREAK;
   if (bscVaultReachable && (!allSolvent || missingTelemetryTripReached) && allowAutoPause) {
-    const reason = !allSolvent
+    const isDeficit = !allSolvent;
+    const reason = isDeficit
       ? `Proof-of-Reserves deficit detected on ${cfg.networkEnv} — halting bridge`
       : `Proof-of-Reserves supply telemetry unavailable on ${cfg.networkEnv} (streak=${consecutiveMissingStreak}/${MAINNET_MISSING_TELEMETRY_PAUSE_STREAK}) — fail-closed halt`;
     bridgeQuorum.setBridgeCircuitBreaker(true, reason, { networkEnv: cfg.networkEnv, customDb });
     console.error(`[Watchtower] 🚨 ${reason}`);
-    bridgeAlerts
-      .sendBridgeAlert(`WATCHTOWER ALERT (${cfg.networkEnv})`, reason, { key: `wt:${cfg.networkEnv}`, cooldownMs: 120_000 })
-      .catch(() => {});
+    if (isDeficit) {
+      bridgeAlerts
+        .sendBridgeAlert(
+          `CRITICAL: RESERVE DEFICIT DETECTED (${cfg.networkEnv})`,
+          `${reason}\nACTION: Pause the BSC Vault immediately via /guardian-pause.html and investigate reserves!`,
+          { key: `wt:deficit:${cfg.networkEnv}`, cooldownMs: DEFICIT_ALERT_COOLDOWN_MS }
+        )
+        .catch(() => {});
+    } else {
+      telemetryHaltNotified = true;
+      const body = formatTelemetryHaltAlert({
+        networkEnv: cfg.networkEnv,
+        streak: consecutiveMissingStreak,
+        threshold: MAINNET_MISSING_TELEMETRY_PAUSE_STREAK,
+        assets,
+        pausedOnBsc: anyPausedOnBsc,
+        siriusTelemetry: lastSiriusSelectionTelemetry,
+      });
+      bridgeAlerts
+        .sendBridgeAlert(`WATCHTOWER TELEMETRY HALT (${cfg.networkEnv})`, body, {
+          key: `wt:telemetry:${cfg.networkEnv}`,
+          cooldownMs: TELEMETRY_HALT_ALERT_COOLDOWN_MS,
+        })
+        .catch(() => {});
+    }
 
     // Item 4c & 4f: Server Watchtower is strictly ALERT-ONLY + local circuit-breaker halt.
     // The guardian key NEVER resides on the VPS; on-chain vault.pause() is executed manually
@@ -437,6 +502,19 @@ async function runReservesAudit({
       `[Watchtower] ⚠️ Proof-of-Reserves supply telemetry unavailable on ${cfg.networkEnv} ` +
         `(streak=${consecutiveMissingStreak}/${MAINNET_MISSING_TELEMETRY_PAUSE_STREAK}; awaiting streak threshold before breaker trip)`
     );
+  } else if (confirmedSolvent && telemetryHaltNotified) {
+    telemetryHaltNotified = false;
+    const breakerNow = bridgeQuorum.getBridgeCircuitBreakerStatus(cfg.networkEnv, customDb);
+    const breakerNote = breakerNow && breakerNow.tripped
+      ? 'Local circuit breaker is still latched from the outage — review /api/bridge/reserves and clear it in /operator when ready.'
+      : 'Local bridge circuit breaker is clear and bridge operations are active.';
+    bridgeAlerts
+      .sendBridgeAlert(
+        `WATCHTOWER TELEMETRY RECOVERED (${cfg.networkEnv})`,
+        `Live 1:1 Proof-of-Reserves telemetry is healthy again on ${cfg.networkEnv} (confirmedSolvent=true).\n${breakerNote}`,
+        { key: `wt:recovered:${cfg.networkEnv}`, cooldownMs: 60_000 }
+      )
+      .catch(() => {});
   }
 
   const report = {
@@ -689,8 +767,9 @@ async function defaultVerifySiriusBurnExists(siriusTxHash, cfg, expectedEvent = 
             process.env.SIRIUS_NODE_URL,
             ...(Array.isArray(l1Client.CANDIDATE_NODE_URLS) ? l1Client.CANDIDATE_NODE_URLS : []),
             'https://arcturus.xpxsirius.io',
-            'https://aldebaran.xpxsirius.io',
+            'https://lyrasithara.xpxsirius.io',
             'https://betelgeuse.xpxsirius.io',
+            'https://aldebaran.xpxsirius.io',
           ].filter(Boolean)))
         : (Array.isArray(l1Client.CANDIDATE_NODE_URLS) && l1Client.CANDIDATE_NODE_URLS.length > 0
             ? l1Client.CANDIDATE_NODE_URLS
@@ -1008,10 +1087,14 @@ function stopWatchtower() {
 
 function resetMissingTelemetryStreakForTests() {
   consecutiveMissingStreak = 0;
+  telemetryHaltNotified = false;
+  lastSiriusSelectionTelemetry = null;
 }
 
 module.exports = {
   MAINNET_MISSING_TELEMETRY_PAUSE_STREAK,
+  TELEMETRY_HALT_ALERT_COOLDOWN_MS,
+  formatTelemetryHaltAlert,
   u64DtoToBigInt,
   fetchSiriusMosaicSupplyAtomic,
   fetchSiriusAccountMosaicBalances,

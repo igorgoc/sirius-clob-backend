@@ -19,8 +19,8 @@ BSC_TIMELOCK_ADDRESS = "0x9Fb4BabE1B3D03a556c425936046D3e485634f3c"
 BSC_USDT_ADDRESS = "0x55d398326f99059fF775485246999027B3197955"
 BSC_VAULT_DEPLOY_BLOCK = "141876129"
 
-# Live Sirius Mainnet (Network 184, prefix X; arcturus first)
-SIRIUS_RPC_URLS = "https://arcturus.xpxsirius.io,https://aldebaran.xpxsirius.io,https://betelgeuse.xpxsirius.io"
+# Live Sirius Mainnet (Network 184, prefix X; all 4 official ProximaX API nodes, arcturus + lyrasithara first)
+SIRIUS_RPC_URLS = "https://arcturus.xpxsirius.io,https://lyrasithara.xpxsirius.io,https://betelgeuse.xpxsirius.io,https://aldebaran.xpxsirius.io"
 SIRIUS_BRIDGE_ADDRESS = "XBXJ7IL2TWAHPTNSBUVO73QUY7T4KLRBKAB7CMRB"
 SIRIUS_HOT_FLOAT_ADDRESS = "XCOIZWU2JTFTSYA365IEKGNI5A24D22WYIKYCQPH"
 SIRIUS_COLD_ISSUER_ADDRESS = "XBXJ7IL2TWAHPTNSBUVO73QUY7T4KLRBKAB7CMRB"

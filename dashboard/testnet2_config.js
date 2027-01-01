@@ -46,10 +46,11 @@ const NETWORK_PROFILES = {
   },
   mainnet: {
     NETWORK_NAME: 'mainnet',
-    NODE_URL: 'https://betelgeuse.xpxsirius.io',
+    NODE_URL: 'https://arcturus.xpxsirius.io',
     FALLBACK_NODE_URLS: [
-      'https://betelgeuse.xpxsirius.io',
       'https://arcturus.xpxsirius.io',
+      'https://lyrasithara.xpxsirius.io',
+      'https://betelgeuse.xpxsirius.io',
       'https://aldebaran.xpxsirius.io',
     ],
     NETWORK_TYPE: 184, // 0xB8 NetworkType.MAIN_NET

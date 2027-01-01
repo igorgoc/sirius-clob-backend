@@ -482,7 +482,7 @@ async function selectBestSiriusNode({
   }
 
   healthy.sort((a, b) => b.height - a.height);
-  const maxHeight = healthy[0].height;
+  const rawMaxHeight = healthy[0].height;
 
   // rc-16.7 (RC166-L-01): Affirmative durable high-water read (never silently collapse storage faults to 0!)
   let durableHighWater = 0;
@@ -534,7 +534,7 @@ async function selectBestSiriusNode({
       verifiedUrls: [],
       staleUrls: [],
       heightsByUrl,
-      maxHeight,
+      maxHeight: rawMaxHeight,
       verifiedFresh: false,
       storageDegraded: true,
       freshnessReason: `HIGH_WATER_STORAGE_READ_FAILED:${storageError}`,
@@ -545,7 +545,7 @@ async function selectBestSiriusNode({
   const explicitFloor = Number.isFinite(Number(minHeightFloor)) && Number(minHeightFloor) > 0 ? Number(minHeightFloor) : 0;
   const effectiveFloor = Math.max(explicitFloor, durableHighWater, inMemoryFloor);
 
-  if (effectiveFloor > 0 && maxHeight < effectiveFloor - MAX_NODE_HEIGHT_LAG) {
+  if (effectiveFloor > 0 && rawMaxHeight < effectiveFloor - MAX_NODE_HEIGHT_LAG) {
     const laggingUrls = healthy.map((n) => n.url);
     return {
       bestUrl: healthy[0].url,
@@ -553,25 +553,31 @@ async function selectBestSiriusNode({
       verifiedUrls: [],
       staleUrls: laggingUrls,
       heightsByUrl,
-      maxHeight,
+      maxHeight: rawMaxHeight,
       verifiedFresh: false,
       storageDegraded: false,
-      freshnessReason: `ALL_NODES_BELOW_HIGH_WATER(${maxHeight}<${effectiveFloor})`,
+      freshnessReason: `ALL_NODES_BELOW_HIGH_WATER(${rawMaxHeight}<${effectiveFloor})`,
     };
   }
 
-  const relativeFresh = healthy.filter((n) => maxHeight - n.height <= MAX_NODE_HEIGHT_LAG);
-  const stale = healthy.filter((n) => maxHeight - n.height > MAX_NODE_HEIGHT_LAG);
+  let maxHeight = rawMaxHeight;
+  let relativeFresh = healthy.filter((n) => rawMaxHeight - n.height <= MAX_NODE_HEIGHT_LAG);
+  let stale = healthy.filter((n) => rawMaxHeight - n.height > MAX_NODE_HEIGHT_LAG);
 
   let verifiedUrls = [];
   let verifiedFresh = false;
   let freshnessReason = 'WALLCLOCK_NOT_PROBED';
   const extraStale = [];
+  let verifiedMaxHeight = 0;
 
   if (requireFresh) {
+    // Stage 7.6 (Astra rc-16.7 follow-up): Verify ALL healthy endpoints (not just those near raw
+    // unverified maxHeight) and derive the persisted high-water floor STRICTLY from
+    // max(verifiedEndpointHeights) so an unverified/spoofed high /chain/height can NEVER poison
+    // relative peer selection or the durable high-water floor!
     const failReasons = [];
     const checks = await Promise.all(
-      relativeFresh.map(async (n) => {
+      healthy.map(async (n) => {
         const chk = await verifyEndpointBlockFreshness(n.url, n.height, {
           doFetch,
           expectedNetworkType: effNetType,
@@ -583,23 +589,49 @@ async function selectBestSiriusNode({
         return { node: n, chk };
       })
     );
+    const verifiedCandidates = [];
     for (const { node, chk } of checks) {
       if (chk.ok) {
-        verifiedUrls.push(node.url);
+        verifiedCandidates.push(node);
       } else {
         extraStale.push(node.url);
         failReasons.push(`${node.url}:${chk.reason}`);
       }
     }
-    verifiedFresh = verifiedUrls.length > 0 && maxHeight > 0;
-    freshnessReason = verifiedFresh ? 'OK' : (failReasons[0] || 'NO_WALLCLOCK_FRESH_NODES');
+    if (verifiedCandidates.length > 0) {
+      verifiedCandidates.sort((a, b) => b.height - a.height);
+      verifiedMaxHeight = verifiedCandidates[0].height;
+      if (effectiveFloor > 0 && verifiedMaxHeight < effectiveFloor - MAX_NODE_HEIGHT_LAG) {
+        verifiedUrls = [];
+        verifiedFresh = false;
+        freshnessReason = `ALL_NODES_BELOW_HIGH_WATER(${verifiedMaxHeight}<${effectiveFloor})`;
+        for (const n of verifiedCandidates) extraStale.push(n.url);
+      } else {
+        maxHeight = verifiedMaxHeight;
+        relativeFresh = healthy.filter((n) => verifiedMaxHeight - n.height <= MAX_NODE_HEIGHT_LAG && verifiedCandidates.some((v) => v.url === n.url));
+        stale = healthy.filter((n) => verifiedMaxHeight - n.height > MAX_NODE_HEIGHT_LAG);
+        for (const n of verifiedCandidates) {
+          if (verifiedMaxHeight - n.height <= MAX_NODE_HEIGHT_LAG) {
+            verifiedUrls.push(n.url);
+          } else {
+            extraStale.push(n.url);
+          }
+        }
+        verifiedFresh = verifiedUrls.length > 0 && verifiedMaxHeight > 0;
+        freshnessReason = verifiedFresh ? 'OK' : (failReasons[0] || 'NO_WALLCLOCK_FRESH_NODES');
+      }
+    } else {
+      verifiedFresh = false;
+      freshnessReason = failReasons[0] || 'NO_WALLCLOCK_FRESH_NODES';
+    }
   }
 
-  // Persist verified observations ONLY; fail closed with storageDegraded=true if durable write fails!
-  if (verifiedFresh) {
+  // Persist verified observations ONLY using verifiedMaxHeight (NEVER raw unverified maxHeight!);
+  // fail closed with storageDegraded=true if durable write fails!
+  if (verifiedFresh && verifiedMaxHeight > 0) {
     if (typeof persistHighWaterFn === 'function') {
       try {
-        const pwRes = persistHighWaterFn(maxHeight);
+        const pwRes = persistHighWaterFn(verifiedMaxHeight);
         if (pwRes && typeof pwRes === 'object' && pwRes.ok === false) {
           storageDegraded = true;
           storageError = pwRes.error || 'HIGH_WATER_WRITE_FAILED';
@@ -609,7 +641,7 @@ async function selectBestSiriusNode({
         storageError = err && err.message ? err.message : String(err);
       }
     } else if (!fetchFn) {
-      const pwRes = persistDurableSiriusHighWater(maxHeight, effNetType, customDb);
+      const pwRes = persistDurableSiriusHighWater(verifiedMaxHeight, effNetType, customDb);
       if (!pwRes.ok) {
         storageDegraded = true;
         storageError = pwRes.error || 'HIGH_WATER_WRITE_FAILED';
@@ -619,8 +651,8 @@ async function selectBestSiriusNode({
       verifiedFresh = false;
       verifiedUrls = [];
       freshnessReason = `HIGH_WATER_STORAGE_WRITE_FAILED:${storageError}`;
-    } else if (!fetchFn && effNetType === Number(config.NETWORK_TYPE) && maxHeight > lastKnownGoodSiriusHeight) {
-      lastKnownGoodSiriusHeight = maxHeight;
+    } else if (!fetchFn && effNetType === Number(config.NETWORK_TYPE) && verifiedMaxHeight > lastKnownGoodSiriusHeight) {
+      lastKnownGoodSiriusHeight = verifiedMaxHeight;
     }
   }
 

@@ -2310,8 +2310,9 @@ const server = http.createServer((req, res) => {
                 ? l1Client.CANDIDATE_NODE_URLS
                 : []),
               'https://arcturus.xpxsirius.io',
-              'https://aldebaran.xpxsirius.io',
+              'https://lyrasithara.xpxsirius.io',
               'https://betelgeuse.xpxsirius.io',
+              'https://aldebaran.xpxsirius.io',
             ].filter(Boolean))
           );
           const mainnetRes = await l1Client.fetchVerifiedMainnetAccountBalances(address, {
