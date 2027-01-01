@@ -861,7 +861,28 @@ function createTempDb() {
   await test('19. Round 8 Audit: Watchtower multi-node 404 cross-check, cold-issuer inventory & pre-launch no-pause', async () => {
     const l1Client = require('../dashboard/testnet2_client');
     const origFetchJson = l1Client.fetchJson;
+    const origSelectBest = l1Client.selectBestSiriusNode;
+    const origResolveVerified = l1Client.resolveVerifiedSiriusNodes;
     try {
+      // Hermetic offline stubs: prevent live Sirius height discovery during Test 19
+      const stubUrls = ['https://mock-sirius-1.local', 'https://mock-sirius-2.local'];
+      l1Client.selectBestSiriusNode = async () => ({
+        bestUrl: stubUrls[0],
+        rankedUrls: stubUrls,
+        verifiedUrls: stubUrls,
+        staleUrls: [],
+        heightsByUrl: { [stubUrls[0]]: 9_700_000, [stubUrls[1]]: 9_700_000 },
+        maxHeight: 9_700_000,
+        verifiedFresh: true,
+        freshnessReason: 'OK',
+      });
+      l1Client.resolveVerifiedSiriusNodes = () => ({
+        ok: true,
+        urls: stubUrls,
+        maxHeight: 9_700_000,
+        reason: 'OK',
+      });
+
       // (a) Node #1 returns stale 404, Node #2 returns real hot-float balance -> MUST use Node #2 balance (never 0n!)
       let calls = 0;
       l1Client.fetchJson = async (url) => {
@@ -915,6 +936,8 @@ function createTempDb() {
       assert.strictEqual(all404['4430AEFEF7E15D0C'], 0n, 'Unanimous 404 across all nodes must resolve to 0n');
     } finally {
       l1Client.fetchJson = origFetchJson;
+      l1Client.selectBestSiriusNode = origSelectBest;
+      l1Client.resolveVerifiedSiriusNodes = origResolveVerified;
     }
 
     // (d) getBridgeInventoryAddresses includes optional siriusInventoryAddresses (cold issuer) and deduplicates

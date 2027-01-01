@@ -321,7 +321,7 @@ function createBscEvmSignerServer(options = {}) {
     process.env.SIRIUS_SIGNER_RPC_URLS ||
     process.env.SIRIUS_SIGNER_RPC_URL ||
     (cfg.isMainnet
-      ? 'https://arcturus.xpxsirius.io,https://aldebaran.xpxsirius.io,https://betelgeuse.xpxsirius.io'
+      ? 'https://arcturus.xpxsirius.io,https://lyrasithara.xpxsirius.io,https://betelgeuse.xpxsirius.io,https://aldebaran.xpxsirius.io'
       : 'https://api-2.testnet2.xpxsirius.io');
 
   const parsedRpcUrls = (Array.isArray(siriusRpcUrls) ? siriusRpcUrls : String(siriusRpcUrls || '').split(','))

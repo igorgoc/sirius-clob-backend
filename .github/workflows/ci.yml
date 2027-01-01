@@ -19,7 +19,10 @@ jobs:
           node-version: '20'
           cache: 'npm'
       - run: npm ci
-      - run: npm test
+      - name: Run hermetic offline backend test suite (non-loopback network blocked)
+        env:
+          NODE_OPTIONS: --require ./scripts/offline_test_guard.js
+        run: npm test
       - run: node cloudflare-watchtower/test.mjs
       - run: node --test sdk/test_sdk.js
 
