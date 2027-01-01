@@ -42,15 +42,17 @@ During Gate E (`8/8` live Mainnet bridge transfers — 4 sweeps + 4 withdrawals)
 | **Total Across All 8 Gate E Txs (`IN:1..4` + `OUT:1..4`)** | `B6`: `0.015000` → `0.014647 BNB` | **`0.000353 BNB`** (~`$0.22`) |
 
 ### 2.3 Derived Proactive Relayer Low-Gas Alert Threshold (`BSC_RELAYER_LOW_GAS_BNB`)
-- At normal BSC Mainnet gas prices (`~0.05–0.1 gwei`), a first-time forwarder deploy+sweep costs `~0.0001–0.0002 BNB`; during a 5x–10x BSC congestion spike (`~1–3 gwei`), a `2.0M`-gas deploy+sweep costs `~0.002–0.006 BNB`.
-- Therefore `dashboard/bridge_relayer.js` defaults **`BSC_RELAYER_LOW_GAS_BNB = 0.005` BNB** (checked every 15 min, hourly Telegram reminder when `B6 < 0.005 BNB`):
-  - Guarantees headroom for **~45+ normal deploy+sweeps** or **~500+ withdrawals**, AND survives a sudden BSC gas spike without stalling deposits or withdrawals while giving the operator plenty of notice to top up `B6` with `~0.015 BNB`.
+- At normal BSC Mainnet gas prices (`~0.05–0.1 gwei`), measured Gate E Mainnet costs were **`0.000103 BNB`** for a first-time forwarder deploy+sweep, **`0.000074 BNB`** for a repeat sweep, and **`0.000009 BNB`** for a withdrawal.
+- During a severe BSC congestion spike (`~1–3+ gwei`), a `2.0M`-gas deploy+sweep can rise to `~0.002–0.006+ BNB`.
+- Therefore `dashboard/bridge_relayer.js` defaults **`BSC_RELAYER_LOW_GAS_BNB = 0.005` BNB** (checked every 15 min, hourly Telegram warning when `B6 < 0.005 BNB`):
+  - **Operational caveat (Astra `S76-A04`):** A fixed BNB threshold is an **early-warning floor**, NOT a hard guarantee under extreme BSC gas-price spikes. Operators should adjust `BSC_RELAYER_LOW_GAS_BNB` upward when scaling public volume or during high BSC gwei regimes, and maintain a healthy operating buffer (`>= 0.015–0.05 BNB`).
 
 ---
 
-## 3. DESIGN ONLY (No Code) — Future v5 Single-Checksum Contract Architecture
+## 3. DESIGN ONLY (No Code — LOW PRIORITY) — Future v5 Single-Checksum Contract Architecture
 
-> **Do NOT redeploy contracts during Private Solo or early Capped Beta.** Live `abiVersion=4` contracts already cost only `$0.06` per new user onboarding on BSC Mainnet. Consider v5 **only** if high-volume onboarding or sustained BSC gas spikes make the extra ~`1.1M` gas from duplicate SHA3-256 checks material.
+> **Priority: LOW PRIORITY (Defer Indefinitely Unless Volume/Gas Materially Changes).**  
+> Live BSC Mainnet Gate E measurements (`2027-01-01`) confirmed first-time forwarder deploy+sweep costs only **`0.000103 BNB`** (~`$0.06`), repeat sweep costs **`0.000074 BNB`** (~`$0.04`), and withdrawal costs **`0.000009 BNB`** (~`$0.005`) — total `0.000353 BNB` (~`$0.22`) across 8 live transactions. The engineering cost, trust-boundary expansion, and full Gate A–E re-audit/re-deployment overhead of a v5 Vault far outweigh a few cents of gas at current and early public beta volumes. Consider v5 **only** if high-volume onboarding or sustained multi-gwei BSC fees make duplicate SHA3-256 checks materially expensive.
 
 ### 3.1 Redundancy in Current `abiVersion=4`
 In `abiVersion=4`, a first-time forwarder deposit runs the full on-chain Base32 + SHA3-256 Sirius checksum verifier **three times** in one transaction:

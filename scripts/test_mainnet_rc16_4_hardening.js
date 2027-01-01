@@ -64,7 +64,7 @@ function makeGenesisResp(genHash = MAINNET_GENESIS, networkType = 184) {
   };
 }
 
-const EXPECTED_TESTS = 22;
+const EXPECTED_TESTS = 21;
 let passed = 0;
 let failed = 0;
 let suiteFinished = false;
@@ -1295,133 +1295,9 @@ async function runTest(name, fn) {
   });
 
   // ---------------------------------------------------------------------------
-  // Test 20: Stage 7.6 (Astra rc-16.7 follow-up #2) — Pre-Submission Sweep Intent + Storage-Uncertainty Interlock
+  // Test 20: Stage 7.6 — Plain-English Watchtower Telemetry Alert + 1-Hour Backoff + RECOVERED
   // ---------------------------------------------------------------------------
-  await runTest('20. bridge_relayer journals pre-submission SUBMITTING intent & latches storage-uncertainty interlock on post-broadcast write fault', async () => {
-    bridgeRelayer.resetPendingForwarderSweepsForTests();
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sirius_stage76_sweep_'));
-    const dbPath = path.join(tmpDir, 'test.db');
-    const db = clobDb.getDb(dbPath);
-    try {
-      const siriusAddr = 'XBW7GQUWJ2ILUZPZJ3FUPTVLNCWPKSYLFDIF5HYF';
-      const fwdAddr = '0xC643399BEF3c08f70b03cCAe198549c00ACCADF1';
-      clobDb.registerWatchedBridgeForwarder({ siriusAddress: siriusAddr, forwarderAddress: fwdAddr, networkEnv: 'mainnet' }, db);
-
-      // 20a. Pre-submission SUBMITTING intent MUST resolve to UNKNOWN (fail closed!)
-      const intentRes = bridgeRelayer.writePendingSweepIntent('mainnet', siriusAddr, 'BNB', Date.now(), db);
-      assert.strictEqual(intentRes.ok, true);
-      const readIntent = bridgeRelayer.readPendingSweepRecord('mainnet', siriusAddr, 'BNB', db);
-      assert.strictEqual(readIntent.state, 'UNKNOWN');
-      assert.strictEqual(readIntent.reason, 'SWEEP_SUBMITTING_UNRESOLVED_INTENT');
-
-      const mockCfg = {
-        networkEnv: 'mainnet',
-        isMainnet: true,
-        ready: true,
-        contractsDeployed: true,
-        bscChainId: 56,
-        bscRpcUrls: ['https://bsc.mock'],
-        factoryAddress: '0xD247C951519933dCc38767a162b2f3bd204A5BB4',
-        vaultAddress: '0xBE370b017659058f83b2Ccf36C7980e086AF65a6',
-        usdtContract: '',
-        tokens: {
-          BNB: { minDepositAtomic: 10_000n },
-          USDT: { minDepositAtomic: 10_000_000n },
-        },
-      };
-      let broadcasts = 0;
-      const mockProvider = {
-        getBalance: async () => 15_000_000_000_000_000n,
-        getTransactionReceipt: async () => null,
-        getTransaction: async () => null,
-      };
-      const mockFactory = {
-        deployAndSweepBNB: async () => {
-          broadcasts += 1;
-          return {
-            hash: '0x' + 'ab'.repeat(32),
-            wait: async () => {
-              throw new Error('simulated_wait_timeout');
-            },
-          };
-        },
-      };
-
-      const resBlockedByIntent = await bridgeRelayer.sweepWatchedForwarders({
-        overrideConfig: mockCfg,
-        overrideProvider: mockProvider,
-        overrideFactory: mockFactory,
-        overrideUsdt: null,
-        overrideReconcileProviders: [mockProvider],
-        customDb: db,
-      });
-      assert.strictEqual(broadcasts, 0, 'Unresolved SUBMITTING intent MUST block duplicate sweep broadcast');
-      assert.strictEqual(resBlockedByIntent.deferredUnknown, 1);
-
-      // 20b. Clear intent, then fail SQLite write ONLY AFTER broadcast returns tx.hash -> MUST latch in-process interlock!
-      bridgeRelayer.clearPendingSweepRecord('mainnet', siriusAddr, 'BNB', db);
-      let kvInsertCalls = 0;
-      const flakyDbProxy = new Proxy(db, {
-        get(target, prop) {
-          if (prop === 'prepare') {
-            return (sql) => {
-              const stmt = target.prepare(sql);
-              if (/INSERT INTO bridge_kv_state/i.test(sql)) {
-                return {
-                  run: (...args) => {
-                    kvInsertCalls += 1;
-                    // Call 1: write probe; Call 2: SUBMITTING intent; Call 3: post-broadcast tx.hash write -> FAIL!
-                    if (kvInsertCalls >= 3) {
-                      throw new Error('SQLITE_IOERR_POST_BROADCAST');
-                    }
-                    return stmt.run(...args);
-                  },
-                };
-              }
-              return stmt;
-            };
-          }
-          const v = target[prop];
-          return typeof v === 'function' ? v.bind(target) : v;
-        },
-      });
-
-      await bridgeRelayer.sweepWatchedForwarders({
-        overrideConfig: mockCfg,
-        overrideProvider: mockProvider,
-        overrideFactory: mockFactory,
-        overrideUsdt: null,
-        overrideReconcileProviders: [mockProvider],
-        customDb: flakyDbProxy,
-      });
-      assert.strictEqual(broadcasts, 1, 'First sweep broadcast proceeds after probe + SUBMITTING intent succeed');
-
-      // Interlock MUST now block subsequent ticks even on a healthy DB!
-      const afterInterlock = bridgeRelayer.readPendingSweepRecord('mainnet', siriusAddr, 'BNB', db);
-      assert.strictEqual(afterInterlock.state, 'UNKNOWN');
-      assert.ok(afterInterlock.reason.startsWith('SWEEP_STORAGE_INTERLOCK_ACTIVE:'));
-
-      const resSecondTick = await bridgeRelayer.sweepWatchedForwarders({
-        overrideConfig: mockCfg,
-        overrideProvider: mockProvider,
-        overrideFactory: mockFactory,
-        overrideUsdt: null,
-        overrideReconcileProviders: [mockProvider],
-        customDb: db,
-      });
-      assert.strictEqual(broadcasts, 1, 'Latched storage-uncertainty interlock MUST prevent duplicate sweep on next tick');
-      assert.strictEqual(resSecondTick.deferredUnknown, 1);
-    } finally {
-      bridgeRelayer.resetPendingForwarderSweepsForTests();
-      try { db.close(); } catch (_) {}
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  // ---------------------------------------------------------------------------
-  // Test 21: Stage 7.6 — Plain-English Watchtower Telemetry Alert + 1-Hour Backoff + RECOVERED
-  // ---------------------------------------------------------------------------
-  await runTest('21. bridge_watchtower sends plain-English hourly telemetry halt alert and RECOVERED message on recovery', async () => {
+  await runTest('20. bridge_watchtower sends plain-English hourly telemetry halt alert and RECOVERED message on recovery', async () => {
     const bridgeAlerts = require('../dashboard/bridge_alerts');
     const bridgeQuorum = require('../dashboard/bsc_bridge_quorum');
     const origSendAlert = bridgeAlerts.sendBridgeAlert;
@@ -1521,9 +1397,9 @@ async function runTest(name, fn) {
   });
 
   // ---------------------------------------------------------------------------
-  // Test 22: Stage 7.6 — Proactive Relayer Low-Gas Alert & 4-Node lyrasithara Defaults
+  // Test 21: Stage 7.6 — Proactive Relayer Low-Gas Alert & 4-Node lyrasithara Defaults
   // ---------------------------------------------------------------------------
-  await runTest('22. checkRelayerLowGasBalance alerts below threshold & lyrasithara.xpxsirius.io wired in all Mainnet defaults', async () => {
+  await runTest('21. checkRelayerLowGasBalance alerts below threshold & lyrasithara.xpxsirius.io wired in all Mainnet defaults', async () => {
     bridgeRelayer.resetPendingForwarderSweepsForTests();
     const alerts = [];
     const mockCfg = { networkEnv: 'mainnet', bscNetworkName: 'BSC Mainnet', bscChainId: 56, bscRpcUrls: [] };

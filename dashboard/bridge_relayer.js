@@ -118,15 +118,12 @@ const BSC_TX_WAIT_TIMEOUT_MS = Math.max(5_000, Number(process.env.BSC_TX_WAIT_TI
 // all queried BSC RPCs as definitively dropped from mempool (prevents premature re-submission!).
 const BSC_TX_RECONCILE_GRACE_MS = Math.max(5_000, Number(process.env.BSC_TX_RECONCILE_GRACE_MS) || 90_000);
 // Stage 7.6: Proactive low-gas threshold for BSC Relayer (B6) derived from measured Mainnet costs
-// (~0.000103 BNB first CREATE2 deploy+sweep, ~0.000074 BNB repeat sweep, ~0.000009 BNB withdraw, plus gas-spike headroom).
+// (~0.000103 BNB first CREATE2 deploy+sweep, ~0.000074 BNB repeat sweep, ~0.000009 BNB withdraw).
+// Note: A fixed BNB threshold is an early-warning floor, not a guarantee under extreme BSC gas spikes.
 const DEFAULT_RELAYER_LOW_GAS_BNB = 0.005;
 const RELAYER_LOW_GAS_CHECK_INTERVAL_MS = 15 * 60 * 1000;
 const RELAYER_LOW_GAS_ALERT_COOLDOWN_MS = 60 * 60 * 1000;
 let lastLowGasCheckAt = 0;
-
-// Stage 7.6 (Astra rc-16.7 follow-up): In-process storage-uncertainty interlock latched whenever
-// post-broadcast sweep persistence fails, preventing subsequent ticks from blind re-broadcast!
-const sweepStorageInterlocks = new Map();
 
 function getConfiguredRelayerLowGasBnb() {
   const raw = process.env.BSC_RELAYER_LOW_GAS_BNB;
@@ -134,17 +131,6 @@ function getConfiguredRelayerLowGasBnb() {
   const n = Number(String(raw).trim());
   if (!Number.isFinite(n) || n < 0) return DEFAULT_RELAYER_LOW_GAS_BNB;
   return n;
-}
-
-function isPreBroadcastSweepError(err) {
-  const code = String(err && err.code || '').toUpperCase();
-  return (
-    code === 'CALL_EXCEPTION' ||
-    code === 'INSUFFICIENT_FUNDS' ||
-    code === 'UNPREDICTABLE_GAS_LIMIT' ||
-    code === 'NONCE_EXPIRED' ||
-    code === 'ACTION_REJECTED'
-  );
 }
 
 /**
@@ -189,19 +175,11 @@ function pendingSweepCursorKey(networkEnv, siriusAddr, asset) {
  *   - { state: 'UNKNOWN', reason }
  */
 function readPendingSweepRecord(networkEnv, siriusAddr, asset, customDb = null) {
-  const key = pendingSweepCursorKey(networkEnv, siriusAddr, asset);
-  const interlock = sweepStorageInterlocks.get(key);
-  if (interlock) {
-    return {
-      state: 'UNKNOWN',
-      reason: `SWEEP_STORAGE_INTERLOCK_ACTIVE:${interlock.error || 'POST_BROADCAST_PERSIST_FAILED'}(tx=${interlock.txHash || 'unknown'})`,
-    };
-  }
   try {
     const db = customDb || clobDb.getDb();
     const row = db
       .prepare('SELECT state_json FROM bridge_kv_state WHERE state_key = ?')
-      .get(key);
+      .get(pendingSweepCursorKey(networkEnv, siriusAddr, asset));
     if (!row) {
       return { state: 'ABSENT', reason: 'NO_RECORD' };
     }
@@ -213,12 +191,6 @@ function readPendingSweepRecord(networkEnv, siriusAddr, asset, customDb = null) 
       parsed = JSON.parse(row.state_json);
     } catch (parseErr) {
       return { state: 'UNKNOWN', reason: `CORRUPT_SWEEP_JSON:${parseErr && parseErr.message ? parseErr.message : 'PARSE_ERROR'}` };
-    }
-    if (parsed && typeof parsed === 'object' && parsed.state === 'SUBMITTING') {
-      return {
-        state: 'UNKNOWN',
-        reason: 'SWEEP_SUBMITTING_UNRESOLVED_INTENT',
-      };
     }
     if (!parsed || typeof parsed !== 'object' || !isValidBscTxHash(parsed.txHash)) {
       return { state: 'UNKNOWN', reason: 'INVALID_SWEEP_TX_HASH' };
@@ -237,35 +209,6 @@ function readPendingSweepRecord(networkEnv, siriusAddr, asset, customDb = null) 
       state: 'UNKNOWN',
       reason: `STORAGE_READ_ERROR:${err && err.message ? err.message : String(err)}`,
     };
-  }
-}
-
-/**
- * Stage 7.6 (Astra rc-16.7 follow-up): Pre-submission durable sweep journal intent.
- * Written BEFORE calling deployAndSweep* so a crash or SQLite write fault in the narrow window
- * right after broadcast fails closed as SWEEP_SUBMITTING_UNRESOLVED_INTENT instead of retrying blind!
- */
-function writePendingSweepIntent(networkEnv, siriusAddr, asset, submittedAt = Date.now(), customDb = null) {
-  const ts = Math.floor(Number(submittedAt));
-  if (!Number.isFinite(ts) || ts <= 0) {
-    return { ok: false, error: 'INVALID_SWEEP_TIMESTAMP' };
-  }
-  try {
-    const db = customDb || clobDb.getDb();
-    const payload = JSON.stringify({ state: 'SUBMITTING', txHash: null, submittedAt: ts });
-    const info = db.prepare(`
-      INSERT INTO bridge_kv_state (state_key, state_json, updated_at)
-      VALUES (?, ?, ?)
-      ON CONFLICT(state_key) DO UPDATE SET
-        state_json = excluded.state_json,
-        updated_at = excluded.updated_at
-    `).run(pendingSweepCursorKey(networkEnv, siriusAddr, asset), payload, Date.now());
-    if (!info || Number(info.changes) < 1) {
-      return { ok: false, error: 'NO_ROWS_WRITTEN' };
-    }
-    return { ok: true, error: null };
-  } catch (err) {
-    return { ok: false, error: err && err.message ? err.message : String(err) };
   }
 }
 
@@ -323,11 +266,9 @@ function writePendingSweepRecord(networkEnv, siriusAddr, asset, txHash, submitte
 }
 
 function clearPendingSweepRecord(networkEnv, siriusAddr, asset, customDb = null) {
-  const key = pendingSweepCursorKey(networkEnv, siriusAddr, asset);
-  sweepStorageInterlocks.delete(key);
   try {
     const db = customDb || clobDb.getDb();
-    db.prepare('DELETE FROM bridge_kv_state WHERE state_key = ?').run(key);
+    db.prepare('DELETE FROM bridge_kv_state WHERE state_key = ?').run(pendingSweepCursorKey(networkEnv, siriusAddr, asset));
     return { ok: true, error: null };
   } catch (err) {
     return { ok: false, error: err && err.message ? err.message : String(err) };
@@ -335,7 +276,6 @@ function clearPendingSweepRecord(networkEnv, siriusAddr, asset, customDb = null)
 }
 
 function resetPendingForwarderSweepsForTests() {
-  sweepStorageInterlocks.clear();
   lastLowGasCheckAt = 0;
 }
 
@@ -681,76 +621,37 @@ async function sweepWatchedForwarders({
             )
             .catch(() => {});
         } else {
-          const intentWr = writePendingSweepIntent(cfg.networkEnv, siriusAddr, 'BNB', nowMs, customDb);
-          if (!intentWr.ok) {
-            deferredUnknown += 1;
-            relayerMetrics.lastError = `writePendingSweepIntent(BNB): ${intentWr.error}`;
-            bridgeAlerts
-              .sendBridgeAlert(
-                `BSC Forwarder Sweep Storage Unavailable (${cfg.networkEnv} BNB)`,
-                `Refusing to broadcast sweep for ${siriusAddr.slice(0, 10)}... because pre-submission sweep intent could not be journaled: ${intentWr.error}`,
-                { key: `sweep_intent_err:BNB:${siriusAddr}`, cooldownMs: 300_000 }
-              )
-              .catch(() => {});
-          } else {
-            let tx = null;
-            try {
-              tx = await factory.deployAndSweepBNB(siriusAddr);
-            } catch (broadcastErr) {
-              if (isPreBroadcastSweepError(broadcastErr)) {
-                clearPendingSweepRecord(cfg.networkEnv, siriusAddr, 'BNB', customDb);
-              }
-              throw broadcastErr;
-            }
-            let persistFailed = false;
-            if (tx && isValidBscTxHash(tx.hash)) {
-              const wr = writePendingSweepRecord(cfg.networkEnv, siriusAddr, 'BNB', tx.hash, nowMs, customDb);
-              if (!wr.ok) {
-                persistFailed = true;
-                sweepStorageInterlocks.set(pendingSweepCursorKey(cfg.networkEnv, siriusAddr, 'BNB'), {
-                  txHash: tx.hash,
-                  error: wr.error,
-                  latchedAt: nowMs,
-                });
-                deferredUnknown += 1;
-                relayerMetrics.lastError = `writePendingSweep(BNB): ${wr.error}`;
-                bridgeAlerts
-                  .sendBridgeAlert(
-                    `CRITICAL: BSC Sweep Persistence Failed (${cfg.networkEnv} BNB)`,
-                    `Submitted sweep tx ${tx.hash} for ${siriusAddr} could not be persisted to SQLite (${wr.error})! Interlock latched — verify tx on BscScan before resuming.`,
-                    { key: `sweep_wr_err:BNB:${tx.hash}`, cooldownMs: 300_000 }
-                  )
-                  .catch(() => {});
-              }
-            }
-            const rec = await waitForBscTxReceipt(tx, waitTimeoutMs);
-            if (rec && !persistFailed) clearPendingSweepRecord(cfg.networkEnv, siriusAddr, 'BNB', customDb);
-            if (rec && rec.status === 1) {
-              if (persistFailed) {
-                // Tx confirmed on-chain; attempt to clear intent & interlock if storage recovered
-                const clr = clearPendingSweepRecord(cfg.networkEnv, siriusAddr, 'BNB', customDb);
-                if (!clr.ok) {
-                  sweepStorageInterlocks.set(pendingSweepCursorKey(cfg.networkEnv, siriusAddr, 'BNB'), {
-                    txHash: rec.hash || (tx && tx.hash) || null,
-                    error: clr.error,
-                    latchedAt: nowMs,
-                  });
-                }
-              }
-              swept += 1;
-              relayerMetrics.forwardersSwept += 1;
-              clobDb.markForwarderSwept(siriusAddr, customDb);
-              const idxRes = await bridgeQuorum
-                .verifyAndIndexBscVaultDeposit(
-                  rec.hash,
-                  cfg.isMainnet ? { overrideConfig: cfg, customDb } : { overrideProvider: provider, overrideConfig: cfg, customDb }
+          const tx = await factory.deployAndSweepBNB(siriusAddr);
+          if (tx && isValidBscTxHash(tx.hash)) {
+            const wr = writePendingSweepRecord(cfg.networkEnv, siriusAddr, 'BNB', tx.hash, nowMs, customDb);
+            if (!wr.ok) {
+              deferredUnknown += 1;
+              relayerMetrics.lastError = `writePendingSweep(BNB): ${wr.error}`;
+              bridgeAlerts
+                .sendBridgeAlert(
+                  `CRITICAL: BSC Sweep Persistence Failed (${cfg.networkEnv} BNB)`,
+                  `Submitted sweep tx ${tx.hash} for ${siriusAddr} could not be persisted to SQLite (${wr.error})!`,
+                  { key: `sweep_wr_err:BNB:${tx.hash}`, cooldownMs: 300_000 }
                 )
-                .catch((err) => ({ ok: false, code: 'INDEX_EXCEPTION', error: err?.message || String(err) }));
-              if (!idxRes || !idxRes.ok) {
-                console.warn(
-                  `[BridgeRelayer] ⚠️ Post-sweep BNB deposit index deferred (${rec.hash.slice(0, 14)}...): code=${idxRes?.code || 'UNKNOWN'}`
-                );
-              }
+                .catch(() => {});
+            }
+          }
+          const rec = await waitForBscTxReceipt(tx, waitTimeoutMs);
+          if (rec) clearPendingSweepRecord(cfg.networkEnv, siriusAddr, 'BNB', customDb);
+          if (rec && rec.status === 1) {
+            swept += 1;
+            relayerMetrics.forwardersSwept += 1;
+            clobDb.markForwarderSwept(siriusAddr, customDb);
+            const idxRes = await bridgeQuorum
+              .verifyAndIndexBscVaultDeposit(
+                rec.hash,
+                cfg.isMainnet ? { overrideConfig: cfg, customDb } : { overrideProvider: provider, overrideConfig: cfg, customDb }
+              )
+              .catch((err) => ({ ok: false, code: 'INDEX_EXCEPTION', error: err?.message || String(err) }));
+            if (!idxRes || !idxRes.ok) {
+              console.warn(
+                `[BridgeRelayer] ⚠️ Post-sweep BNB deposit index deferred (${rec.hash.slice(0, 14)}...): code=${idxRes?.code || 'UNKNOWN'}`
+              );
             }
           }
         }
@@ -835,76 +736,38 @@ async function sweepWatchedForwarders({
               )
               .catch(() => {});
           } else {
-            const intentWr = writePendingSweepIntent(cfg.networkEnv, siriusAddr, 'USDT', nowMs, customDb);
-            if (!intentWr.ok) {
-              deferredUnknown += 1;
-              relayerMetrics.lastError = `writePendingSweepIntent(USDT): ${intentWr.error}`;
-              bridgeAlerts
-                .sendBridgeAlert(
-                  `BSC Forwarder Sweep Storage Unavailable (${cfg.networkEnv} USDT)`,
-                  `Refusing to broadcast sweep for ${siriusAddr.slice(0, 10)}... because pre-submission sweep intent could not be journaled: ${intentWr.error}`,
-                  { key: `sweep_intent_err:USDT:${siriusAddr}`, cooldownMs: 300_000 }
-                )
-                .catch(() => {});
-            } else {
-              let tx = null;
-              try {
-                tx = await factory.deployAndSweepToken(siriusAddr, cfg.usdtContract);
-              } catch (broadcastErr) {
-                if (isPreBroadcastSweepError(broadcastErr)) {
-                  clearPendingSweepRecord(cfg.networkEnv, siriusAddr, 'USDT', customDb);
-                }
-                throw broadcastErr;
-              }
-              let persistFailed = false;
-              if (tx && isValidBscTxHash(tx.hash)) {
-                const wr = writePendingSweepRecord(cfg.networkEnv, siriusAddr, 'USDT', tx.hash, nowMs, customDb);
-                if (!wr.ok) {
-                  persistFailed = true;
-                  sweepStorageInterlocks.set(pendingSweepCursorKey(cfg.networkEnv, siriusAddr, 'USDT'), {
-                    txHash: tx.hash,
-                    error: wr.error,
-                    latchedAt: nowMs,
-                  });
-                  deferredUnknown += 1;
-                  relayerMetrics.lastError = `writePendingSweep(USDT): ${wr.error}`;
-                  bridgeAlerts
-                    .sendBridgeAlert(
-                      `CRITICAL: BSC Sweep Persistence Failed (${cfg.networkEnv} USDT)`,
-                      `Submitted sweep tx ${tx.hash} for ${siriusAddr} could not be persisted to SQLite (${wr.error})! Interlock latched — verify tx on BscScan before resuming.`,
-                      { key: `sweep_wr_err:USDT:${tx.hash}`, cooldownMs: 300_000 }
-                    )
-                    .catch(() => {});
-                }
-              }
-              const rec = await waitForBscTxReceipt(tx, waitTimeoutMs);
-              if (rec && !persistFailed) clearPendingSweepRecord(cfg.networkEnv, siriusAddr, 'USDT', customDb);
-              if (rec && rec.status === 1) {
-                if (persistFailed) {
-                  const clr = clearPendingSweepRecord(cfg.networkEnv, siriusAddr, 'USDT', customDb);
-                  if (!clr.ok) {
-                    sweepStorageInterlocks.set(pendingSweepCursorKey(cfg.networkEnv, siriusAddr, 'USDT'), {
-                      txHash: rec.hash || (tx && tx.hash) || null,
-                      error: clr.error,
-                      latchedAt: nowMs,
-                    });
-                  }
-                }
-                swept += 1;
-                relayerMetrics.forwardersSwept += 1;
-                clobDb.markForwarderSwept(siriusAddr, customDb);
-                // rc-10 (Hunt #20 B-1 / Hunt #21 M-2): Mirror BNB branch — never collapse Mainnet multi-RPC consensus to 1 provider!
-                const idxRes = await bridgeQuorum
-                  .verifyAndIndexBscVaultDeposit(
-                    rec.hash,
-                    cfg.isMainnet ? { overrideConfig: cfg, customDb } : { overrideProvider: provider, overrideConfig: cfg, customDb }
+            const tx = await factory.deployAndSweepToken(siriusAddr, cfg.usdtContract);
+            if (tx && isValidBscTxHash(tx.hash)) {
+              const wr = writePendingSweepRecord(cfg.networkEnv, siriusAddr, 'USDT', tx.hash, nowMs, customDb);
+              if (!wr.ok) {
+                deferredUnknown += 1;
+                relayerMetrics.lastError = `writePendingSweep(USDT): ${wr.error}`;
+                bridgeAlerts
+                  .sendBridgeAlert(
+                    `CRITICAL: BSC Sweep Persistence Failed (${cfg.networkEnv} USDT)`,
+                    `Submitted sweep tx ${tx.hash} for ${siriusAddr} could not be persisted to SQLite (${wr.error})!`,
+                    { key: `sweep_wr_err:USDT:${tx.hash}`, cooldownMs: 300_000 }
                   )
-                  .catch((err) => ({ ok: false, code: 'INDEX_EXCEPTION', error: err?.message || String(err) }));
-                if (!idxRes || !idxRes.ok) {
-                  console.warn(
-                    `[BridgeRelayer] ⚠️ Post-sweep USDT deposit index deferred (${rec.hash.slice(0, 14)}...): code=${idxRes?.code || 'UNKNOWN'}`
-                  );
-                }
+                  .catch(() => {});
+              }
+            }
+            const rec = await waitForBscTxReceipt(tx, waitTimeoutMs);
+            if (rec) clearPendingSweepRecord(cfg.networkEnv, siriusAddr, 'USDT', customDb);
+            if (rec && rec.status === 1) {
+              swept += 1;
+              relayerMetrics.forwardersSwept += 1;
+              clobDb.markForwarderSwept(siriusAddr, customDb);
+              // rc-10 (Hunt #20 B-1 / Hunt #21 M-2): Mirror BNB branch — never collapse Mainnet multi-RPC consensus to 1 provider!
+              const idxRes = await bridgeQuorum
+                .verifyAndIndexBscVaultDeposit(
+                  rec.hash,
+                  cfg.isMainnet ? { overrideConfig: cfg, customDb } : { overrideProvider: provider, overrideConfig: cfg, customDb }
+                )
+                .catch((err) => ({ ok: false, code: 'INDEX_EXCEPTION', error: err?.message || String(err) }));
+              if (!idxRes || !idxRes.ok) {
+                console.warn(
+                  `[BridgeRelayer] ⚠️ Post-sweep USDT deposit index deferred (${rec.hash.slice(0, 14)}...): code=${idxRes?.code || 'UNKNOWN'}`
+                );
               }
             }
           }
@@ -2354,7 +2217,6 @@ module.exports = {
   reconcileSubmittedBscTx,
   readPendingSweepRecord,
   verifySweepStorageWritable,
-  writePendingSweepIntent,
   writePendingSweepRecord,
   clearPendingSweepRecord,
   resetPendingForwarderSweepsForTests,
